@@ -482,6 +482,7 @@ var Messages = map[string][2]string{
 
 	// several documents per client (docs.go, botdocs.go)
 	"node.nodoc":            {"node %s holds none of its documents: its client cannot connect (reflux logs %s)", "нода %s не подключена ни к одному своему документу — клиент не подключится (reflux logs %s)"},
+	"node.stripe.stopped":   {"node %s: its cups.online rooms stopped reporting to the log: the stripe is dead, restart the node (reflux restart %s)", "нода %s: комнаты cups.online перестали отвечать в логе — полоса мертва, перезапустить ноду (reflux restart %s)"},
 	"node.cold":             {"node %s: documents %s do not reach the client: dead, or the app has an older link (reflux docs %s)", "нода %s: до клиента не доходят документы %s — мёртвые или в приложении старая ссылка (reflux docs %s)"},
 	"node.docsok":           {"node %s: all %d documents reach the client", "нода %s: до клиента доходят все документы (%d)"},
 	"short.docsok":          {"%s: all %d documents work", "%s: работают все документы (%d)"},

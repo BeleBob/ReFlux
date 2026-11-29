@@ -363,6 +363,9 @@ func (d *doctor) nodes(s Store) {
 			durationPhrase(time.Duration(st.UptimeMs)*time.Millisecond), onlinePhrase(st),
 			humanBytes(st.BytesOut), humanBytes(st.BytesIn))
 		d.docInUse(c, st)
+		// The figures of a striped carrier are the only sign the rooms
+		// still carry anything (stripesilent.go).
+		d.cupsStripe(s, c, time.Since(t))
 	}
 }
 
