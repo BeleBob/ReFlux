@@ -1604,6 +1604,12 @@ func newReorderBuffer(deliver func([]byte, bool)) *reorderBuffer {
 	go func() {
 		for o := range r.out {
 			deliver(o.b, o.gap)
+			// drainLocked leaves pieces in the ring instead of blocking
+			// when the channel is full (a deliverer stuck behind a
+			// stalled carrier): pick them up now that there is room.
+			r.mu.Lock()
+			r.drainLocked()
+			r.mu.Unlock()
 		}
 	}()
 	return r
@@ -1688,12 +1694,25 @@ func (r *reorderBuffer) drainLocked() {
 		if !sl.ok || sl.seq != r.next {
 			return
 		}
-		b := sl.data
+		o := reorderOut{b: sl.data, gap: r.gapNext}
+		select {
+		case r.out <- o:
+		default:
+			// The deliverer is stuck behind a carrier that does not take
+			// its pieces (the stripe's own Send waits for the lane
+			// window). Blocking here would hold r.mu with it: the stats,
+			// the acks and every lane's read loop freeze behind the lock,
+			// and the stripe stays dead for good even after the carrier
+			// recovers (2026-11-26: an exit's cups stripe stopped
+			// reporting for days). Leave the piece in the ring and stop:
+			// pushes resume the drain, and a full ring skips the oldest
+			// holes instead of wedging the whole stripe.
+			return
+		}
 		*sl = reorderSlot{}
 		r.count--
 		r.next++
 		r.delivered++
-		r.out <- reorderOut{b: b, gap: r.gapNext}
 		r.gapNext = false
 	}
 }

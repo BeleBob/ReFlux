@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1261,6 +1262,18 @@ func (s *Session) Send(p []byte) error {
 // carrier has been heard lately (a peer that predates keepalive and is
 // idle, or the heard ones just went away) do connected carriers stand in,
 // so sending is still tried rather than refused.
+//
+// The stand-ins are ordered by when the peer was last heard on them, the
+// most recent first, and a carrier the peer has never answered on goes
+// last whatever its priority: a room or a document attached here whose
+// other side nobody reads takes every packet put into it. On 2026-11-27 a
+// phone kept filling the cups.online rooms for hours while the exit's
+// stripe there had stopped reporting, and every mail.ru carrier was
+// momentarily down or silent: the priority-100 rooms took all the data,
+// nothing came back, and the app still called that connected. Ordering
+// the stand-ins this way keeps the data on the carrier the peer answered
+// on last; a peer that has never been heard yet (the first packets of a
+// session) still gets every connected carrier, by priority.
 // Caller holds s.mu.
 func (s *Session) liveLinksLocked() []*transportLink {
 	out := make([]*transportLink, 0, len(s.links))
@@ -1272,12 +1285,27 @@ func (s *Session) liveLinksLocked() []*transportLink {
 	if len(out) > 0 {
 		return s.answeringLocked(out, time.Now())
 	}
+	answered := make([]*transportLink, 0, len(s.links))
+	never := make([]*transportLink, 0, len(s.links))
 	for _, name := range s.order {
-		if l := s.links[name]; s.connectedLocked(l) {
-			out = append(out, l)
+		l := s.links[name]
+		if !s.connectedLocked(l) {
+			continue
+		}
+		if l.lastHeard.IsZero() {
+			never = append(never, l)
+		} else {
+			answered = append(answered, l)
 		}
 	}
-	return out
+	sort.SliceStable(answered, func(i, j int) bool {
+		return answered[i].lastHeard.After(answered[j].lastHeard)
+	})
+	out = append(answered, never...)
+	if len(out) == 0 {
+		return out
+	}
+	return s.answeringLocked(out, time.Now())
 }
 
 func (s *Session) SendControl(subtype control.Subtype, payload []byte) error {
