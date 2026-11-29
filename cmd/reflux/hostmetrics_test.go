@@ -65,7 +65,13 @@ func TestTrafficSurvivesRestarts(t *testing.T) {
 		mu.Unlock()
 		time.Sleep(60 * time.Millisecond)
 	}
-	day := time.Date(2026, 9, 15, 12, 0, 0, 0, time.Local)
+	// A day the sampler keeps (trafficDays) and whose next day is in the
+	// same month: a fixed date rots, and save() then prunes it away.
+	now := time.Now()
+	day := time.Date(now.Year(), now.Month(), 5, 12, 0, 0, 0, time.Local)
+	if now.Before(day) {
+		day = time.Date(now.Year(), now.Month()-1, 5, 12, 0, 0, 0, time.Local)
+	}
 	m := newSampler(s, &sync.Mutex{})
 	m.sampleNodes(day)
 	set(5000, 300, 20_000)
