@@ -33,8 +33,9 @@ func hasCups(c Client) bool {
 
 // stripeReportedAt returns the newest timestamp of a stripe figure in the
 // node's log within the window: the docker timestamp of the `docker logs -t`
-// line that carries it.
-func stripeReportedAt(s Store, name string, window time.Duration) (time.Time, bool) {
+// line that carries it. An error means the log could not be read at all, and
+// then a missing figure says nothing about the stripe.
+func stripeReportedAt(s Store, name string, window time.Duration) (time.Time, bool, error) {
 	mins := int(window.Round(time.Minute) / time.Minute)
 	if mins < 1 {
 		mins = 1
@@ -42,8 +43,11 @@ func stripeReportedAt(s Store, name string, window time.Duration) (time.Time, bo
 	var b strings.Builder
 	old := dockerStderr
 	dockerStderr = &b // the core and the egress log to stderr
-	runDocker(&b, "logs", "--since", strconv.Itoa(mins)+"m", "-t", "reflux-node-"+name)
+	err := runDocker(&b, "logs", "--since", strconv.Itoa(mins)+"m", "-t", "reflux-node-"+name)
 	dockerStderr = old
+	if err != nil {
+		return time.Time{}, false, err
+	}
 	var newest time.Time
 	for _, line := range strings.Split(b.String(), "\n") {
 		if !strings.Contains(line, "[STRIPE] ") {
@@ -61,7 +65,7 @@ func stripeReportedAt(s Store, name string, window time.Duration) (time.Time, bo
 			newest = at
 		}
 	}
-	return newest, !newest.IsZero()
+	return newest, !newest.IsZero(), nil
 }
 
 // cupsStripe checks that a running node whose client has rooms still prints
@@ -74,7 +78,10 @@ func (d *doctor) cupsStripe(s Store, c Client, up time.Duration) {
 	if up < stripeQuiet+time.Minute {
 		return // it has just started; its first figures are on the way
 	}
-	at, ok := stripeReportedAt(s, c.Name, stripeQuiet+time.Minute)
+	at, ok, err := stripeReportedAt(s, c.Name, stripeQuiet+time.Minute)
+	if err != nil {
+		return // the log says nothing: not a verdict on the stripe
+	}
 	if !ok || time.Since(at) > stripeQuiet {
 		d.fail("stripe:"+c.Name, "node.stripe.stopped", c.Name, c.Name)
 	}

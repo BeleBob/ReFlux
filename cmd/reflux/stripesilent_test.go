@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"testing"
@@ -81,8 +82,8 @@ func TestStripeReportedAt(t *testing.T) {
 	body := fmt.Sprintf("%s 2026/11/29 [STRIPE] per-lane 0: s1/r1\n%s 2026/11/29 [STRIPE] farWatches=1\n%s 2026/11/29 [TUNNEL] packet\n",
 		dockerTime(newest.Add(-time.Minute)), dockerTime(newest), dockerTime(newest))
 	fakeDockerLogs(t, body)
-	at, ok := stripeReportedAt(s, "phone", 3*time.Minute)
-	if !ok || !at.Equal(newest) {
+	at, ok, err := stripeReportedAt(s, "phone", 3*time.Minute)
+	if err != nil || !ok || !at.Equal(newest) {
 		t.Fatalf("newest %v (%v), want %v", at, ok, newest)
 	}
 	c := Client{Name: "phone", Transport: "mailru", URL: testURL, Debug: 1}
@@ -92,3 +93,21 @@ func TestStripeReportedAt(t *testing.T) {
 		t.Fatalf("findings %+v, a client without rooms has no stripe", d.findings)
 	}
 }
+
+// A log that cannot be read (docker hiccup, no container) must not turn
+// into "the stripe is dead": the finding says to restart the node.
+func TestDoctorIgnoresAnUnreadableLog(t *testing.T) {
+	s := Store{Root: t.TempDir()}
+	c := Client{Name: "phone", Transport: "mailru", URL: testURL, Debug: 1,
+		Backups: []Doc{{Transport: cupsType, URL: "rooms"}}}
+	old := runDocker
+	runDocker = func(io.Writer, ...string) error { return errDockerGone }
+	t.Cleanup(func() { runDocker = old })
+	d := &doctor{}
+	d.cupsStripe(s, c, time.Hour)
+	if len(d.findings) != 0 {
+		t.Fatalf("findings %+v, want none when the log cannot be read", d.findings)
+	}
+}
+
+var errDockerGone = errors.New("no such container")
