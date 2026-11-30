@@ -460,3 +460,93 @@ func TestUpdatePullsBothImagesEvenWithoutClients(t *testing.T) {
 		}
 	}
 }
+
+// fakeApplyImages sets up a store with one active client ("phone") and a fake
+// docker that reports every container running since the future with the given
+// container image IDs and local tag IDs.
+func fakeApplyImages(t *testing.T, running, tags map[string]string) *[]string {
+	t.Helper()
+	t.Setenv("REFLUX_HOME", t.TempDir())
+	t.Setenv("REFLUX_NODE_IMAGE", "node:test")
+	t.Setenv("REFLUX_EGRESS_IMAGE", "egress:test")
+	calls := fakeDocker(t, "")
+	if err := run([]string{"add", "phone", "--url", testURL, "--no-apply"}, nil, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	*calls = nil
+	oldLogs := dockerLogs
+	dockerLogs = func(string, io.Writer) error { return nil }
+	t.Cleanup(func() { dockerLogs = oldLogs })
+	future := time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
+	runDocker = func(stdout io.Writer, args ...string) error {
+		joined := strings.Join(args, " ")
+		*calls = append(*calls, joined)
+		switch {
+		case len(args) >= 4 && args[0] == "inspect" && strings.Contains(joined, ".StartedAt"):
+			for _, name := range args[3:] {
+				if _, ok := running[name]; ok {
+					fmt.Fprintf(stdout, "/%s true %s\n", name, future)
+				}
+			}
+		case len(args) >= 4 && args[0] == "inspect" && strings.Contains(joined, ".Image"):
+			for _, name := range args[3:] {
+				if id, ok := running[name]; ok {
+					fmt.Fprintf(stdout, "/%s %s\n", name, id)
+				}
+			}
+		case len(args) >= 5 && args[0] == "image" && args[1] == "inspect" && strings.Contains(joined, ".Id"):
+			if id, ok := tags[args[4]]; ok {
+				fmt.Fprintln(stdout, id)
+			}
+		}
+		return nil
+	}
+	return calls
+}
+
+func TestApplyRecreatesContainersBehindTheirImage(t *testing.T) {
+	calls := fakeApplyImages(t,
+		map[string]string{"reflux-egress": "sha256:old-egress", "reflux-node-phone": "sha256:old-node"},
+		map[string]string{"egress:test": "sha256:new-egress", "node:test": "sha256:new-node"},
+	)
+	var out strings.Builder
+	if err := run([]string{"apply"}, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	last := (*calls)[len(*calls)-1]
+	if !strings.HasSuffix(last, "up --detach --no-deps --force-recreate egress node-phone") {
+		t.Errorf("last docker call = %q\nall calls:\n%s", last, strings.Join(*calls, "\n"))
+	}
+	if !strings.Contains(out.String(), "recreating egress, node-phone") {
+		t.Errorf("apply said %q", out.String())
+	}
+}
+
+func TestApplyLeavesUpToDateContainersAlone(t *testing.T) {
+	calls := fakeApplyImages(t,
+		map[string]string{"reflux-egress": "sha256:same-egress", "reflux-node-phone": "sha256:same-node"},
+		map[string]string{"egress:test": "sha256:same-egress", "node:test": "sha256:same-node"},
+	)
+	var out strings.Builder
+	if err := run([]string{"apply"}, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	if joined := strings.Join(*calls, "\n"); strings.Contains(joined, "--force-recreate") {
+		t.Errorf("up-to-date containers were recreated:\n%s", joined)
+	}
+}
+
+func TestApplyRecreatesNodesWithAStaleEgress(t *testing.T) {
+	calls := fakeApplyImages(t,
+		map[string]string{"reflux-egress": "sha256:old-egress", "reflux-node-phone": "sha256:same-node"},
+		map[string]string{"egress:test": "sha256:new-egress", "node:test": "sha256:same-node"},
+	)
+	var out strings.Builder
+	if err := run([]string{"apply"}, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	last := (*calls)[len(*calls)-1]
+	if !strings.HasSuffix(last, "up --detach --no-deps --force-recreate egress node-phone") {
+		t.Errorf("last docker call = %q\nall calls:\n%s", last, strings.Join(*calls, "\n"))
+	}
+}

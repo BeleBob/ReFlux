@@ -658,35 +658,91 @@ func apply(s Store, stdout io.Writer) error {
 	return recreateStale(s, stdout)
 }
 
-// recreateStale recreates the nodes started before their node.conf last
-// changed: compose sees the file only as a mounted directory and would
-// leave them running on the old config.
+// refluxService is a container reflux manages: the shared egress or one
+// client's node.
+type refluxService struct {
+	service   string // the compose service name
+	container string // the container name
+	conf      string // node.conf, "" for the egress
+	image     string // the image tag it must run
+}
+
+// refluxServices is the egress plus the nodes of the active clients.
+func refluxServices(s Store, clients []Client, o Options) []refluxService {
+	svcs := make([]refluxService, 0, 1+len(clients))
+	svcs = append(svcs, refluxService{
+		service:   "egress",
+		container: "reflux-egress",
+		image:     o.EgressImage,
+	})
+	for _, c := range clients {
+		svcs = append(svcs, refluxService{
+			service:   "node-" + c.Name,
+			container: "reflux-node-" + c.Name,
+			conf:      filepath.Join(s.clientDir(c.Name), "node.conf"),
+			image:     o.NodeImage,
+		})
+	}
+	return svcs
+}
+
+// recreateStale recreates running containers whose image tag moved on or
+// whose node.conf changed after they started: compose compares images by
+// name and sees node.conf only as a mounted directory, so a plain `up`
+// leaves both on the old state.
 func recreateStale(s Store, stdout io.Writer) error {
 	all, err := s.List()
 	if err != nil {
 		return err
 	}
-	clients := activeClients(all, time.Now())
-	if len(clients) == 0 {
+	svcs := refluxServices(s, activeClients(all, time.Now()), options())
+	names := make([]string, len(svcs))
+	for i, svc := range svcs {
+		names[i] = svc.container
+	}
+	started := containerStarts(names)
+	if len(started) == 0 {
 		return nil
 	}
-	started := startTimes(clients)
-	var stale []string
-	for _, c := range clients {
-		t, ok := started["reflux-node-"+c.Name]
+	images := containerImages(names)
+	wantImage := map[string]string{}
+	stale := map[string]bool{}
+	for _, svc := range svcs {
+		t, ok := started[svc.container]
 		if !ok {
 			continue
 		}
-		st, err := os.Stat(filepath.Join(s.clientDir(c.Name), "node.conf"))
-		if err == nil && st.ModTime().After(t) {
-			stale = append(stale, "node-"+c.Name)
+		if _, cached := wantImage[svc.image]; !cached {
+			wantImage[svc.image] = imageID(svc.image)
+		}
+		if want, got := wantImage[svc.image], images[svc.container]; want != "" && got != "" && got != want {
+			stale[svc.service] = true
+			continue
+		}
+		if svc.conf != "" {
+			if st, err := os.Stat(svc.conf); err == nil && st.ModTime().After(t) {
+				stale[svc.service] = true
+			}
 		}
 	}
-	if len(stale) == 0 {
+	// Nodes share the egress's network namespace: recreating the egress
+	// alone would leave them stranded in the old one (see heal).
+	if stale["egress"] {
+		for _, svc := range svcs[1:] {
+			stale[svc.service] = true
+		}
+	}
+	var list []string
+	for _, svc := range svcs {
+		if stale[svc.service] {
+			list = append(list, svc.service)
+		}
+	}
+	if len(list) == 0 {
 		return nil
 	}
-	fmt.Fprintf(stdout, "Config changed; recreating %s\n", strings.Join(stale, ", "))
-	return runDocker(stdout, composeArgs(s, append([]string{"up", "--detach", "--no-deps", "--force-recreate"}, stale...)...)...)
+	fmt.Fprintf(stdout, "Config or image changed; recreating %s\n", strings.Join(list, ", "))
+	return runDocker(stdout, composeArgs(s, append([]string{"up", "--detach", "--no-deps", "--force-recreate"}, list...)...)...)
 }
 
 // startTimes maps the running reflux containers (egress and the clients'
@@ -719,6 +775,32 @@ func containerStarts(names []string) map[string]time.Time {
 		}
 	}
 	return started
+}
+
+// containerImages maps the containers among names to the image ID each is
+// running.
+func containerImages(names []string) map[string]string {
+	var out strings.Builder
+	quiet(&out, append([]string{"inspect", "--format", "{{.Name}} {{.Image}}"}, names...)...)
+	images := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 2 {
+			continue
+		}
+		images[strings.TrimPrefix(f[0], "/")] = f[1]
+	}
+	return images
+}
+
+// imageID returns the local image ID that image currently points to, or ""
+// when the image is not present.
+func imageID(image string) string {
+	var b strings.Builder
+	if err := quiet(&b, "image", "inspect", "--format", "{{.Id}}", image); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func checkHost() error {
