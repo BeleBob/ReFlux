@@ -5,9 +5,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/p1neappleXpress/OpenFlux/share"
 )
@@ -311,5 +313,107 @@ func TestTelemostPriorityAndAdd(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(supportedTransports(), ", "), "telemost") {
 		t.Errorf("supportedTransports = %v", supportedTransports())
+	}
+}
+
+func TestDoctorTelemost(t *testing.T) {
+	s := Store{Root: t.TempDir()}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+
+	// No clients with a telemost meeting: one stable ok line, 0 warnings/fails.
+	d := &doctor{}
+	d.telemost(s)
+	if len(d.findings) != 1 || d.findings[0].Key != "telemost" || d.findings[0].Level != levelOK || d.findings[0].Msg != "clients.telemost.none" {
+		t.Fatalf("no telemost clients: %+v", d.findings)
+	}
+
+	// Two clients with telemost meetings (one having two), no cookies saved:
+	// ok count line plus a silent ok finding, still 0 warnings/fails.
+	const m1 = "https://telemost.yandex.ru/j/33333333333333"
+	const m2 = "https://telemost.yandex.ru/j/44444444444444"
+	const m3 = "https://telemost.yandex.ru/j/55555555555555"
+	if _, err := s.AddDoc("phone", Doc{Transport: "telemost", URL: m1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddDoc("phone", Doc{Transport: "telemost", URL: m2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Add("laptop", "telemost", m3); err != nil {
+		t.Fatal(err)
+	}
+	d = &doctor{}
+	d.telemost(s)
+	if len(d.findings) != 2 {
+		t.Fatalf("without cookies: got %d findings: %+v", len(d.findings), d.findings)
+	}
+	if f := d.findings[0]; f.Key != "telemost" || f.Level != levelOK || f.Msg != "clients.telemost" || f.text(langEN) != "telemost: 2 client(s) with a meeting" {
+		t.Errorf("finding 0 = %+v (%q)", f, f.text(langEN))
+	}
+	if f := d.findings[1]; f.Key != "telemost:cookies" || f.Level != levelOK || f.Sig != sigSilent || f.Msg != "clients.telemost.nocookies" {
+		t.Errorf("finding 1 = %+v", f)
+	}
+	if warns, fails := count(d.findings); warns != 0 || fails != 0 {
+		t.Errorf("warns=%d fails=%d, want 0/0", warns, fails)
+	}
+	for _, key := range []string{"telemost", "telemost:cookies"} {
+		if got := category(key); got != "nodes" {
+			t.Errorf("category(%q) = %q, want nodes", key, got)
+		}
+	}
+
+	// Once cookies are saved, only the ok count line remains.
+	if _, _, err := s.SaveTelemostLogin("Session_id=fake-uid; yandexuid=1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	d = &doctor{}
+	d.telemost(s)
+	if len(d.findings) != 1 || d.findings[0].Key != "telemost" || d.findings[0].Level != levelOK {
+		t.Fatalf("with cookies: %+v", d.findings)
+	}
+}
+
+func TestTelemostInBotAndPanel(t *testing.T) {
+	wt := newWebTest(t, "192.168.1.50")
+	const meetingURL = "https://telemost.yandex.ru/j/77777777777777"
+	if _, err := wt.s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wt.s.AddDoc("phone", Doc{Transport: "telemost", URL: meetingURL}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bot documents screen shows readable label for telemost, bare mailru for mailru.
+	wt.s.saveBotConfig(botConfig{Token: testToken, Chat: 42, Lang: "ru"})
+	c, _ := wt.s.loadBotConfig()
+	b := newBot(wt.s, c)
+	sc := b.docsScreen("phone")
+	if !strings.Contains(sc.text, "1. mailru\n") || !strings.Contains(sc.text, "2. 📹 Яндекс Телемост\n") {
+		t.Errorf("bot docs screen:\n%s", sc.text)
+	}
+
+	// Panel add form lists telemost and auto-detects a meeting link as telemost.
+	addBody := wt.do("GET", "/add", nil).Body.String()
+	if !strings.Contains(addBody, `<option value="telemost">Яндекс Телемост</option>`) {
+		t.Errorf("add page lacks telemost option:\n%s", addBody)
+	}
+	const meetingURL2 = "https://telemost.yandex.ru/j/88888888888888"
+	rec := wt.do("POST", "/add", url.Values{"name": {"auto"}, "src": {"url"}, "url": {meetingURL2}, "type": {"auto"}, "start": {"1"}})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("add telemost auto: %d\n%s", rec.Code, rec.Body)
+	}
+	if added, err := wt.s.Get("auto"); err != nil || added.Transport != "telemost" {
+		t.Fatalf("auto-detected telemost client = %+v, err=%v", added, err)
+	}
+
+	// Panel client docs table and show page label telemost while leaving mailru untouched.
+	clientBody := wt.do("GET", "/c/phone", nil).Body.String()
+	if !strings.Contains(clientBody, "<td>mailru</td>") || !strings.Contains(clientBody, "<td>📹 Яндекс Телемост</td>") {
+		t.Errorf("client page docs table:\n%s", clientBody)
+	}
+	showBody := wt.do("POST", "/c/phone/show", url.Values{}).Body.String()
+	if !strings.Contains(showBody, "1. mailru · 50") || !strings.Contains(showBody, "2. 📹 Яндекс Телемост · 120") {
+		t.Errorf("show page:\n%s", showBody)
 	}
 }

@@ -96,6 +96,7 @@ func runChecks(s Store) []finding {
 	}
 	d.mailru(s)
 	d.cups(s)
+	d.telemost(s)
 	d.cron()
 	d.disk(s)
 	d.backup(s)

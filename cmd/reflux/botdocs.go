@@ -29,7 +29,7 @@ func (b *bot) docsScreen(name string) screen {
 	var t strings.Builder
 	t.WriteString(b.tr("ui.docs.title", html.EscapeString(c.Name)) + "\n\n")
 	for i, d := range docs {
-		fmt.Fprintf(&t, "%d. %s", i+1, html.EscapeString(d.Transport))
+		fmt.Fprintf(&t, "%d. %s", i+1, html.EscapeString(transportLabel(b.lang, d.Transport)))
 		if i < len(live) {
 			if id := live[i].state(v.status.online); id != "" {
 				fmt.Fprintf(&t, " · %s %s", docMarks[id].emoji, b.tr(id))

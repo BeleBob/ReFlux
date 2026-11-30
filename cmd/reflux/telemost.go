@@ -44,6 +44,43 @@ var telemostAPI = "https://cloud-api.yandex.ru/telemost_front/v2/telemost"
 
 func isTelemost(d Doc) bool { return d.Transport == telemostType }
 
+// transportLabel returns the readable label for a telemost document in l,
+// leaving every other transport name unchanged.
+func transportLabel(l lang, transport string) string {
+	if transport == telemostType {
+		return tr(l, "ui.doc.telemost")
+	}
+	return transport
+}
+
+// telemost reports how many clients have a Yandex Telemost meeting and,
+// when any does without saved cookies, records a silent ok note that new
+// meetings cannot be created until `reflux telemost login` (existing
+// meetings join anonymously and need no cookies).
+func (d *doctor) telemost(s Store) {
+	clients, err := s.List()
+	if err != nil {
+		return
+	}
+	n := 0
+	for _, c := range clients {
+		for _, doc := range c.Docs() {
+			if isTelemost(doc) {
+				n++
+				break
+			}
+		}
+	}
+	if n == 0 {
+		d.ok("telemost", "clients.telemost.none")
+		return
+	}
+	d.ok("telemost", "clients.telemost", n)
+	if _, have, err := s.telemostLogin(); err == nil && !have {
+		d.silent(levelOK, "telemost:cookies", "clients.telemost.nocookies")
+	}
+}
+
 func (s Store) telemostDir() string         { return filepath.Join(s.Root, telemostDirName) }
 func (s Store) telemostCookiesPath() string { return filepath.Join(s.telemostDir(), "cookies") }
 func (s Store) telemostStatePath() string   { return filepath.Join(s.telemostDir(), "login.json") }

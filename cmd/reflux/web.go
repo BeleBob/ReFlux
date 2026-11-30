@@ -60,14 +60,15 @@ func newWebServer(s Store, cfg webConfig) (*webServer, error) {
 // webFuncs are the templates' helpers in l.
 func webFuncs(l lang) template.FuncMap {
 	return template.FuncMap{
-		"t":     func(id string, args ...any) string { return tr(l, id, args...) },
-		"dur":   func(d time.Duration) string { return durationIn(l, d) },
-		"mbit":  func(v float64) string { return mbit(l, v) },
-		"ago":   func(t time.Time) string { return ago(l, t) },
-		"bytes": humanBytes,
-		"spark": spark,
-		"pct":   pct,
-		"bar":   charts.Level,
+		"t":      func(id string, args ...any) string { return tr(l, id, args...) },
+		"tlabel": func(transport string) string { return transportLabel(l, transport) },
+		"dur":    func(d time.Duration) string { return durationIn(l, d) },
+		"mbit":   func(v float64) string { return mbit(l, v) },
+		"ago":    func(t time.Time) string { return ago(l, t) },
+		"bytes":  humanBytes,
+		"spark":  spark,
+		"pct":    pct,
+		"bar":    charts.Level,
 		"uplevel": func(v float64) string { // availability: 99.5% and up is fine
 			switch {
 			case v >= 99.5:
@@ -632,6 +633,8 @@ func orDefault(s, def string) string {
 // transportOf guesses a document's transport from its link.
 func transportOf(docURL string) string {
 	switch {
+	case strings.Contains(docURL, "telemost.yandex.ru"):
+		return "telemost"
 	case strings.Contains(docURL, "yandex.ru/whiteboard"), strings.Contains(docURL, "boards.yandex"):
 		return "boards"
 	case strings.Contains(docURL, "yandex.ru"):
