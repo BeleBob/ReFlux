@@ -1642,12 +1642,27 @@ func (r *reorderBuffer) push(seq, low uint32, data []byte) {
 	// deadline.
 	if d := low - r.next; seqBefore(r.next, low) && d < reorderWindow && !seqBefore(seq, low) {
 		for seqBefore(r.next, low) {
+			was := r.next
 			r.skipToLocked(r.lowestLocked(low))
+			if r.next == was {
+				r.skipToLocked(low)
+				break
+			}
 		}
 	}
-	// Too far ahead for the window: give up on the oldest holes.
+	// Too far ahead for the window: give up on the oldest holes. Every
+	// step must move r.next: with the ring and the delivery channel full
+	// the deliverer waits behind r.mu, which push holds, so nothing can be
+	// skipped to and the loop would spin on r.mu for good - acks, lane
+	// reads and stats all freeze behind it (2026-11-30: an exit burned a
+	// core for hours this way).
 	for seq-r.next >= reorderWindow {
+		was := r.next
 		r.skipToLocked(r.lowestLocked(seq))
+		if r.next == was {
+			r.skipToLocked(seq - (reorderWindow - 1)) // what the ring could not
+			break
+		}
 	}
 	sl := &r.ring[seq%reorderWindow]
 	if sl.ok && sl.seq == seq {
@@ -1730,6 +1745,12 @@ func (r *reorderBuffer) lowestLocked(limit uint32) uint32 {
 
 func (r *reorderBuffer) skipToLocked(s uint32) {
 	if seqBefore(r.next, s) {
+		for x := r.next; seqBefore(x, s); x++ {
+			if sl := &r.ring[x%reorderWindow]; sl.ok && sl.seq == x {
+				*sl = reorderSlot{}
+				r.count--
+			}
+		}
 		r.skipped += uint64(s - r.next)
 		r.gapNext = true
 		r.next = s
@@ -1750,6 +1771,10 @@ func (r *reorderBuffer) run(done chan struct{}) {
 		r.mu.Lock()
 		for r.count > 0 {
 			low := r.lowestLocked(r.next + reorderWindow)
+			if low == r.next {
+				// Next piece is buffered and waiting for r.out to drain, not a hole.
+				break
+			}
 			waited := time.Since(r.ring[low%reorderWindow].at)
 			if waited <= max(r.hole, holeDeadline*btoi(r.hole == 0)) {
 				break
