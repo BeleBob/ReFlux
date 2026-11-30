@@ -48,7 +48,7 @@ func hostRuleProblem(rules string) string {
 			"deploy/reflux/host/reflux-egress-route.service", EgressSubnet)
 	case ours > first:
 		return fmt.Sprintf("the rule for %s (priority %d) comes after another rule (priority %d): "+
-			"restart it with `sudo systemctl restart reflux-egress-route`", EgressSubnet, ours, first)
+			"reinstall deploy/reflux/host/reflux-egress-route.service and restart it: `sudo systemctl restart reflux-egress-route`", EgressSubnet, ours, first)
 	}
 	return ""
 }

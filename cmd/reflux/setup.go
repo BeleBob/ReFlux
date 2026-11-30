@@ -329,8 +329,9 @@ Before=docker.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStartPre=-/usr/sbin/ip rule del from 172.31.250.0/24 lookup main priority 100
-ExecStart=/usr/sbin/ip rule add from 172.31.250.0/24 lookup main priority 100
-ExecStop=/usr/sbin/ip rule del from 172.31.250.0/24 lookup main priority 100
+ExecStartPre=-/usr/sbin/ip rule del from 172.31.250.0/24 lookup main priority 50
+ExecStart=/usr/sbin/ip rule add from 172.31.250.0/24 lookup main priority 50
+ExecStop=-/usr/sbin/ip rule del from 172.31.250.0/24 lookup main priority 50
 
 [Install]
 WantedBy=multi-user.target %[1]s
