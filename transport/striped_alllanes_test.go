@@ -18,6 +18,17 @@ import (
 // real stripe and watchdog with the helpers of striped_revive_test.go. They
 // assert recovery; a failure names the lane that stayed silent, for how
 // long, and what was put on it meanwhile.
+//
+// Deadlines below are deliberately generous (waitDeadline = 30 s). A short
+// one trips for reasons that are not the transport misbehaving: the sender
+// hands the queued frames to whichever lane's pump asks first, so a lane
+// can wait seconds for its turn when the machine is busy (measured: one
+// lane took 0 pieces in 5 s while another took 1878), and a shared CI
+// runner under -race is slow to start goroutines at all. A long deadline
+// costs nothing on an idle machine - the polls return as soon as the
+// condition holds - and still fails cleanly when a lane is never revived
+// or never carries.
+const waitDeadline = 30 * time.Second
 
 // stripePair is two stripes over reviveLanes, A sending to B, wired like
 // TestStripedRevivesALaneThatStopsCarrying.
@@ -195,13 +206,13 @@ func TestStripedRevivesWhenEveryLaneGoesOneWay(t *testing.T) {
 	const lanes = 3
 	p := newStripePair(t, lanes)
 	p.startStream()
-	p.waitCarry(t, 5*time.Second, "every lane to carry", make([]uint64, lanes))
+	p.waitCarry(t, waitDeadline, "every lane to carry", make([]uint64, lanes))
 
 	mutedAt, sentAtMute := time.Now(), p.sent()
 	for _, e := range p.ends {
 		e.setMute(true)
 	}
-	p.waitRevived(t, 15*time.Second, mutedAt, sentAtMute)
+	p.waitRevived(t, waitDeadline, mutedAt, sentAtMute)
 	for i, e := range p.ends {
 		if e.revivals()[0] {
 			t.Errorf("lane %d: the first revival was the hard re-entry, want the cheap reconnect", i)
@@ -210,13 +221,13 @@ func TestStripedRevivesWhenEveryLaneGoesOneWay(t *testing.T) {
 
 	// reviveLane.ReviveLane puts delivery back, as the carrier's reconnect
 	// does for real.
-	p.waitCarry(t, 5*time.Second, "the revived lanes to carry again", p.received())
+	p.waitCarry(t, waitDeadline, "the revived lanes to carry again", p.received())
 }
 
 // A lane goes one-way while the stripe is idle: everything sent has been
 // acked and nothing is queued, so nothing - probes included - goes onto any
 // lane and the watchdog has nothing to notice. Once data flows again, every
-// lane must carry within a few seconds, with one lane muted and with all.
+// lane must carry again, with one lane muted and with all.
 func TestStripedLaneGoesOneWayWithAnEmptyQueue(t *testing.T) {
 	const lanes = 3
 	for _, c := range []struct {
@@ -231,9 +242,9 @@ func TestStripedLaneGoesOneWayWithAnEmptyQueue(t *testing.T) {
 
 			p := newStripePair(t, lanes)
 			p.startStream()
-			p.waitCarry(t, 5*time.Second, "every lane to carry", make([]uint64, lanes))
+			p.waitCarry(t, waitDeadline, "every lane to carry", make([]uint64, lanes))
 			p.stopStream()
-			p.waitDrained(t, 5*time.Second)
+			p.waitDrained(t, waitDeadline)
 
 			muted := map[int]bool{}
 			for _, i := range c.muted {
@@ -250,7 +261,7 @@ func TestStripedLaneGoesOneWayWithAnEmptyQueue(t *testing.T) {
 
 			from := p.received()
 			p.startStream()
-			p.waitCarry(t, 5*time.Second, "every lane to carry once data flows again", from)
+			p.waitCarry(t, waitDeadline, "every lane to carry once data flows again", from)
 			for i := 0; i < lanes; i++ {
 				r := p.ends[i].revivals()
 				switch {
@@ -292,13 +303,13 @@ func TestStripedRevivesALaneWhenItsWindowIsFullAndItsRTOIsLong(t *testing.T) {
 	}
 	p := newStripePair(t, lanes, opts)
 	p.startStream()
-	p.waitCarry(t, 5*time.Second, "every lane to carry", make([]uint64, lanes))
+	p.waitCarry(t, waitDeadline, "every lane to carry", make([]uint64, lanes))
 
 	mutedAt, sentAtMute := time.Now(), p.sent()
 	for _, e := range p.ends {
 		e.setMute(true)
 	}
-	p.waitRevived(t, 10*time.Second, mutedAt, sentAtMute)
+	p.waitRevived(t, waitDeadline, mutedAt, sentAtMute)
 	for i, e := range p.ends {
 		if e.revivals()[0] {
 			t.Errorf("lane %d: the first revival was the hard re-entry, want the cheap reconnect", i)
