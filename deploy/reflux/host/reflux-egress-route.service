@@ -6,10 +6,12 @@
 # subnet up in the main table first, so the egress reaches its AmneziaWG
 # servers directly; everything the exit nodes send is inside those tunnels.
 #
-# A rule added without a priority lands in front of the lowest existing
-# one, so awg0 must add its rules first, and any restart of awg0 must
-# re-add this one: After= and PartOf= below. `reflux apply` refuses to
-# start the egress while this rule is missing or not in front.
+# The rule is pinned at priority 50, below the host VPN's rules: awg-quick
+# adds its rules without a priority, so every restart of awg0 inserts them
+# in front of the lowest existing one and used to push ours behind them
+# (2026-11-30: `reflux apply` refused on such a host). Matching only the
+# egress subnet keeps it out of everything else's way; `reflux apply`
+# refuses to start the egress while this rule is missing or not in front.
 #
 # Install (as root):
 #   cp reflux-egress-route.service /etc/systemd/system/
@@ -26,8 +28,9 @@ Before=docker.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStartPre=-/usr/sbin/ip rule del from 172.31.250.0/24 lookup main priority 100
-ExecStart=/usr/sbin/ip rule add from 172.31.250.0/24 lookup main priority 100
-ExecStop=/usr/sbin/ip rule del from 172.31.250.0/24 lookup main priority 100
+ExecStartPre=-/usr/sbin/ip rule del from 172.31.250.0/24 lookup main priority 50
+ExecStart=/usr/sbin/ip rule add from 172.31.250.0/24 lookup main priority 50
+ExecStop=-/usr/sbin/ip rule del from 172.31.250.0/24 lookup main priority 50
 
 [Install]
 WantedBy=multi-user.target awg0.service
