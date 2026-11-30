@@ -52,8 +52,9 @@ var (
 	// re-entering a room costs page loads, and a storm of those is how an IP
 	// gets rate-limited.
 	laneQuietCooldown = 3 * time.Minute
-	// laneQuietBusy is how many pieces must have gone onto a lane between two
-	// checks for the peer hearing none of them to mean anything.
+	// laneQuietBusy is how many pieces must be outstanding on a lane (sent
+	// since the last check or still in flight on it) for the peer hearing
+	// none of them to mean anything.
 	laneQuietBusy = uint64(8)
 )
 
@@ -104,13 +105,22 @@ func (s *StripedTransport) peerGotCounts(lanes int) []uint32 {
 // piecesPerLane is how many pieces have left on each lane, retransmissions
 // included: what the far side should have taken off it.
 func (q *sender) piecesPerLane(n int) []uint64 {
+	sent, _ := q.laneSendState(n)
+	return sent
+}
+
+// laneSendState returns, per lane, total pieces sent (laneTx) and pieces
+// still in flight on that lane (laneTx - laneAck).
+func (q *sender) laneSendState(n int) (sent, flight []uint64) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	out := make([]uint64, n)
+	sent = make([]uint64, n)
+	flight = make([]uint64, n)
 	for i := 0; i < n && i < maxStripeLanes; i++ {
-		out[i] = q.laneTx[i]
+		sent[i] = q.laneTx[i]
+		flight[i] = q.laneTx[i] - q.laneAck[i]
 	}
-	return out
+	return sent, flight
 }
 
 // reviveSettings is read where the stripe is started, not in the loop, so a
@@ -148,7 +158,7 @@ func (s *StripedTransport) reviveLoop(cfg reviveSettings) {
 		// The stripe may have grown a lane since the last check.
 		lanes, _ := s.snapshotLanes()
 		n := min(len(lanes), maxStripeLanes)
-		sent := s.snd.piecesPerLane(n)
+		sent, flight := s.snd.laneSendState(n)
 		peer := s.peerGotCounts(n)
 		now := time.Now()
 		for i := 0; i < n; i++ {
@@ -168,8 +178,17 @@ func (s *StripedTransport) reviveLoop(cfg reviveSettings) {
 				quiet[i], kicks[i] = 0, 0
 				continue
 			}
-			if put < cfg.busy || !lanes[i].IsConnected() {
-				quiet[i] = 0 // nothing went there, or its carrier knows it is down
+			// A lane whose delay window is full takes no new pieces until
+			// the RTO frees it, so looking only at put (the rate since the
+			// last check) goes blind exactly when the lane is stuck (issue
+			// #121, 2026-11-30: an exit's lanes sat DEAD for hours while
+			// the peer reported none of them). flight (laneTx - laneAck)
+			// stays up while those pieces sit unanswered in the window and
+			// returns to 0 once they drain or are given up, avoiding false
+			// revivals on an idle lane after past loss or a peer restart.
+			outstanding := max(put, flight[i])
+			if outstanding < cfg.busy || !lanes[i].IsConnected() {
+				quiet[i] = 0 // nothing outstanding, or its carrier knows it is down
 				continue
 			}
 			quiet[i]++
@@ -178,9 +197,9 @@ func (s *StripedTransport) reviveLoop(cfg reviveSettings) {
 			}
 			hard := kicks[i] > 0
 			if hard {
-				utils.Infof("[STRIPE] lane %d still brings the peer nothing of what goes on it: re-entering it", i)
+				utils.Infof("[STRIPE] lane %d: %d piece(s) outstanding and the peer still takes none of them: re-entering it", i, outstanding)
 			} else {
-				utils.Infof("[STRIPE] lane %d has brought the peer nothing for %s while this side kept filling it: reconnecting it", i, cfg.silence)
+				utils.Infof("[STRIPE] lane %d: %d piece(s) outstanding and the peer has taken none of them for %s: reconnecting it", i, outstanding, cfg.silence)
 			}
 			rev.ReviveLane(hard)
 			quiet[i], kicks[i], kicked[i] = 0, kicks[i]+1, now
