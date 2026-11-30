@@ -43,18 +43,21 @@ type LaneReviver interface {
 const laneCountsMagic = 0xAC
 
 var (
-	// laneQuietCheck is how often the lanes are looked at.
+	// laneQuietCheck is how often the lanes are sampled during a window
+	// (to catch peer counts moving and the peak pieces in flight).
 	laneQuietCheck = 5 * time.Second
-	// laneQuietFor is how long a lane this side keeps filling may bring the
-	// peer nothing.
+	// laneQuietFor is the length of one silence window. Each window is
+	// judged one window later so acks for pieces sent at its end have a
+	// full window to arrive, so a one-way lane is revived between one and
+	// two windows after it goes quiet (45-90 s here, 450-900 ms in tests).
 	laneQuietFor = 45 * time.Second
 	// laneQuietCooldown is the least time between two revivals of one lane:
 	// re-entering a room costs page loads, and a storm of those is how an IP
 	// gets rate-limited.
 	laneQuietCooldown = 3 * time.Minute
-	// laneQuietBusy is how many pieces must be outstanding on a lane (sent
-	// since the last check or still in flight on it) for the peer hearing
-	// none of them to mean anything.
+	// laneQuietBusy is the least number of pieces put on a lane during one
+	// window, or seen in flight on it during the window, for the peer
+	// hearing none of them to mean anything.
 	laneQuietBusy = uint64(8)
 )
 
@@ -139,16 +142,26 @@ func (s *StripedTransport) reviveLoop(cfg reviveSettings) {
 	if lanes, _ := s.snapshotLanes(); len(lanes) < 2 {
 		return // one lane carries everything or nothing; there is nothing to revive
 	}
+	// winSent, peak and carried track the window being filled; prevPut,
+	// prevPeak and prevCarried hold the window before it, which is the one
+	// judged: acks for pieces sent near the end of a window can only arrive
+	// a round trip later, so judging the window immediately would flag a
+	// healthy lane fed in its last moment.
 	var (
-		mine   [maxStripeLanes]uint64    // pieces this side has put on each lane
-		theirs [maxStripeLanes]uint32    // pieces the peer says it took off it
-		quiet  [maxStripeLanes]int       // checks in a row: filled here, nothing there
-		kicks  [maxStripeLanes]int       // revivals since the lane last carried
-		kicked [maxStripeLanes]time.Time // when the last one was
+		theirs      [maxStripeLanes]uint32
+		winSent     [maxStripeLanes]uint64
+		peak        [maxStripeLanes]uint64
+		carried     [maxStripeLanes]bool
+		prevPut     [maxStripeLanes]uint64
+		prevPeak    [maxStripeLanes]uint64
+		prevCarried [maxStripeLanes]bool
+		kicks       [maxStripeLanes]int
+		kicked      [maxStripeLanes]time.Time
+		havePrev    bool
 	)
-	need := max(int(cfg.silence/cfg.every), 1)
 	tick := time.NewTicker(cfg.every)
 	defer tick.Stop()
+	window := time.Now()
 	for {
 		select {
 		case <-s.done:
@@ -162,47 +175,66 @@ func (s *StripedTransport) reviveLoop(cfg reviveSettings) {
 		peer := s.peerGotCounts(n)
 		now := time.Now()
 		for i := 0; i < n; i++ {
-			put := sent[i] - mine[i]
-			mine[i] = sent[i]
 			if peer == nil {
-				quiet[i] = 0 // a peer that says nothing: as before this change
+				carried[i] = true // a peer that says nothing: as before this change
 				continue
 			}
-			arrived := peer[i] - theirs[i] // wraps with the counts
+			// The peer's count only grows; an ack that arrives out of order
+			// (acks ride lanes with different round trips) must not read as
+			// progress.
+			up := int32(peer[i] - theirs[i])
 			theirs[i] = peer[i]
-			rev, ok := lanes[i].(LaneReviver)
-			if !ok {
+			if up > 0 {
+				carried[i], kicks[i] = true, 0
 				continue
 			}
-			if arrived > 0 {
-				quiet[i], kicks[i] = 0, 0
-				continue
+			if flight[i] > peak[i] {
+				peak[i] = flight[i]
 			}
-			// A lane whose delay window is full takes no new pieces until
-			// the RTO frees it, so looking only at put (the rate since the
-			// last check) goes blind exactly when the lane is stuck (issue
-			// #121, 2026-11-30: an exit's lanes sat DEAD for hours while
-			// the peer reported none of them). flight (laneTx - laneAck)
-			// stays up while those pieces sit unanswered in the window and
-			// returns to 0 once they drain or are given up, avoiding false
-			// revivals on an idle lane after past loss or a peer restart.
-			outstanding := max(put, flight[i])
-			if outstanding < cfg.busy || !lanes[i].IsConnected() {
-				quiet[i] = 0 // nothing outstanding, or its carrier knows it is down
-				continue
-			}
-			quiet[i]++
-			if quiet[i] < need || now.Sub(kicked[i]) < cfg.cooldown {
-				continue
-			}
-			hard := kicks[i] > 0
-			if hard {
-				utils.Infof("[STRIPE] lane %d: %d piece(s) outstanding and the peer still takes none of them: re-entering it", i, outstanding)
-			} else {
-				utils.Infof("[STRIPE] lane %d: %d piece(s) outstanding and the peer has taken none of them for %s: reconnecting it", i, outstanding, cfg.silence)
-			}
-			rev.ReviveLane(hard)
-			quiet[i], kicks[i], kicked[i] = 0, kicks[i]+1, now
 		}
+		if now.Sub(window) < cfg.silence {
+			continue
+		}
+		// The window is over. Judge the previous window now that its pieces
+		// have had a full window for their acks to come back: a lane this
+		// side kept putting pieces on - newly sent ones (prevPut[i]) or
+		// ones still in flight on it (prevPeak[i]) - and the peer took none
+		// of them off in either window is one-way, and its carrier is asked
+		// to put the link back up. Counting over the whole window is what
+		// makes this hold: a lane whose delay window is full takes no new
+		// pieces for a round trip or two, a lane the sender has given up on
+		// only gets a probe now and then, and a single check (or several in
+		// a row) sees nothing (issue #121, 2026-11-30: an exit's lanes sat
+		// DEAD for hours while the peer reported none of them).
+		if havePrev {
+			for i := 0; i < n; i++ {
+				if prevCarried[i] || carried[i] {
+					continue // the peer took pieces off it: the lane carries
+				}
+				outstanding := max(prevPut[i], prevPeak[i])
+				if outstanding < cfg.busy {
+					continue
+				}
+				rev, ok := lanes[i].(LaneReviver)
+				if !ok || !lanes[i].IsConnected() || now.Sub(kicked[i]) < cfg.cooldown {
+					continue
+				}
+				hard := kicks[i] > 0
+				if hard {
+					utils.Infof("[STRIPE] lane %d: %d piece(s) outstanding and the peer still takes none of them: re-entering it", i, outstanding)
+				} else {
+					utils.Infof("[STRIPE] lane %d: %d piece(s) outstanding and the peer has taken none of them for %s: reconnecting it", i, outstanding, cfg.silence)
+				}
+				rev.ReviveLane(hard)
+				kicks[i]++
+				kicked[i] = now
+			}
+		}
+		for i := 0; i < n; i++ {
+			prevPut[i], prevPeak[i], prevCarried[i] = sent[i]-winSent[i], peak[i], carried[i]
+			peak[i], carried[i], winSent[i] = 0, false, sent[i]
+		}
+		havePrev = true
+		window = now
 	}
 }
