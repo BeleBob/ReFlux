@@ -196,6 +196,92 @@ func TestTelemostLoginAndCreate(t *testing.T) {
 	}
 }
 
+func TestTelemostLoginWrappedHeader(t *testing.T) {
+	const fakeSession = "3:1700000000.5.0.fake-uid-value"
+	const singleLine = "yandexuid=998877; Session_id=" + fakeSession + "; i=testval"
+
+	// Baseline: single-line form.
+	singleHome := t.TempDir()
+	t.Setenv("REFLUX_HOME", singleHome)
+	var out strings.Builder
+	if err := run([]string{"telemost", "login"}, strings.NewReader(singleLine+"\n"), &out); err != nil {
+		t.Fatalf("single-line login: %v", err)
+	}
+	sSingle := Store{Root: singleHome}
+	wantSaved, err := sSingle.telemostCookies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMeta, _, err := sSingle.telemostLogin()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wrapped over three lines: one break right after ';', one inside a value.
+	wrappedHome := t.TempDir()
+	t.Setenv("REFLUX_HOME", wrappedHome)
+	sWrapped := Store{Root: wrappedHome}
+
+	// Arguments are still refused.
+	if err := run([]string{"telemost", "login", "Session_id=from-argv"}, nil, &out); err == nil {
+		t.Fatal("login accepted cookies on argv")
+	}
+
+	// A wrapped header without Session_id= is still refused and leaves no file.
+	wrappedNoSession := "yandexuid=998877;\n  foo=part1\npart2; i=testval\n"
+	if err := run([]string{"telemost", "login"}, strings.NewReader(wrappedNoSession), &out); err == nil || !strings.Contains(err.Error(), "Session_id=") {
+		t.Fatalf("wrapped without Session_id=: err = %v", err)
+	}
+	if _, err := os.Stat(sWrapped.telemostCookiesPath()); !os.IsNotExist(err) {
+		t.Fatalf("cookies file exists after refused login: %v", err)
+	}
+
+	// Stray CR inside a line is rejected with the updated message.
+	if _, _, err := sWrapped.SaveTelemostLogin("yandexuid=998877;\rSession_id="+fakeSession, wantMeta.Saved); err == nil {
+		t.Fatal("stray CR was accepted")
+	} else if strings.Contains(err.Error(), "single line") {
+		t.Errorf("error still says single line: %v", err)
+	}
+
+	wrapped := "yandexuid=998877;\n  Session_id=3:1700000000.5.0.\nfake-uid-value; i=testval\n"
+	out.Reset()
+	if err := run([]string{"telemost", "login"}, strings.NewReader(wrapped), &out); err != nil {
+		t.Fatalf("wrapped login: %v\n%s", err, out.String())
+	}
+	if strings.Contains(out.String(), fakeSession) || strings.Contains(out.String(), "998877") {
+		t.Errorf("cookie value leaked to stdout:\n%s", out.String())
+	}
+	gotSaved, err := sWrapped.telemostCookies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotSaved != wantSaved {
+		t.Errorf("saved header = %q, want %q", gotSaved, wantSaved)
+	}
+	if gotUID := telemostSessionID(gotSaved); gotUID != fakeSession {
+		t.Errorf("session id = %q, want %q", gotUID, fakeSession)
+	}
+	gotMeta, have, err := sWrapped.telemostLogin()
+	if err != nil || !have {
+		t.Fatalf("telemostLogin: have=%v err=%v", have, err)
+	}
+	if gotMeta.Cookies != wantMeta.Cookies {
+		t.Errorf("cookie count = %d, want %d", gotMeta.Cookies, wantMeta.Cookies)
+	}
+	if fi, err := os.Stat(sWrapped.telemostCookiesPath()); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("cookies file mode = %v, err = %v", fi, err)
+	}
+
+	// CRLF-wrapped header with a Cookie: prefix yields the exact same result.
+	wrappedCRLF := "Cookie: yandexuid=998877; \r\nSession_id=3:1700000000.5.0.\r\nfake-uid-value; i=testval\r\n"
+	if _, _, err := sWrapped.SaveTelemostLogin(wrappedCRLF, wantMeta.Saved); err != nil {
+		t.Fatalf("CRLF wrapped login: %v", err)
+	}
+	if got, _ := sWrapped.telemostCookies(); got != wantSaved {
+		t.Errorf("CRLF saved header = %q, want %q", got, wantSaved)
+	}
+}
+
 func TestTelemostPriorityAndAdd(t *testing.T) {
 	// With telemost and cups together: telemost=120, cups=100, rest=50.
 	docs := []Doc{
