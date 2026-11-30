@@ -66,7 +66,7 @@ func (w *webServer) addForm(r *http.Request) (string, pageData, error) {
 	}
 	for _, p := range docs {
 		if p.User == "" && transports[p.Transport] && validURL(p.URL) == nil {
-			d.Free = append(d.Free, poolChoice{URL: p.URL, Label: p.Transport + " · " + shortDoc(p.URL), Transport: p.Transport})
+			d.Free = append(d.Free, poolChoice{URL: p.URL, Label: transportLabel(w.lang(), p.Transport) + " · " + shortDoc(p.URL), Transport: p.Transport})
 		}
 	}
 	// mail.ru first: the pool's Yandex documents may hit SmartCaptcha.

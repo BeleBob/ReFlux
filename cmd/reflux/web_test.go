@@ -311,10 +311,12 @@ func TestExpiryFromTheForm(t *testing.T) {
 
 func TestTransportFromTheLink(t *testing.T) {
 	for u, want := range map[string]string{
+		"https://telemost.yandex.ru/j/88936358186517": "telemost",
 		"https://cloud.mail.ru/public/Hw4N/auCL457qg": "mailru",
 		"https://disk.yandex.ru/i/HU63imh0dOiDRw":     "yandex",
 		"https://yandex.ru/whiteboard/?hash=abc":      "boards",
 		"https://docs.yandex.ru/edit/d/xyz?from=1":    "yandex",
+		"https://example.com/unknown/link":            "mailru",
 	} {
 		if got := transportOf(u); got != want {
 			t.Errorf("%s: %s, want %s", u, got, want)
