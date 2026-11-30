@@ -31,10 +31,24 @@ var defaultCarrierHosts = []string{"cloud.mail.ru", "docs.datacloudmail.ru", "in
 const (
 	// carrierEvery is how often the carrier hosts are resolved again.
 	carrierEvery = time.Minute
+	// carrierRetry is the pause before retrying after a carrier lookup
+	// fails. The resolver starts after the tunnels, so the first round or
+	// two can fail; waiting carrierEvery would leave the carriers on the
+	// slow Russian tunnel for a minute.
+	carrierRetry = 5 * time.Second
 	// carrierKeep is how long an address stays routed out after its host
 	// stopped resolving to it.
 	carrierKeep = 24 * time.Hour
 )
+
+// nextCarrierAt returns when the carrier hosts should be resolved next:
+// after retry when the round failed, else after every.
+func nextCarrierAt(now time.Time, failed bool, every, retry time.Duration) time.Time {
+	if failed {
+		return now.Add(retry)
+	}
+	return now.Add(every)
+}
 
 // loadCarrierHosts reads carrierFile from dir: nil when it is not there.
 func loadCarrierHosts(dir string) []string {
