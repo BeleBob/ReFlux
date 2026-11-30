@@ -117,11 +117,31 @@ func telemostCookieNames(header string) []string {
 	return names
 }
 
+// unfoldCookieHeader joins a Cookie header that was wrapped across lines by
+// a browser or terminal. Each line is trimmed and concatenated; when a wrap
+// falls right after ';', the separator space is preserved.
+func unfoldCookieHeader(text string) string {
+	var b strings.Builder
+	endsSemi := false
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if endsSemi {
+			b.WriteByte(' ')
+		}
+		b.WriteString(line)
+		endsSemi = strings.HasSuffix(line, ";")
+	}
+	return b.String()
+}
+
 // SaveTelemostLogin validates and stores a Yandex Cookie header for creating
-// Telemost meetings. It returns the saved metadata and cookie names (never
-// values).
+// Telemost meetings. Wrapped multi-line pastes are unfolded before checking.
+// It returns the saved metadata and cookie names (never values).
 func (s Store) SaveTelemostLogin(text string, now time.Time) (TelemostLogin, []string, error) {
-	header := strings.TrimSpace(text)
+	header := unfoldCookieHeader(text)
 	if len(header) >= len("cookie:") && strings.EqualFold(header[:len("cookie:")], "cookie:") {
 		header = strings.TrimSpace(header[len("cookie:"):])
 	}
@@ -129,7 +149,7 @@ func (s Store) SaveTelemostLogin(text string, now time.Time) (TelemostLogin, []s
 		return TelemostLogin{}, nil, errors.New("no cookies given on stdin")
 	}
 	if strings.ContainsAny(header, "\r\n") {
-		return TelemostLogin{}, nil, errors.New("expected a single Cookie header line")
+		return TelemostLogin{}, nil, errors.New("invalid Cookie header: expected name=value pairs separated by '; ' (pasting a wrapped header is fine)")
 	}
 	if telemostSessionID(header) == "" {
 		return TelemostLogin{}, nil, errors.New("cookies carry no Session_id= (sign in to telemost.yandex.ru and copy the Cookie header)")
@@ -217,7 +237,7 @@ func cmdTelemost(s Store, args []string, stdin io.Reader, stdout io.Writer) erro
 		if len(args) > 1 {
 			return errors.New("telemost login reads the Cookie header from stdin only, never from arguments (usage: reflux telemost login)")
 		}
-		fmt.Fprintln(stdout, "Paste the Cookie header of telemost.yandex.ru, then Ctrl+D:")
+		fmt.Fprintln(stdout, "Paste the Cookie header of telemost.yandex.ru (pasting a wrapped header is fine), then Ctrl+D:")
 		text, err := io.ReadAll(io.LimitReader(stdin, 1<<20))
 		if err != nil {
 			return err
