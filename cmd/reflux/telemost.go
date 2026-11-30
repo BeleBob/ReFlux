@@ -1,0 +1,348 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// Yandex Telemost meetings. A meeting is created once through the owner's
+// Yandex account; joining an existing meeting needs no cookies, so nodes
+// and apps connect anonymously using only the meeting URL.
+//
+//	telemost/cookies     the Cookie header of telemost.yandex.ru (0600)
+//	telemost/login.json  when the cookies were saved and how many (TelemostLogin)
+//
+// Cookies are read from stdin only, never from command-line arguments, and
+// their values are never printed or written into login.json.
+
+const (
+	telemostType    = "telemost"
+	telemostDirName = "telemost"
+	// telemostPriority is a Telemost meeting's priority: the fastest
+	// carrier (~245 KB/s on a mobile network vs ~50 for cups.online), so
+	// it takes the flows ahead of cups.online (100) and documents (50).
+	telemostPriority = 120
+
+	// Copied from transport/yandex/telemost.go (unexported telemostUserAgent).
+	telemostUserAgent     = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36"
+	telemostClientVersion = "211.2.0"
+)
+
+// telemostAPI is the Telemost conference API base URL; tests point it at an
+// httptest server.
+var telemostAPI = "https://cloud-api.yandex.ru/telemost_front/v2/telemost"
+
+func isTelemost(d Doc) bool { return d.Transport == telemostType }
+
+func (s Store) telemostDir() string         { return filepath.Join(s.Root, telemostDirName) }
+func (s Store) telemostCookiesPath() string { return filepath.Join(s.telemostDir(), "cookies") }
+func (s Store) telemostStatePath() string   { return filepath.Join(s.telemostDir(), "login.json") }
+
+// TelemostLogin records when the Yandex Telemost cookies were saved; it
+// carries no secrets.
+type TelemostLogin struct {
+	Saved   time.Time `json:"saved,omitzero"`
+	Cookies int       `json:"cookies,omitempty"`
+}
+
+// telemostLogin returns the recorded metadata and whether cookies exist.
+func (s Store) telemostLogin() (TelemostLogin, bool, error) {
+	var st TelemostLogin
+	if _, err := os.Stat(s.telemostCookiesPath()); errors.Is(err, os.ErrNotExist) {
+		return st, false, nil
+	} else if err != nil {
+		return st, false, err
+	}
+	b, err := os.ReadFile(s.telemostStatePath())
+	if errors.Is(err, os.ErrNotExist) {
+		return st, true, nil
+	}
+	if err != nil {
+		return st, true, err
+	}
+	return st, true, json.Unmarshal(b, &st)
+}
+
+// telemostCookies returns the saved Cookie header, or "" when none is saved.
+func (s Store) telemostCookies() (string, error) {
+	b, err := os.ReadFile(s.telemostCookiesPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	return strings.TrimSpace(string(b)), err
+}
+
+func (s Store) saveTelemostState(st TelemostLogin) error {
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(s.telemostStatePath(), append(b, '\n'))
+}
+
+// telemostSessionID extracts the value of Session_id= from a Cookie header,
+// matching transport/yandex/telemost.go's extractUserIDFromCookie.
+func telemostSessionID(cookies string) string {
+	for _, part := range strings.Split(cookies, ";") {
+		part = strings.TrimSpace(part)
+		if strings.HasPrefix(part, "Session_id=") {
+			return strings.TrimPrefix(part, "Session_id=")
+		}
+	}
+	return ""
+}
+
+// telemostCookieNames returns only the names present in a Cookie header.
+func telemostCookieNames(header string) []string {
+	var names []string
+	for _, part := range strings.Split(header, ";") {
+		part = strings.TrimSpace(part)
+		if name, _, ok := strings.Cut(part, "="); ok {
+			name = strings.TrimSpace(name)
+			if name != "" {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
+}
+
+// SaveTelemostLogin validates and stores a Yandex Cookie header for creating
+// Telemost meetings. It returns the saved metadata and cookie names (never
+// values).
+func (s Store) SaveTelemostLogin(text string, now time.Time) (TelemostLogin, []string, error) {
+	header := strings.TrimSpace(text)
+	if len(header) >= len("cookie:") && strings.EqualFold(header[:len("cookie:")], "cookie:") {
+		header = strings.TrimSpace(header[len("cookie:"):])
+	}
+	if header == "" {
+		return TelemostLogin{}, nil, errors.New("no cookies given on stdin")
+	}
+	if strings.ContainsAny(header, "\r\n") {
+		return TelemostLogin{}, nil, errors.New("expected a single Cookie header line")
+	}
+	if telemostSessionID(header) == "" {
+		return TelemostLogin{}, nil, errors.New("cookies carry no Session_id= (sign in to telemost.yandex.ru and copy the Cookie header)")
+	}
+	names := telemostCookieNames(header)
+	if err := writeFileAtomic(s.telemostCookiesPath(), []byte(header+"\n")); err != nil {
+		return TelemostLogin{}, nil, err
+	}
+	st := TelemostLogin{Saved: now, Cookies: len(names)}
+	if err := s.saveTelemostState(st); err != nil {
+		return TelemostLogin{}, nil, err
+	}
+	return st, names, nil
+}
+
+// createTelemostMeeting creates a Yandex Telemost conference with the given
+// Cookie header and returns its meeting URL.
+func createTelemostMeeting(cookies string) (string, error) {
+	uid := telemostSessionID(cookies)
+	if uid == "" {
+		return "", errors.New("saved Yandex Telemost cookies carry no Session_id=: run 'reflux telemost login' again")
+	}
+	apiURL := telemostAPI + "/conferences?next_gen_media_platform_allowed=true"
+	req, err := http.NewRequest(http.MethodPost, apiURL, bytes.NewBufferString("{}"))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.6")
+	req.Header.Set("Client-Instance-Id", uuid.New().String())
+	req.Header.Set("Cookie", cookies)
+	req.Header.Set("X-Uid", uid)
+	req.Header.Set("Origin", "https://telemost.yandex.ru")
+	req.Header.Set("Referer", "https://telemost.yandex.ru/")
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Site", "same-site")
+	req.Header.Set("User-Agent", telemostUserAgent)
+	req.Header.Set("X-Telemost-Client-Version", telemostClientVersion)
+	req.Header.Set("content-type", "application/json")
+	req.Header.Set("idempotency-key", uuid.New().String())
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("telemost API request: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("telemost API response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		msg := strings.TrimSpace(string(body))
+		if len(msg) > 200 {
+			msg = msg[:200] + "..."
+		}
+		return "", fmt.Errorf("telemost API returned status %d: %s", resp.StatusCode, msg)
+	}
+	var out struct {
+		URI string `json:"uri"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return "", fmt.Errorf("parse telemost API response: %w", err)
+	}
+	if err := validURL(out.URI); err != nil {
+		return "", fmt.Errorf("telemost API returned no usable meeting uri: %w", err)
+	}
+	return out.URI, nil
+}
+
+// cmdTelemost is `reflux telemost [status | login | create [--no-apply] [<client>]]`.
+func cmdTelemost(s Store, args []string, stdin io.Reader, stdout io.Writer) error {
+	sub := "status"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	switch sub {
+	case "status":
+		if len(args) > 1 {
+			return errors.New("usage: reflux telemost [status | login | create [--no-apply] [<client>]]")
+		}
+		return printTelemostStatus(s, stdout)
+	case "login":
+		if len(args) > 1 {
+			return errors.New("telemost login reads the Cookie header from stdin only, never from arguments (usage: reflux telemost login)")
+		}
+		fmt.Fprintln(stdout, "Paste the Cookie header of telemost.yandex.ru, then Ctrl+D:")
+		text, err := io.ReadAll(io.LimitReader(stdin, 1<<20))
+		if err != nil {
+			return err
+		}
+		if err := s.Init(); err != nil {
+			return err
+		}
+		_, names, err := s.SaveTelemostLogin(string(text), time.Now())
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Yandex Telemost: saved %d cookie(s) (%s) to %s.\n", len(names), strings.Join(names, ", "), s.telemostCookiesPath())
+		return nil
+	case "create":
+		return cmdTelemostCreate(s, args[1:], stdout)
+	}
+	return errors.New("usage: reflux telemost [status | login | create [--no-apply] [<client>]]")
+}
+
+func cmdTelemostCreate(s Store, args []string, stdout io.Writer) error {
+	fs := newFlagSet("telemost create")
+	noApply := fs.Bool("no-apply", false, "do not restart the node")
+	var pos []string
+	for rest := args; ; {
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		pos = append(pos, fs.Arg(0))
+		rest = fs.Args()[1:]
+	}
+	if len(pos) > 1 {
+		return errors.New("usage: reflux telemost create [--no-apply] [<client>]")
+	}
+	var name string
+	if len(pos) == 1 {
+		name = pos[0]
+		c, err := s.Get(name)
+		if err != nil {
+			return err
+		}
+		if len(c.Docs()) >= maxDocs {
+			return fmt.Errorf("%s has %d documents already, the most a client gets", name, maxDocs)
+		}
+	}
+	cookies, err := s.telemostCookies()
+	if err != nil {
+		return err
+	}
+	if cookies == "" {
+		return errors.New("no Yandex Telemost cookies saved: run 'reflux telemost login' first")
+	}
+	uri, err := createTelemostMeeting(cookies)
+	if err != nil {
+		return err
+	}
+	d := Doc{Transport: telemostType, URL: uri}
+	if name == "" {
+		if err := s.Init(); err != nil {
+			return err
+		}
+		if _, err := s.addToPool([]Doc{d}); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Created telemost meeting and added to %s: %s\n", s.poolPath(), uri)
+		return nil
+	}
+	c, err := s.AddDoc(name, d)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "%s: telemost meeting added as document %d (priority %d): %s\n", c.Name, len(c.Docs()), telemostPriority, uri)
+	if !*noApply && c.Active(time.Now()) {
+		if err := apply(s, stdout); err != nil {
+			return fmt.Errorf("changed, but restarting the node failed: %w", err)
+		}
+	} else {
+		if err := s.SyncConf(c); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(stdout, "The app picks the change up over the channel by itself (ConfigOffer), or import the new link: reflux show %s\n", c.Name)
+	return nil
+}
+
+func printTelemostStatus(s Store, stdout io.Writer) error {
+	st, have, err := s.telemostLogin()
+	if err != nil {
+		return err
+	}
+	switch {
+	case !have:
+		fmt.Fprintln(stdout, "Yandex Telemost: no cookies saved (paste the Cookie header of telemost.yandex.ru into: reflux telemost login)")
+	case st.Saved.IsZero():
+		fmt.Fprintln(stdout, "Yandex Telemost: cookies saved (time unknown)")
+	default:
+		fmt.Fprintf(stdout, "Yandex Telemost: cookies saved %s (%d cookie(s))\n", st.Saved.Local().Format("02.01 15:04"), st.Cookies)
+	}
+	clients, err := s.List()
+	if err != nil {
+		return err
+	}
+	var rows []struct {
+		name string
+		url  string
+	}
+	for _, c := range clients {
+		for _, d := range c.Docs() {
+			if isTelemost(d) {
+				rows = append(rows, struct {
+					name string
+					url  string
+				}{name: c.Name, url: d.URL})
+			}
+		}
+	}
+	if len(rows) == 0 {
+		fmt.Fprintln(stdout, "Clients with telemost: none.")
+		return nil
+	}
+	fmt.Fprintln(stdout, "Clients with telemost:")
+	for _, r := range rows {
+		fmt.Fprintf(stdout, "  %-16s %s\n", r.name, r.url)
+	}
+	return nil
+}

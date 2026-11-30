@@ -59,6 +59,11 @@ USAGE
                            opens documents for a signed-in account only): its
                            state; login takes the cookies of cloud.mail.ru
                            (a file, or pasted) and checks them; check again
+  reflux telemost [login | create [<client>]]
+                           Yandex Telemost meetings (the fastest carrier,
+                           priority 120; joining needs no cookies): status,
+                           login saves the Yandex Cookie header from stdin,
+                           create makes a meeting for a client or the pool
   reflux revoke <name> [--yes]
   reflux apply [--dry-run] render compose.yml and start/stop containers
   reflux update            pull new images, apply, remove old ReFlux images
@@ -240,6 +245,8 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		return cmdPool(s, rest, stdout)
 	case "cups":
 		return cmdCups(s, rest, stdout)
+	case "telemost":
+		return cmdTelemost(s, rest, stdin, stdout)
 	case "heal":
 		return heal(s, stdout)
 	case "doctor":
@@ -266,7 +273,7 @@ const imageSourceLabel = "org.opencontainers.image.source=https://github.com/Bel
 // changes are the commands that change the data directory or the
 // containers; they run one at a time (Store.Lock).
 var changes = map[string]bool{
-	"docs": true, "pool": true, "requests": true, "mailru": true, "cups": true,
+	"docs": true, "pool": true, "requests": true, "mailru": true, "cups": true, "telemost": true,
 	"add": true, "pause": true, "resume": true, "expire": true, "revoke": true, "rename": true, "gateway": true,
 	"apply": true, "update": true, "restart": true, "heal": true, "backup": true, "restore": true,
 }
