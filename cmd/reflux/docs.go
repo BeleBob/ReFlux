@@ -77,14 +77,19 @@ func carrierNames(docs []Doc) []string {
 // documents that reach the peer and a dead one simply drops out. Since
 // 2026-10-14 mail.ru lets a connection carry only about 9 KB/s; with
 // distinct priorities (100, 90, ...) everything went over the main document
-// and the others idled. cups.online rooms carry much more: with rooms, they
-// take the flows and the documents stand by (cups.go).
+// and the others idled. A Yandex Telemost meeting is the fastest carrier
+// (~245 KB/s on a mobile network against cups.online's ~50), so it gets
+// 120 (telemost.go) and cups.online rooms keep 100 (cups.go); while either
+// is present the rest stand by at 50.
 func docPriority(docs []Doc, i int) int {
+	if isTelemost(docs[i]) {
+		return telemostPriority
+	}
 	if isCups(docs[i]) {
 		return cupsPriority
 	}
 	for _, d := range docs {
-		if isCups(d) {
+		if isTelemost(d) || isCups(d) {
 			return docsPriority
 		}
 	}

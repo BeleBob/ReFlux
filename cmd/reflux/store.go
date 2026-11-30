@@ -80,8 +80,9 @@ func (a TGAccount) String() string {
 
 // Transports a channel can use. vyandex needs a Yandex login (a cookies
 // file) and cupsonline creates its rooms at start: both need more than a
-// URL, so they are left out for now.
-var transports = map[string]bool{"mailru": true, "yandex": true, "boards": true}
+// URL, so they are left out for now. telemost meetings join anonymously
+// once created (`reflux telemost create`).
+var transports = map[string]bool{"mailru": true, "yandex": true, "boards": true, "telemost": true}
 
 var nameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
 
