@@ -126,7 +126,10 @@ func TestStripedRevivesALaneThatStopsCarrying(t *testing.T) {
 		}
 	}()
 
-	waitUntil(t, 5*time.Second, "every lane to carry", func() bool {
+	// Use the shared waitDeadline: the in-memory harness can leave a lane
+	// unfed for seconds when another pump drains the queue (see
+	// striped_alllanes_test.go).
+	waitUntil(t, waitDeadline, "every lane to carry", func() bool {
 		for i := 0; i < lanes; i++ {
 			if B.laneRecv[i].Load() == 0 {
 				return false
@@ -140,13 +143,13 @@ func TestStripedRevivesALaneThatStopsCarrying(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	before := B.laneRecv[0].Load()
 
-	waitUntil(t, 10*time.Second, "the one-way lane to be revived", func() bool {
+	waitUntil(t, waitDeadline, "the one-way lane to be revived", func() bool {
 		return len(aEnds[0].revivals()) > 0
 	})
 	if hard := aEnds[0].revivals()[0]; hard {
 		t.Error("the first revival must be the cheap one (a reconnect), not a re-entry")
 	}
-	waitUntil(t, 5*time.Second, "the revived lane to carry again", func() bool {
+	waitUntil(t, waitDeadline, "the revived lane to carry again", func() bool {
 		return B.laneRecv[0].Load() > before
 	})
 	for i := 1; i < lanes; i++ {
@@ -206,7 +209,7 @@ func TestStripedRevivalEscalatesToAReEntry(t *testing.T) {
 		}
 	}()
 
-	waitUntil(t, 10*time.Second, "the revival to escalate", func() bool {
+	waitUntil(t, waitDeadline, "the revival to escalate", func() bool {
 		for _, hard := range ends[0].revivals() {
 			if hard {
 				return true
