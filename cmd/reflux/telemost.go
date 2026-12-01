@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"os"
@@ -37,6 +38,11 @@ const (
 	// and has nothing to extend it with, so a carrier on a Telemost meeting
 	// needs a fresh one every day (reflux telemost renew).
 	telemostRenewBefore = 6 * time.Hour
+	// telemostRenewHour is the local hour when a meeting that is running out
+	// is replaced by itself: the node restarts for a few seconds, so it
+	// happens while nobody is usually online. A meeting that has already
+	// stopped working is replaced at once, whatever the hour.
+	telemostRenewHour = 4
 
 	// Copied from transport/yandex/telemost.go (unexported telemostUserAgent).
 	telemostUserAgent     = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36"
@@ -470,6 +476,62 @@ func cmdTelemostCreate(s Store, args []string, stdout io.Writer) error {
 	return nil
 }
 
+// renewTelemost replaces one client's meeting before its 24 hours are over:
+// one client per round, because the API call is slow and the node restarts
+// when the document changes. The doctor warns the owner and this keeps the
+// carrier alive without him.
+func (s Store) renewTelemost(now time.Time) ([]docChange, error) {
+	cookies, err := s.telemostCookies()
+	if err != nil || cookies == "" {
+		return nil, nil // the doctor tells; without cookies nothing can be made
+	}
+	meetings, err := s.telemostMeetings()
+	if err != nil {
+		return nil, err
+	}
+	clients, err := s.List()
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range clients {
+		if !c.Active(now) {
+			continue
+		}
+		i := -1
+		for j, d := range c.Docs() {
+			if isTelemost(d) {
+				i = j
+				break
+			}
+		}
+		if i < 0 {
+			continue
+		}
+		left := meetings[c.Name].Expires.Sub(now)
+		if meetings[c.Name].Expires.IsZero() {
+			continue
+		}
+		if left > 0 && (left >= telemostRenewBefore || now.Hour() != telemostRenewHour) {
+			continue
+		}
+		uri, expires, err := createTelemostMeeting(cookies)
+		if err != nil {
+			return nil, nil // the doctor shows why; the next round asks again
+		}
+		old := c.Docs()[i]
+		d := Doc{Transport: telemostType, URL: uri}
+		c.setDoc(i, d)
+		if err := s.Save(c); err != nil {
+			return nil, err
+		}
+		if err := s.recordTelemostMeeting(c.Name, TelemostExpiry{Created: now, Expires: expires}); err != nil {
+			return nil, err
+		}
+		return []docChange{{Telemost: true, Doc: old, Client: c.Name, New: &d}}, nil
+	}
+	return nil, nil
+}
+
 // cmdTelemostRenew replaces a client's Telemost meeting with a fresh one.
 // The API gives every meeting 24 h and cannot extend it or hand out a
 // permanent room, so a client that must keep the carrier calls this before
@@ -520,18 +582,17 @@ func cmdTelemostRenew(s Store, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	// RemoveDoc, not TakeDoc: a meeting is good for one run and must never
-	// reach the pool the way a room or a document would.
-	if _, err := s.RemoveDoc(name, idx); err != nil {
-		return err
-	}
-	if c, err = s.AddDoc(name, Doc{Transport: telemostType, URL: uri}); err != nil {
+	// The meeting takes the old one's place: the document order (and with it
+	// the priority) stays, and the old link never reaches the pool the way a
+	// room or a document would.
+	c.setDoc(idx, Doc{Transport: telemostType, URL: uri})
+	if err := s.Save(c); err != nil {
 		return err
 	}
 	if err := s.recordTelemostMeeting(name, TelemostExpiry{Created: time.Now(), Expires: expires}); err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "%s: new telemost meeting as document %d (priority %d): %s\n", c.Name, len(c.Docs()), telemostPriority, uri)
+	fmt.Fprintf(stdout, "%s: new telemost meeting as document %d (priority %d): %s\n", c.Name, idx+1, telemostPriority, uri)
 	if !*noApply && c.Active(time.Now()) {
 		if err := apply(s, stdout); err != nil {
 			return fmt.Errorf("changed, but restarting the node failed: %w", err)
@@ -543,6 +604,15 @@ func cmdTelemostRenew(s Store, args []string, stdout io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "The app picks the change up over the channel by itself (ConfigOffer), or import the new link: reflux show %s\n", c.Name)
 	return nil
+}
+
+// telemostChangeMessage tells the owner that a meeting was replaced.
+func telemostChangeMessage(ch docChange) (string, []any) {
+	e := html.EscapeString
+	if ch.Err != nil {
+		return "docs.telemost.failed", []any{e(ch.Client), e(ch.Err.Error())}
+	}
+	return "docs.telemost.renewed", []any{e(ch.Client)}
 }
 
 func printTelemostStatus(s Store, stdout io.Writer) error {

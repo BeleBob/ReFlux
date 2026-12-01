@@ -126,6 +126,9 @@ func docChangeMessage(ch docChange) (string, []any) {
 	if ch.Cups {
 		return cupsChangeMessage(ch)
 	}
+	if ch.Telemost {
+		return telemostChangeMessage(ch)
+	}
 	if ch.Backup {
 		if ch.Err != nil {
 			return "docs.backup.failed", []any{e(ch.Client), e(ch.Err.Error())}
