@@ -590,7 +590,7 @@ func printTelemostStatus(s Store, stdout io.Writer) error {
 	for _, r := range rows {
 		line := fmt.Sprintf("  %-16s %s", r.name, r.url)
 		if !r.expires.IsZero() {
-			line += fmt.Sprintf("  (works until %s, %s left)", r.expires.Local().Format("02.01 15:04"), durationPhrase(time.Until(r.expires)))
+			line += fmt.Sprintf("  (works until %s, %s left)", r.expires.Local().Format("02.01 15:04"), durationIn(langEN, time.Until(r.expires)))
 		}
 		fmt.Fprintln(stdout, line)
 	}

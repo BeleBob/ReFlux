@@ -590,3 +590,30 @@ func TestTelemostMeetingNeverGoesToThePool(t *testing.T) {
 		t.Errorf("the meeting was quarantined: %+v", st.Docs)
 	}
 }
+
+// The status line renders the time left, not a phrase placeholder.
+func TestTelemostStatusShowsTheTimeLeft(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("REFLUX_HOME", home)
+	fakeDocker(t, "")
+	s := Store{Root: home}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddDoc("phone", Doc{Transport: telemostType, URL: "https://telemost.yandex.ru/j/55555555555555"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.recordTelemostMeeting("phone", TelemostExpiry{Created: time.Now(), Expires: time.Now().Add(23*time.Hour + 30*time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	if err := run([]string{"telemost"}, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); !strings.Contains(got, "works until") || !strings.Contains(got, "23h left") {
+		t.Errorf("status = %q, want the time left", got)
+	}
+	if strings.Contains(out.String(), "dur.") {
+		t.Errorf("status shows a raw phrase: %q", out.String())
+	}
+}
