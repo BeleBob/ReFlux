@@ -432,7 +432,7 @@ func (c *benchConn) handle(line []byte, now time.Time) {
 	for _, x := range cur {
 		nums = append(nums, uint64(x.Row), uint64(x.Column))
 	}
-	b := bytesFromNumbers(nums)
+	b := bytesFromNumbers(nums, legacyPacking)
 	if len(b) < 2 {
 		return
 	}
@@ -509,7 +509,7 @@ func (c *benchConn) sendPhase(phase byte, mode benchMode, size int, end time.Tim
 			"rpc": map[string]interface{}{
 				"method": "shared_editor_change_cursors",
 				"data": map[string]interface{}{
-					"cursors": cursorsFromBytes(payload), "ranges": []interface{}{},
+					"cursors": cursorsFromBytes(payload, legacyPacking), "ranges": []interface{}{},
 					"room": c.auth.roomUUID, "user": c.auth.userUUID,
 				},
 			},

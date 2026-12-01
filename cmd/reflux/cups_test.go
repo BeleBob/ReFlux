@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -333,6 +335,66 @@ func TestRoomsWithoutSessionAreRenewed(t *testing.T) {
 	}
 	if roomCount(cupsURL(t, s)) != cupsRooms {
 		t.Fatalf("the client has %q", cupsURL(t, s))
+	}
+}
+
+// v3List packs rooms with their session the way the tool did before
+// 2026-12-01, when cups.online began moving cursor numbers.
+func v3List(t *testing.T, ids []string, until time.Time) string {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{"v": 3, "rooms": ids, "sid": "old-session", "until": until.Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+// A v3 list still carries its session, but its numbers no longer come back
+// from cups.online, so the rooms are replaced while the session lasts.
+func TestOldFormatRoomsAreRenewed(t *testing.T) {
+	s := Store{Root: t.TempDir()}
+	clientWithRooms(t, s, v3List(t, testRooms, time.Now().Add(48*time.Hour)))
+	fakeEgressCheck(t)
+	made, _ := roomsMaker(t)
+	changes, _, err := s.checkDocs(time.Now())
+	var renewed *docChange
+	for i := range changes {
+		if changes[i].Cups {
+			renewed = &changes[i]
+		}
+	}
+	if err != nil || renewed == nil || !strings.Contains(renewed.Reason, "old format") {
+		t.Fatalf("changes %+v %v", changes, err)
+	}
+	if *made != 1 {
+		t.Fatalf("made rooms %d times", *made)
+	}
+	if l, err := cupsonline.ParseRoomList(cupsURL(t, s)); err != nil || l.Version != 4 {
+		t.Fatalf("the client got %q (%+v, %v), want the current format", cupsURL(t, s), l, err)
+	}
+}
+
+// An egress from before 2026-12-01 makes v3 lists too: they are refused
+// rather than handed out, and the doctor says to update.
+func TestOldFormatEgressRoomsAreRefused(t *testing.T) {
+	s := Store{Root: t.TempDir()}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	fakeEgressCheck(t)
+	fakeRooms = func(n int) (string, error) {
+		return v3List(t, testRooms, time.Now().Add(14*24*time.Hour)), nil
+	}
+	t.Cleanup(func() { fakeRooms = nil })
+	if changes, _, _ := s.checkDocs(time.Now()); len(changes) != 0 {
+		t.Fatalf("changes %+v", changes)
+	}
+	if c, _ := s.Get("phone"); c.cupsIndex() >= 0 {
+		t.Fatalf("the client got old-format rooms: %+v", c)
+	}
+	st, _ := s.loadDocsState()
+	if !strings.Contains(st.Cups.Error, "old format") || !strings.Contains(st.Cups.Error, "update the images") {
+		t.Fatalf("cups state %+v", st.Cups)
 	}
 }
 

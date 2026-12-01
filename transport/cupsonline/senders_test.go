@@ -16,7 +16,7 @@ func cursorMessage(t *testing.T, from string, chunk []byte) []byte {
 	raw, err := json.Marshal(map[string]interface{}{
 		"push": map[string]interface{}{"pub": map[string]interface{}{"data": map[string]interface{}{
 			"type":    "cursors_update",
-			"payload": map[string]interface{}{"user_uuid": from, "cursors": cursorsFromBytes(blob)},
+			"payload": map[string]interface{}{"user_uuid": from, "cursors": cursorsFromBytes(blob, legacyPacking)},
 		}}},
 	})
 	if err != nil {
@@ -102,5 +102,53 @@ func TestALostMessageDoesNotStallTheStream(t *testing.T) {
 	w.handleMessage(cursorMessage(t, "exit", stream[8000:]))
 	if len(got) != 3 || !bytes.Equal(got[2], big) {
 		t.Fatalf("a split packet came out %d packets, last %d bytes", len(got), len(got[len(got)-1]))
+	}
+}
+
+// A message whose integer count is odd ends on a zero column, and cups.online
+// moves every cursor past the first by up to ±10 000: that zero comes back
+// negative half the time. Reading the message must not fail over it - a
+// number the reader cannot take as an integer used to drop the whole piece,
+// and only the row is required to be one.
+func TestMovedZeroColumnStillReads(t *testing.T) {
+	packet := []byte("a packet of twenty-eight b") // 26+2 → the frame is 28 bytes
+	if len(packet) != 26 {
+		t.Fatalf("the packet is %d bytes, the count below is tuned to 26", len(packet))
+	}
+	frame := binary.BigEndian.AppendUint16(nil, uint16(len(packet)))
+	frame = append(frame, packet...)
+	blob := binary.BigEndian.AppendUint16(nil, uint16(4+len(frame))) // the tag rides in the length
+	blob = append(blob, 5, 6, 7, 8)                                  // the peer's sender tag
+	blob = append(blob, frame...)
+	nums := packNumbers(blob, safePacking)
+	if len(nums)%2 == 0 {
+		t.Fatalf("%d integers: want an odd count so the last cursor has a zero column", len(nums))
+	}
+	cursors := cursorsFromBytes(blob, safePacking)
+	last := cursors[len(cursors)-1]
+	if last["column"] != uint64(0) {
+		t.Fatalf("the last cursor's column is %v, want 0", last["column"])
+	}
+	// As measured, the server moves it either way; the push carries it as a
+	// negative JSON number.
+	last["column"] = int64(-9526)
+
+	raw, err := json.Marshal(map[string]interface{}{
+		"push": map[string]interface{}{"pub": map[string]interface{}{"data": map[string]interface{}{
+			"type":    "cursors_update",
+			"payload": map[string]interface{}{"user_uuid": "peer", "cursors": cursors},
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got [][]byte
+	w := &cupsWS{config: DefaultCupsonlineConfig(), stats: &channelStats{}, packing: safePacking,
+		tag: []byte{1, 2, 3, 4}, onData: func(p []byte) { got = append(got, append([]byte(nil), p...)) }}
+	w.authPtr.Store(&cupsAuth{userUUID: "me"})
+
+	w.handleReply(raw)
+	if len(got) != 1 || !bytes.Equal(got[0], packet) {
+		t.Fatalf("got %d packets (%q), want %q", len(got), got, packet)
 	}
 }

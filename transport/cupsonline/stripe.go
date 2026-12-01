@@ -14,7 +14,7 @@ import (
 // frames that overtake each other between rooms.
 
 // stripePieceBytes is sized so a few whole pieces fill a cups message
-// (MaxMessageData, now 12288) with room to spare, less the piece's length
+// (MaxMessageData, now 10240) with room to spare, less the piece's length
 // prefix and the stripe's header and flag. Pieces this size let ~6 of them
 // ride one message; a short one (the tail of a frame, an ack) leaves room
 // for others. Pieces as big as a whole message left the average message half

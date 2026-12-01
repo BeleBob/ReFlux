@@ -192,7 +192,7 @@ func TestLiveThroughputCalibrate(t *testing.T) {
 	exit := mustStart(t, "", false, cfg)
 	// Measure one channel: the client joins only the first room, so the whole
 	// offered load rides that single channel at the interval under test.
-	oneRoom := packRooms(exit.RoomUUIDs()[:1])
+	oneRoom := listFor(exit, exit.RoomUUIDs()[:1])
 	waitFor(t, 60*time.Second, "exit up", func() bool { return allConnected(exit) })
 
 	const m, size = 120, 8 << 10

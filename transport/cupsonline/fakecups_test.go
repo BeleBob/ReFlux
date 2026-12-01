@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	mathrand "math/rand"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -51,6 +52,11 @@ type fakeCups struct {
 	// relaying it, as the real server does to a room sending near its limit.
 	dropEvery int
 	relayed   int
+	// drift > 0 moves every cursor past the first by up to drift either way,
+	// as cups.online has done since 2026-12-01 (measured: uniform in
+	// ±10 000 whatever the magnitude, a fresh draw per message, the first
+	// cursor left exact). A message packed the old way comes back mangled.
+	drift int
 	// rateLimit > 0 takes that many cursor messages per rateWindow (all
 	// rooms, all connections: the real limit is per address) and answers the
 	// rest with 429, as cups.online has done since November 2026.
@@ -276,6 +282,7 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 			if d := cmd.RPC.Data; cmd.RPC.Method == "shared_editor_change_cursors" && len(d.Cursors) > 0 {
 				// Model the real server: a non-numeric row/column is rejected,
 				// anything else is relayed verbatim and in order.
+				drift := f.driftAmount()
 				cursors := make([]any, len(d.Cursors))
 				for i, cur := range d.Cursors {
 					row, errR := cur.Row.Int64()
@@ -285,6 +292,11 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 						cursors = nil
 						break
 					}
+					if drift > 0 && i > 0 {
+						// The real server leaves the first cursor alone.
+						row += mathrand.Int63n(int64(2*drift+1)) - int64(drift)
+						col += mathrand.Int63n(int64(2*drift+1)) - int64(drift)
+					}
 					cursors[i] = map[string]any{"row": row, "column": col}
 				}
 				if cursors != nil {
@@ -293,6 +305,21 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+// driftAmount is how far this fake moves cursor numbers, 0 for not at all.
+func (f *fakeCups) driftAmount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.drift
+}
+
+// setDrift starts moving every cursor past the first, like the real server
+// since 2026-12-01.
+func (f *fakeCups) setDrift(by int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.drift = by
 }
 
 // relay hands a cursor update to everyone in the room, the sender included,
@@ -415,12 +442,26 @@ func mustStart(t *testing.T, url string, isClient bool, cfg CupsonlineConfig) *p
 	return p
 }
 
+// clientList is the --url a client of exit gets: the list the exit prints,
+// which carries the format its rooms use (a session list, with the packing
+// that survives the server moving the numbers).
+func clientList(exit *peer) string { return exit.RoomList() }
+
+// listFor packs ids in exit's format, for a client that joins only some of
+// the exit's rooms.
+func listFor(exit *peer, ids []string) string {
+	if exit.sid != "" {
+		return packSessionRooms(ids, exit.sid, exit.until)
+	}
+	return packRooms(ids)
+}
+
 // startPair brings up an exit node that creates the rooms and a client that
 // joins them from the printed string, and waits until every channel is up.
 func startPair(t *testing.T, cfg CupsonlineConfig) (exit, client *peer) {
 	t.Helper()
 	exit = mustStart(t, "", false, cfg)
-	client = mustStart(t, packRooms(exit.RoomUUIDs()), true, cfg)
+	client = mustStart(t, clientList(exit), true, cfg)
 	waitFor(t, 5*time.Second, "all channels up", func() bool {
 		return allConnected(exit) && allConnected(client)
 	})
@@ -640,7 +681,7 @@ func TestRunningTransportKeepsItsRoomURL(t *testing.T) {
 	exit := mustStart(t, "", false, cfg)
 	ids := exit.RoomUUIDs()
 	f.locked(func() { f.failPages[ids[1]] = 3 })
-	client := mustStart(t, packRooms(ids), true, cfg)
+	client := mustStart(t, clientList(exit), true, cfg)
 
 	baseRoomURL = "http://127.0.0.1:1/live-coding/" // restored by newFakeCups
 	waitFor(t, 5*time.Second, "late room joined at the transport's own URL", func() bool {
@@ -657,7 +698,7 @@ func TestClientRetriesRoomItCouldNotEnterAtStart(t *testing.T) {
 	ids := exit.RoomUUIDs()
 	f.locked(func() { f.failPages[ids[1]] = 3 })
 
-	client := mustStart(t, packRooms(ids), true, cfg)
+	client := mustStart(t, clientList(exit), true, cfg)
 	if len(client.wss) != len(ids) {
 		t.Fatalf("client keeps %d of %d rooms", len(client.wss), len(ids))
 	}
@@ -689,7 +730,7 @@ func TestExitKeepsSavedRoomsThroughNetworkTrouble(t *testing.T) {
 	cfg := fastConfig()
 	first := mustStart(t, "", false, cfg)
 	ids := first.RoomUUIDs()
-	packed := packRooms(ids)
+	packed := clientList(first)
 	first.Stop()
 	created := f.roomsCreated()
 
@@ -725,7 +766,7 @@ func TestExitKeepsSavedRoomsThroughNetworkTrouble(t *testing.T) {
 func TestClientWithoutReachableRoomsFails(t *testing.T) {
 	f := newFakeCups(t)
 	exit := mustStart(t, "", false, fastConfig())
-	packed := packRooms(exit.RoomUUIDs())
+	packed := clientList(exit)
 	f.locked(func() { f.failJoins = true })
 	if _, err := startPeer(t, packed, true, fastConfig()); err == nil {
 		t.Fatal("client with no room to enter must not report success")
@@ -791,29 +832,64 @@ func TestLargePacketsSplitAndReassemble(t *testing.T) {
 }
 
 func TestNumberPackingRoundTrips(t *testing.T) {
-	for _, n := range []int{0, 1, 2, 5, 6, 7, 11, 12, 13, 100, 4096} {
-		in := make([]byte, n)
-		for i := range in {
-			in[i] = byte(i*7 + 1) // never all-zero, so nothing looks like padding
-		}
-		out := bytesFromNumbers(packNumbers(in))
-		if len(out) < len(in) || !bytes.Equal(out[:len(in)], in) {
-			t.Fatalf("len %d did not round-trip", n)
-		}
-		// padding is only trailing zeros
-		for _, b := range out[len(in):] {
-			if b != 0 {
-				t.Fatalf("len %d: non-zero padding", n)
+	for _, c := range []struct {
+		name string
+		p    cursorPacking
+	}{{"v3", legacyPacking}, {"v4", safePacking}} {
+		t.Run(c.name, func(t *testing.T) {
+			for _, n := range []int{0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 100, 4096} {
+				in := make([]byte, n)
+				for i := range in {
+					in[i] = byte(i*7 + 1) // never all-zero, so nothing looks like padding
+				}
+				out := bytesFromNumbers(packNumbers(in, c.p), c.p)
+				if len(out) < len(in) || !bytes.Equal(out[:len(in)], in) {
+					t.Fatalf("len %d did not round-trip", n)
+				}
+				// padding is only trailing zeros
+				for _, b := range out[len(in):] {
+					if b != 0 {
+						t.Fatalf("len %d: non-zero padding", n)
+					}
+				}
 			}
-		}
+			// values must stay inside what JSON and a float64 hold exactly
+			// (< 2^53), which is also what cups.online keeps.
+			for _, v := range packNumbers(bytes.Repeat([]byte{0xff}, 4096), c.p) {
+				if v >= 1<<53 {
+					t.Fatalf("number %d exceeds 2^53", v)
+				}
+			}
+		})
 	}
-	// values must stay inside what cups keeps exact (< 2^53).
-	for _, v := range packNumbers(bytes.Repeat([]byte{0xff}, 4096)) {
-		if v >= 1<<(8*bytesPerNumber) {
-			t.Fatalf("number %d exceeds %d bytes", v, bytesPerNumber)
+}
+
+// Since 2026-12-01 cups.online moves every cursor past the first by up to
+// ~10 000; the v4 packing must still give the same bytes back.
+func TestServerDriftDoesNotCorruptNumbers(t *testing.T) {
+	in := make([]byte, 0, 2048)
+	for i := 0; i < 2048; i++ {
+		in = append(in, byte(i*13+7))
+	}
+	nums := packNumbers(in, safePacking)
+	rnd := mathrand.New(mathrand.NewSource(1))
+	for round := 0; round < 20; round++ {
+		moved := make([]uint64, len(nums))
+		copy(moved, nums)
+		for i := 1; i < len(moved); i++ { // the real server leaves the first exact
+			d := rnd.Int63n(2*driftLimit+1) - driftLimit
+			moved[i] = uint64(int64(moved[i]) + d)
+		}
+		got := bytesFromNumbers(moved, safePacking)
+		if len(got) < len(in) || !bytes.Equal(got[:len(in)], in) {
+			t.Fatalf("round %d: drift of up to %d corrupted the bytes", round, driftLimit)
 		}
 	}
 }
+
+// driftLimit is how far cups.online moves a cursor integer, measured
+// 2026-12-01: uniform within ±10 000 whatever the magnitude.
+const driftLimit = 10000
 
 // Centrifugo may pack several messages into one frame; parsing it whole
 // used to lose every packet in it.
@@ -846,7 +922,7 @@ func TestStopHangsUpRightAway(t *testing.T) {
 func TestStopDuringStartAbortsIt(t *testing.T) {
 	f := newFakeCups(t)
 	exit := mustStart(t, "", false, fastConfig())
-	packed := packRooms(exit.RoomUUIDs())
+	packed := clientList(exit)
 
 	stall := make(chan struct{})
 	defer close(stall)
