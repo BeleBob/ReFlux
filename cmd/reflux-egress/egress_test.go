@@ -851,6 +851,133 @@ func TestCarriersGoOutOfTheUplink(t *testing.T) {
 	}
 }
 
+func TestNextCarrierAt(t *testing.T) {
+	if carrierRetry <= 0 || carrierRetry >= carrierEvery {
+		t.Fatalf("carrierRetry=%v must be positive and shorter than carrierEvery=%v", carrierRetry, carrierEvery)
+	}
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name   string
+		now    time.Time
+		failed bool
+		every  time.Duration
+		retry  time.Duration
+		want   time.Time
+	}{
+		{"failed retries soon", now, true, carrierEvery, carrierRetry, now.Add(carrierRetry)},
+		{"success waits every", now, false, carrierEvery, carrierRetry, now.Add(carrierEvery)},
+		{"zero time failed", time.Time{}, true, carrierEvery, carrierRetry, time.Time{}.Add(carrierRetry)},
+		{"zero time success", time.Time{}, false, carrierEvery, carrierRetry, time.Time{}.Add(carrierEvery)},
+		{"zero retry", now, true, carrierEvery, 0, now},
+		{"zero every", now, false, 0, carrierRetry, now},
+	}
+	for _, tc := range cases {
+		if got := nextCarrierAt(tc.now, tc.failed, tc.every, tc.retry); !got.Equal(tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A failed carrier lookup (such as unbound still starting) retries after
+// carrierRetry rather than waiting carrierEvery; once all hosts resolve,
+// subsequent rounds return to the carrierEvery interval.
+func TestFailedCarrierRefreshRetriesSoon(t *testing.T) {
+	f := &fakeNet{routes: "default via 172.31.250.1 dev eth0\n"}
+	c := testController(t, f)
+	c.carrierHosts = []string{"cloud.mail.ru", "docs.datacloudmail.ru"}
+	errs := map[string]error{
+		"cloud.mail.ru":         errors.New("dial udp 127.0.0.1:53: connect: connection refused"),
+		"docs.datacloudmail.ru": errors.New("dial udp 127.0.0.1:53: connect: connection refused"),
+	}
+	answers := map[string][]netip.Addr{
+		"cloud.mail.ru":         {netip.MustParseAddr("217.69.139.1")},
+		"docs.datacloudmail.ru": {netip.MustParseAddr("95.163.59.187")},
+	}
+	lookups := 0
+	c.lookup = func(h string) ([]netip.Addr, error) {
+		lookups++
+		if err := errs[h]; err != nil {
+			return nil, err
+		}
+		return answers[h], nil
+	}
+	if err := c.setup(); err != nil {
+		t.Fatal(err)
+	}
+
+	var s carrierState
+	t0 := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
+	// First round fails: no carriers yet, next attempt scheduled in carrierRetry.
+	c.stepCarriers(&s, t0)
+	if lookups != 2 {
+		t.Fatalf("first round lookups = %d, want 2", lookups)
+	}
+	if len(c.carrierAddrs()) != 0 {
+		t.Errorf("carriers after failed lookup: %v", c.carrierAddrs())
+	}
+	if !s.nextAt.Equal(t0.Add(carrierRetry)) {
+		t.Fatalf("after failure nextAt = %v, want %v", s.nextAt, t0.Add(carrierRetry))
+	}
+
+	// Before carrierRetry elapses, no lookup runs.
+	c.stepCarriers(&s, t0.Add(carrierRetry-time.Second))
+	if lookups != 2 {
+		t.Fatalf("lookups before retry due = %d, want 2", lookups)
+	}
+
+	// Partial failure at t0+carrierRetry: the resolved host is routed, and
+	// the failed one keeps the short retry interval.
+	delete(errs, "cloud.mail.ru")
+	t1 := t0.Add(carrierRetry)
+	c.stepCarriers(&s, t1)
+	if lookups != 4 {
+		t.Fatalf("partial retry lookups = %d, want 4", lookups)
+	}
+	if got := strings.Join(c.carrierAddrs(), ","); got != "217.69.139.1" {
+		t.Errorf("carriers after partial success = %q, want 217.69.139.1", got)
+	}
+	if !s.nextAt.Equal(t1.Add(carrierRetry)) {
+		t.Fatalf("after partial failure nextAt = %v, want %v", s.nextAt, t1.Add(carrierRetry))
+	}
+
+	// Full success at t1+carrierRetry returns to the normal carrierEvery cadence.
+	delete(errs, "docs.datacloudmail.ru")
+	t2 := t1.Add(carrierRetry)
+	c.stepCarriers(&s, t2)
+	if lookups != 6 {
+		t.Fatalf("recovery lookups = %d, want 6", lookups)
+	}
+	if got := strings.Join(c.carrierAddrs(), ","); got != "217.69.139.1,95.163.59.187" {
+		t.Errorf("carriers after recovery = %q", got)
+	}
+	if !s.nextAt.Equal(t2.Add(carrierEvery)) {
+		t.Fatalf("after success nextAt = %v, want %v", s.nextAt, t2.Add(carrierEvery))
+	}
+
+	// Nothing runs again until carrierEvery has passed.
+	c.stepCarriers(&s, t2.Add(carrierRetry))
+	c.stepCarriers(&s, t2.Add(carrierEvery-time.Second))
+	if lookups != 6 {
+		t.Fatalf("lookups before carrierEvery = %d, want 6", lookups)
+	}
+	t3 := t2.Add(carrierEvery)
+	c.stepCarriers(&s, t3)
+	if lookups != 8 {
+		t.Fatalf("steady-state lookups at carrierEvery = %d, want 8", lookups)
+	}
+	if !s.nextAt.Equal(t3.Add(carrierEvery)) {
+		t.Fatalf("after steady-state success nextAt = %v, want %v", s.nextAt, t3.Add(carrierEvery))
+	}
+
+	// With no carrier hosts configured, stepCarriers does not touch the resolver.
+	c.carrierHosts = nil
+	c.stepCarriers(&s, t3.Add(carrierEvery))
+	if lookups != 8 {
+		t.Fatalf("lookups with no carrierHosts = %d, want 8", lookups)
+	}
+}
+
 // check-docs answers by line number, never echoing a document link, and
 // tells a dead document from one it could not check now.
 func TestCheckDocs(t *testing.T) {

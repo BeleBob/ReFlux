@@ -626,14 +626,42 @@ func (c *controller) probe(iface string, targets, tcpTargets []string) bool {
 	return false
 }
 
+// carrierState tracks when the carrier hosts are next resolved and the
+// last error logged.
+type carrierState struct {
+	nextAt  time.Time
+	lastErr string
+}
+
+// stepCarriers resolves the carrier hosts once nextAt is reached. The
+// resolver starts after the tunnels, so the first round or two can fail;
+// until it answers, the carriers go through the Russian tunnel as before.
+// A minute of carriers on the Russian tunnel is a minute of a slow
+// channel, so a failed round retries after carrierRetry instead of
+// carrierEvery.
+func (c *controller) stepCarriers(s *carrierState, now time.Time) {
+	if len(c.carrierHosts) == 0 || now.Before(s.nextAt) {
+		return
+	}
+	err := c.refreshCarriers(now)
+	s.nextAt = nextCarrierAt(now, err != nil, carrierEvery, carrierRetry)
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	if msg != s.lastErr && msg != "" {
+		log.Print(msg)
+	}
+	s.lastErr = msg
+}
+
 // watch probes both tunnels forever and fails the world tunnel over. It
 // never returns to an earlier config on its own: each switch breaks the
 // clients' connections, so a working tunnel is kept.
 func (c *controller) watch(stop <-chan struct{}) {
 	failures := 0
 	var ru ruRounds
-	var carriersAt time.Time
-	var carrierErr string
+	var carriers carrierState
 	c.mu.Lock()
 	c.st.World, c.st.WorldSince = c.world[c.cur].Name, time.Now().UTC()
 	c.st.RUOK, c.st.RUMode = true, ruModeName(c.onDirect)
@@ -649,19 +677,7 @@ func (c *controller) watch(stop <-chan struct{}) {
 			c.st.World, c.st.WorldSince = c.world[c.cur].Name, time.Now().UTC()
 			c.mu.Unlock()
 		}
-		if len(c.carrierHosts) > 0 && time.Since(carriersAt) >= carrierEvery {
-			carriersAt = time.Now()
-			// The resolver starts after the tunnels: until it answers, the
-			// carriers go through the Russian tunnel as before.
-			msg := ""
-			if err := c.refreshCarriers(carriersAt); err != nil {
-				msg = err.Error()
-			}
-			if msg != carrierErr && msg != "" {
-				log.Print(msg)
-			}
-			carrierErr = msg
-		}
+		c.stepCarriers(&carriers, time.Now())
 		if err := c.setGuests(); err != nil && errText == "" {
 			errText = "guests: " + err.Error()
 			log.Print(errText)
