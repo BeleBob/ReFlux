@@ -3186,11 +3186,27 @@ func (t *TelemostTransport) keepAliveLoop() {
 	}
 }
 
+// extractUserIDFromCookie returns the numeric Yandex account id that the
+// conference API wants in X-Uid. It sits inside the Session_id cookie value,
+// in a '|'-separated segment ("<session>|<uid>.-1.20000.0"); sending the
+// session itself is answered with 401, and a create request without the
+// header with 400.
 func extractUserIDFromCookie(cookies string) string {
 	for _, part := range strings.Split(cookies, ";") {
 		part = strings.TrimSpace(part)
-		if strings.HasPrefix(part, "Session_id=") {
-			return strings.TrimPrefix(part, "Session_id=")
+		if !strings.HasPrefix(part, "Session_id=") {
+			continue
+		}
+		segs := strings.Split(strings.TrimPrefix(part, "Session_id="), "|")
+		for _, seg := range segs[1:] {
+			uid, _, ok := strings.Cut(seg, ".")
+			if !ok || uid == "" {
+				continue
+			}
+			if strings.ContainsFunc(uid, func(r rune) bool { return r < '0' || r > '9' }) {
+				continue
+			}
+			return uid
 		}
 	}
 	return ""
