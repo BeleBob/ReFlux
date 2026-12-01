@@ -257,3 +257,28 @@ func TestOldRoomListKeepsOldWire(t *testing.T) {
 	}
 	deliver(t, client, exit, []byte("old-wire"), 2*time.Second)
 }
+
+// Since 2026-12-01 cups.online moves every cursor past the first by up to
+// ~10 000, which mangled every message a v3 room packed and stopped the
+// tunnel dead. Traffic through a v4 room must go on as if the server left the
+// numbers alone.
+func TestTrafficSurvivesAServerThatMovesNumbers(t *testing.T) {
+	f := newFakeCups(t)
+	f.setDrift(driftLimit)
+	exit, client := startStripedPair(t, fastConfig())
+
+	deliver(t, client, exit, []byte("up through the drift"), 5*time.Second)
+	deliver(t, exit, client, []byte("down through the drift"), 5*time.Second)
+
+	// A frame longer than one message, so it is cut up and stitched back
+	// across several moved cursor arrays.
+	var want [][]byte
+	for i := 0; i < 6; i++ {
+		fl := seqFrame(i)
+		want = append(want, fl)
+		if err := client.Send(fl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectSet(t, exit, want)
+}

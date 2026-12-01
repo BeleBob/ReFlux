@@ -58,15 +58,16 @@ type CupsonlineConfig struct {
 	RoomGoneRetryMax time.Duration
 
 	// Батчинг внутри одного WS. Данные едут в целых row/column курсоров
-	// (bytesPerNumber байт на число, два числа на курсор): cups.online больше
+	// (cursorPacking байт на число, два числа на курсор): cups.online больше
 	// не принимает строку в column, но массив целых курсоров ретранслирует
-	// как есть, дословно и по порядку.
+	// по порядку.
 	//
 	// BatchMaxBytes — сколько байт пакетов копится за одну отправку.
 	// MaxMessageData — сколько байт едет в одном сообщении: на проводе число
-	// стоит ~4× своих байт, поэтому пачка режется на несколько сообщений,
-	// каждое заведомо под потолком сервера (проверено probe'ом: ~21 KB
-	// проходит, ~44 KB уже нет), а приёмная сторона склеивает их по порядку.
+	// стоит ~5-6× своих байт, поэтому пачка режется на несколько сообщений,
+	// каждое заведомо под потолком сервера, а приёмная сторона склеивает их
+	// по порядку. Потолок сервера — 64 KiB на кадр (2026-12-01: 65 211 B
+	// приняты, 66 778 B соединение закрыто).
 	// MaxCursors — страховочный потолок массива в одном сообщении.
 	BatchMaxPackets int
 	BatchMaxBytes   int
@@ -142,15 +143,15 @@ func DefaultCupsonlineConfig() CupsonlineConfig {
 
 		BatchMaxPackets: 256,
 		BatchMaxBytes:   22000,
-		// 12288 bytes of data → ~2050 cursor integers → ~38 KB on the wire;
-		// the live relay bench delivers 0% loss up to here, ~200 KB/s per
-		// room (vs 134 at 8192), while 16000 trips the server's 1009
-		// "message too big". The far side reassembles by the length prefix,
-		// so a peer that still chunks at 8192 interops.
-		MaxMessageData: 12288,
-		// 12288 data bytes pack into ~1025 cursor integers; the live server
-		// takes well over 2000 in one message, so this headroom is safe.
-		MaxCursors:   1100,
+		// 10240 bytes of data → 2560 numbers → 1280 cursors → ~62 KB on the
+		// wire (the four-byte packing of a v4 room: the numbers must keep
+		// their low 16 bits free for the server's drift). Measured
+		// 2026-12-01: 62 876 B taken, 66 778 B closed - the server's cap is
+		// 64 KiB a frame. The far side reassembles by the length prefix, so
+		// a peer that chunks differently interops.
+		MaxMessageData: 10240,
+		// 10240 data bytes pack into exactly 1280 cursor integers.
+		MaxCursors:   1300,
 		BatchTimeout: 2 * time.Millisecond,
 		SendInterval: 12 * time.Millisecond,
 		SendWindow:   3,
@@ -528,7 +529,7 @@ func CreateRoomList(ctx context.Context) (string, error) {
 }
 
 // packCreated packs the list of rooms createRooms made: a striped list
-// carries their session (v3).
+// carries their session, the current format (v4).
 func packCreated(auths []*cupsAuth, baseURL string, striped bool) string {
 	ids := make([]string, len(auths))
 	for i, a := range auths {
@@ -627,6 +628,10 @@ type cupsWS struct {
 	// tag marks this end's messages on the v3 wire (session_rooms.go); nil
 	// on the older wires, where the sender's user uuid tells them apart.
 	tag []byte
+	// packing is how the payload rides in the cursor integers; the zero
+	// value is the v3 wire's six exact bytes, safePacking the v4 one the
+	// server's drift needs (see cursorPacking).
+	packing cursorPacking
 
 	// dead is set while the room looks closed; onRoomState reports the
 	// change so the operator can see when (and after how long) it happened.
@@ -1197,7 +1202,7 @@ func (w *cupsWS) sendChunkID(chunk []byte, id int64) error {
 		"rpc": map[string]interface{}{
 			"method": "shared_editor_change_cursors",
 			"data": map[string]interface{}{
-				"cursors": cursorsFromBytes(payload),
+				"cursors": cursorsFromBytes(payload, w.packing),
 				"ranges":  []interface{}{},
 				"room":    w.auth().roomUUID,
 				"user":    w.auth().userUUID,
@@ -1208,18 +1213,50 @@ func (w *cupsWS) sendChunkID(chunk []byte, id int64) error {
 	return w.writeJSON(msg)
 }
 
-// bytesPerNumber is how many bytes ride in one row/column integer. cups.online
-// keeps a cursor integer exact up to 2^53-1; 6 bytes (48 bits) stays well
-// inside that and is byte-aligned.
-const bytesPerNumber = 6
+// cursorPacking is how a message packs its payload into cursor integers.
+// cups.online keeps a cursor integer exact up to 2^53-1 and relays the array
+// of integers, so the payload rides in the numbers: the room page rejects a
+// non-numeric column.
+//
+// The zero value is the wire of a v3 room, which carried six bytes a number
+// until 2026-12-01. Since then the server moves every cursor past the first
+// by up to ~10 000 (see session_rooms.go), so on a v4 room the payload keeps
+// the top four bytes of each number and leaves the low 16 bits zero for the
+// drift; the far side rounds it away (bytesFromNumbers).
+type cursorPacking int
 
-// cursorsFromBytes packs a blob into {row, column} integer pairs. The data
-// rides in the numbers because cups.online rejects a non-numeric column but
-// relays a cursor array of integers verbatim and in order. Trailing padding is
-// zero, which the length-prefixed framing on the far side reads as "no more
-// packets" and stops.
-func cursorsFromBytes(blob []byte) []map[string]interface{} {
-	nums := packNumbers(blob)
+const (
+	legacyPacking cursorPacking = iota // 6 exact bytes a number, a v3 room
+	safePacking                        // 4 bytes a number in the top half, a v4 room
+)
+
+// numberBytes is how many bytes of payload one cursor integer carries.
+func (p cursorPacking) numberBytes() int {
+	if p == safePacking {
+		return safeBytesPerNumber
+	}
+	return legacyBytesPerNumber
+}
+
+const (
+	// legacyBytesPerNumber is six bytes a number: byte-aligned and well
+	// inside what cups keeps exact.
+	legacyBytesPerNumber = 6
+	// safeBytesPerNumber is four bytes a number: 32 bits of payload in the
+	// top half of a 48-bit integer (under 2^53, so JSON holds it exactly).
+	safeBytesPerNumber = 4
+	// safeShift leaves the low 16 bits of a v4 number for the server's
+	// drift: it moves a cursor by up to ~10 000, and half a 65 536 step is
+	// 32 768, over three times that. The far side rounds every number to
+	// the nearest step, which throws the drift away.
+	safeShift = 16
+)
+
+// cursorsFromBytes packs a blob into {row, column} integer pairs. Trailing
+// padding is zero, which the length-prefixed framing on the far side reads as
+// "no more packets" and stops.
+func cursorsFromBytes(blob []byte, p cursorPacking) []map[string]interface{} {
+	nums := packNumbers(blob, p)
 	cursors := make([]map[string]interface{}, 0, (len(nums)+1)/2)
 	for i := 0; i < len(nums); i += 2 {
 		c := map[string]interface{}{"row": nums[i], "column": uint64(0)}
@@ -1231,40 +1268,54 @@ func cursorsFromBytes(blob []byte) []map[string]interface{} {
 	return cursors
 }
 
-// packNumbers cuts a blob into big-endian bytesPerNumber-byte integers, the
-// last one zero-padded.
-func packNumbers(blob []byte) []uint64 {
-	n := (len(blob) + bytesPerNumber - 1) / bytesPerNumber
+// packNumbers cuts a blob into big-endian integers of p.numberBytes() payload
+// bytes each, the last one zero-padded.
+func packNumbers(blob []byte, p cursorPacking) []uint64 {
+	width := p.numberBytes()
+	n := (len(blob) + width - 1) / width
 	out := make([]uint64, n)
 	for i := range out {
 		var v uint64
-		for j := 0; j < bytesPerNumber; j++ {
+		for j := 0; j < width; j++ {
 			v <<= 8
-			if idx := i*bytesPerNumber + j; idx < len(blob) {
+			if idx := i*width + j; idx < len(blob) {
 				v |= uint64(blob[idx])
 			}
+		}
+		if p == safePacking {
+			v <<= safeShift
 		}
 		out[i] = v
 	}
 	return out
 }
 
-// bytesFromNumbers reverses packNumbers.
-func bytesFromNumbers(nums []uint64) []byte {
-	out := make([]byte, 0, len(nums)*bytesPerNumber)
+// bytesFromNumbers reverses packNumbers. On a v4 room it rounds each number
+// back to the step the sender used, so the server's drift of a few thousand
+// per cursor disappears.
+func bytesFromNumbers(nums []uint64, p cursorPacking) []byte {
+	width := p.numberBytes()
+	out := make([]byte, 0, len(nums)*width)
 	for _, v := range nums {
-		var b [bytesPerNumber]byte
-		for j := bytesPerNumber - 1; j >= 0; j-- {
-			b[j] = byte(v)
+		if p == safePacking {
+			v = (v + 1<<(safeShift-1)) >> safeShift
+		}
+		var b [legacyBytesPerNumber]byte
+		off := len(b) - width
+		for j := width - 1; j >= 0; j-- {
+			b[off+j] = byte(v)
 			v >>= 8
 		}
-		out = append(out, b[:]...)
+		out = append(out, b[off:]...)
 	}
 	return out
 }
 
 // asCursorInt reads a JSON number back as an integer. Values stay under 2^48,
-// which float64 (how encoding/json hands back a number) holds exactly.
+// which float64 (how encoding/json hands back a number) holds exactly. A zero
+// column of a v4 room can come back negative (the server moves it either
+// way): readers of a column ignore that and take it as zero, which is what it
+// was sent as; only a row has to read as a number.
 func asCursorInt(v interface{}) (uint64, bool) {
 	f, ok := v.(float64)
 	if !ok || f < 0 {
@@ -1358,7 +1409,7 @@ func (w *cupsWS) handleReply(raw []byte) {
 		col, _ := asCursorInt(m["column"])
 		nums = append(nums, row, col)
 	}
-	decoded := bytesFromNumbers(nums)
+	decoded := bytesFromNumbers(nums, w.packing)
 	// Strip the padding: the first two bytes are how many real bytes follow.
 	if len(decoded) < 2 {
 		return
@@ -1499,8 +1550,11 @@ type CupsonlineTransport struct {
 	roomIDs []string
 	// sid is the session the rooms are entered with (a v3 list, or the
 	// rooms an exit created); "" enters each room in a fresh one.
-	sid       string
-	until     time.Time
+	sid   string
+	until time.Time
+	// packing is how this transport's messages carry their payload in the
+	// cursor integers; the room list decides it.
+	packing   cursorPacking
 	config    CupsonlineConfig
 	isClient  bool
 	clientErr error
@@ -1568,8 +1622,17 @@ func NewCupsonlineTransport(rawURL string, cfg transport.TransportConfig, isClie
 	// ones, so a restart doesn't hand the phone a new string every time.
 	l := parseRooms(rawURL)
 	t.roomIDs, t.striped, t.sid, t.until = l.ids, l.striped, l.sid, l.until
+	t.packing = l.packing
 	if len(t.roomIDs) == 0 && !isClient {
 		t.striped = stripeNewRooms()
+		// Rooms this exit creates are striped (its printed list carries the
+		// session, so the client stripes too) and use the format whose
+		// numbers survive the server moving them. The old unstriped wire
+		// (CUPS_STRIPE=0, lab only) prints a plain list, which says nothing
+		// about the packing, so it keeps the old one.
+		if t.striped {
+			t.packing = safePacking
+		}
 	}
 	if isClient && len(t.roomIDs) == 0 {
 		t.clientErr = fmt.Errorf("client mode: --url must contain base64 room list")
@@ -1622,6 +1685,7 @@ func (t *CupsonlineTransport) Start() error {
 			framed:      t.striped,
 			sid:         t.sid,
 			tag:         tag,
+			packing:     t.packing,
 			stats:       &channelStats{idx: i, roomUUID: s.id},
 		}
 		// Command ids 1 and 2 are connect and subscribe.
