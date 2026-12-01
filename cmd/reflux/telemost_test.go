@@ -683,9 +683,16 @@ func TestRenewTelemostAutomatically(t *testing.T) {
 		t.Errorf("renewed outside the quiet hour: %+v (%v)", ch, err)
 	}
 
-	// 5 h left in the quiet hour: replace it.
+	// In the quiet hour a meeting that would not live until the next quiet
+	// hour goes; one that was just made stays.
 	quiet := time.Date(2026, 12, 4, telemostRenewHour, 30, 0, 0, time.Local)
-	if err := s.recordTelemostMeeting("phone", TelemostExpiry{Created: quiet, Expires: quiet.Add(5 * time.Hour)}); err != nil {
+	if err := s.recordTelemostMeeting("phone", TelemostExpiry{Created: quiet, Expires: quiet.Add(24*time.Hour + 30*time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if ch, err := s.renewTelemost(quiet); err != nil || len(ch) != 0 {
+		t.Errorf("renewed a fresh meeting in the quiet hour: %+v (%v)", ch, err)
+	}
+	if err := s.recordTelemostMeeting("phone", TelemostExpiry{Created: quiet, Expires: quiet.Add(13 * time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 	ch, err := s.renewTelemost(quiet)
@@ -712,5 +719,34 @@ func TestRenewTelemostAutomatically(t *testing.T) {
 	}
 	if calls != before+1 {
 		t.Errorf("API calls = %d, want one more", calls)
+	}
+}
+
+// TestTelemostRenewDue pins the moment a meeting is replaced by itself: in
+// the quiet hour when it would not live until the next one, and any hour
+// once it has stopped working (the bot may have been off).
+func TestTelemostRenewDue(t *testing.T) {
+	quiet := time.Date(2026, 12, 4, telemostRenewHour, 15, 0, 0, time.Local)
+	day := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
+	cases := []struct {
+		name    string
+		now     time.Time
+		expires time.Time
+		want    bool
+	}{
+		{"no record", day, time.Time{}, false},
+		{"20 h left, daytime", day, day.Add(20 * time.Hour), false},
+		{"5 h left, daytime", day, day.Add(5 * time.Hour), false},
+		{"running out before the next quiet hour", quiet, quiet.Add(13 * time.Hour), true},
+		{"just made", quiet, quiet.Add(24*time.Hour + 30*time.Minute), false},
+		{"already over, quiet hour", quiet, quiet.Add(-time.Minute), true},
+		{"already over, daytime", day, day.Add(-72 * time.Hour), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := telemostRenewDue(tc.now, tc.expires); got != tc.want {
+				t.Errorf("telemostRenewDue(%v, %v) = %v, want %v", tc.now, tc.expires, got, tc.want)
+			}
+		})
 	}
 }
