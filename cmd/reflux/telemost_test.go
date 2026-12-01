@@ -453,3 +453,140 @@ func TestTelemostUID(t *testing.T) {
 		})
 	}
 }
+
+// A meeting lives 24 h: renew replaces it with a fresh one and records the
+// new expiry, and the old meeting never reaches the pool or the quarantine.
+func TestTelemostRenew(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("REFLUX_HOME", home)
+	fakeDocker(t, "")
+	s := Store{Root: home}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.SaveTelemostLogin("yandexuid=1; Session_id=3:1700000000.5.0|4242424242.-1.20000.0; i=x", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		first  = "https://telemost.yandex.ru/j/11111111111111"
+		second = "https://telemost.yandex.ru/j/22222222222222"
+	)
+	expires := time.Now().Add(24 * time.Hour).Truncate(time.Second)
+	uri := first
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"uri":             uri,
+			"expiration_time": expires.UnixMilli(),
+		})
+	}))
+	defer srv.Close()
+	oldAPI := telemostAPI
+	telemostAPI = srv.URL
+	t.Cleanup(func() { telemostAPI = oldAPI })
+
+	var out strings.Builder
+	if err := run([]string{"telemost", "create", "phone"}, nil, &out); err != nil {
+		t.Fatalf("create: %v\n%s", err, out.String())
+	}
+	c, err := s.Get("phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Docs()) != 2 {
+		t.Fatalf("documents after create: %+v", c.Docs())
+	}
+	m, err := s.telemostMeetings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m["phone"].Expires; !got.Equal(expires) {
+		t.Errorf("recorded expiry = %v, want %v", got, expires)
+	}
+
+	uri = second
+	out.Reset()
+	if err := run([]string{"telemost", "renew", "phone"}, nil, &out); err != nil {
+		t.Fatalf("renew: %v\n%s", err, out.String())
+	}
+	if calls != 2 {
+		t.Errorf("API calls = %d, want 2", calls)
+	}
+	c, err = s.Get("phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Docs()) != 2 {
+		t.Errorf("documents after renew: %+v", c.Docs())
+	}
+	seen := false
+	for _, d := range c.Docs() {
+		if d.URL == first {
+			t.Errorf("the old meeting is still a document: %+v", c.Docs())
+		}
+		if d.URL == second {
+			seen = true
+		}
+	}
+	if !seen {
+		t.Errorf("the new meeting is not among the documents: %+v", c.Docs())
+	}
+	if docs, err := s.pool(); err != nil || len(docs) != 0 {
+		t.Errorf("the old meeting reached the pool: %+v (%v)", docs, err)
+	}
+	if st, err := s.loadDocsState(); err == nil && st.Docs[first] != nil {
+		t.Errorf("the old meeting was quarantined: %+v", st.Docs)
+	}
+}
+
+// Renew needs a meeting to replace and cookies to make one.
+func TestTelemostRenewRefusals(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("REFLUX_HOME", home)
+	fakeDocker(t, "")
+	s := Store{Root: home}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	if err := run([]string{"telemost", "renew", "phone"}, nil, &out); err == nil || !strings.Contains(err.Error(), "no Telemost meeting") {
+		t.Fatalf("renew without a meeting: err = %v", err)
+	}
+	if _, err := s.AddDoc("phone", Doc{Transport: telemostType, URL: "https://telemost.yandex.ru/j/33333333333333"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"telemost", "renew", "phone"}, nil, &out); err == nil || !strings.Contains(err.Error(), "cookies") {
+		t.Fatalf("renew without cookies: err = %v", err)
+	}
+	if err := run([]string{"telemost", "renew"}, nil, &out); err == nil || !strings.Contains(err.Error(), "usage") {
+		t.Fatalf("renew without a client: err = %v", err)
+	}
+}
+
+// A meeting taken away from a client stays out of the pool and out of the
+// quarantine: it stops working on its own after 24 h and cannot serve anyone.
+func TestTelemostMeetingNeverGoesToThePool(t *testing.T) {
+	s := Store{Root: t.TempDir()}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	const meeting = "https://telemost.yandex.ru/j/44444444444444"
+	c, err := s.AddDoc("phone", Doc{Transport: telemostType, URL: meeting})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err = s.TakeDoc("phone", 1); err != nil {
+		t.Fatalf("take: %v", err)
+	}
+	if len(c.Docs()) != 1 {
+		t.Errorf("documents after take: %+v", c.Docs())
+	}
+	if docs, err := s.pool(); err != nil || len(docs) != 0 {
+		t.Errorf("the meeting reached the pool: %+v (%v)", docs, err)
+	}
+	if st, err := s.loadDocsState(); err == nil && st.Docs[meeting] != nil {
+		t.Errorf("the meeting was quarantined: %+v", st.Docs)
+	}
+}

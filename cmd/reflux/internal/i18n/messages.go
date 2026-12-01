@@ -60,6 +60,8 @@ var Messages = map[string][2]string{
 	"cups.failing":               {"cups.online makes no rooms since %s (%s): clients without rooms go on over mail.ru; asked again every hour", "cups.online не даёт комнаты с %s (%s): клиенты без комнат работают через mail.ru, повтор раз в час"},
 	"clients.telemost":           {"telemost: %d client(s) with a meeting", "телемост: клиентов со встречей: %d"},
 	"clients.telemost.none":      {"telemost: no clients with a meeting", "телемост: нет клиентов со встречей"},
+	"clients.telemost.expiring":  {"telemost: %s's meeting stops working in %s — reflux telemost renew %s", "телемост: встреча %s перестанет работать через %s — reflux telemost renew %s"},
+	"clients.telemost.expired":   {"telemost: %s's meeting has stopped working — reflux telemost renew %s", "телемост: встреча %s больше не работает — reflux telemost renew %s"},
 	"clients.telemost.nocookies": {"telemost: no cookies saved — existing meetings keep working, but new ones cannot be created until reflux telemost login", "телемост: cookies не сохранены — текущие встречи работают, но новые нельзя создать до reflux telemost login"},
 	"mailru.bad":                 {"mail.ru login: %v", "вход в mail.ru: %v"},
 

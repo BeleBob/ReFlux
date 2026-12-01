@@ -413,11 +413,19 @@ cups.online — 100, документы mail.ru рядом с ними — 50. C
    ```
 
 ```sh
-reflux telemost                  # сохранены ли cookies и у каких клиентов есть telemost
+reflux telemost                  # cookies, клиенты со встречами и до какого времени встречи работают
 reflux telemost login            # сохранить заголовок Cookie со stdin
 reflux telemost create belebob   # создать встречу и добавить её клиенту belebob
 reflux telemost create           # создать встречу и дописать `telemost <url>` в пул docs-pool.txt
+reflux telemost renew belebob    # заменить встречу клиента новой (раз в сутки)
 ```
+
+Встреча Телемоста живёт **24 часа**: API отдаёт её срок в `expiration_time`,
+продлить встречу или получить постоянную комнату через API нельзя. Поэтому раз в
+сутки нужна новая встреча — `reflux telemost renew <имя>` создаёт её и заменяет
+документ клиента (нода перезапускается на несколько секунд, приложение получает
+новую ссылку по каналу). `reflux doctor` предупреждает об этом за 6 часов и
+показывает остаток времени.
 
 Cookies сохраняются в `~/reflux/telemost/cookies` с правами `600`, дата и
 количество — в `~/reflux/telemost/login.json` (без значений cookies). При
