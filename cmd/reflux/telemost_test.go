@@ -41,8 +41,15 @@ func TestTelemostLoginAndCreate(t *testing.T) {
 		t.Fatalf("login without Session_id=: err = %v", err)
 	}
 
+	// A session without the numeric user id is refused: the Telemost API
+	// wants that id in X-Uid, so such cookies could never create a meeting.
+	if err := run([]string{"telemost", "login"}, strings.NewReader("yandexuid=12345; Session_id=3:1700000000.5.0.plain\n"), &out); err == nil || !strings.Contains(err.Error(), "numeric user id") {
+		t.Fatalf("login with a session without a numeric uid: err = %v", err)
+	}
+
 	// Login via stdin saves 0600 cookies and secret-free login.json.
-	const fakeSession = "3:1700000000.5.0.fake-uid-value"
+	const fakeUID = "4242424242"
+	const fakeSession = "3:1700000000.5.0|" + fakeUID + ".-1.20000.0"
 	const fakeCookieHeader = "yandexuid=998877; Session_id=" + fakeSession + "; i=testval"
 	out.Reset()
 	if err := run([]string{"telemost", "login"}, strings.NewReader(fakeCookieHeader+"\n"), &out); err != nil {
@@ -104,8 +111,11 @@ func TestTelemostLoginAndCreate(t *testing.T) {
 	if gotBody != "{}" {
 		t.Errorf("body = %q, want {}", gotBody)
 	}
-	if got := gotHeaders.Get("X-Uid"); got != fakeSession {
-		t.Errorf("X-Uid = %q, want %q", got, fakeSession)
+	if got := gotHeaders.Get("X-Uid"); got != fakeUID {
+		t.Errorf("X-Uid = %q, want the numeric uid %q", got, fakeUID)
+	}
+	if got := gotHeaders.Get("Client-Instance-Id"); got == "" {
+		t.Error("Client-Instance-Id header is empty: the API answers 400 without it")
 	}
 	if got := gotHeaders.Get("Cookie"); got != fakeCookieHeader {
 		t.Errorf("Cookie = %q, want %q", got, fakeCookieHeader)
@@ -199,7 +209,7 @@ func TestTelemostLoginAndCreate(t *testing.T) {
 }
 
 func TestTelemostLoginWrappedHeader(t *testing.T) {
-	const fakeSession = "3:1700000000.5.0.fake-uid-value"
+	const fakeSession = "3:1700000000.5.0|4242424242.-1.20000.0"
 	const singleLine = "yandexuid=998877; Session_id=" + fakeSession + "; i=testval"
 
 	// Baseline: single-line form.
@@ -245,7 +255,7 @@ func TestTelemostLoginWrappedHeader(t *testing.T) {
 		t.Errorf("error still says single line: %v", err)
 	}
 
-	wrapped := "yandexuid=998877;\n  Session_id=3:1700000000.5.0.\nfake-uid-value; i=testval\n"
+	wrapped := "yandexuid=998877;\n  Session_id=3:1700000000.5.0|4242424242\n.-1.20000.0; i=testval\n"
 	out.Reset()
 	if err := run([]string{"telemost", "login"}, strings.NewReader(wrapped), &out); err != nil {
 		t.Fatalf("wrapped login: %v\n%s", err, out.String())
@@ -275,7 +285,7 @@ func TestTelemostLoginWrappedHeader(t *testing.T) {
 	}
 
 	// CRLF-wrapped header with a Cookie: prefix yields the exact same result.
-	wrappedCRLF := "Cookie: yandexuid=998877; \r\nSession_id=3:1700000000.5.0.\r\nfake-uid-value; i=testval\r\n"
+	wrappedCRLF := "Cookie: yandexuid=998877; \r\nSession_id=3:1700000000.5.0|4242424242\r\n.-1.20000.0; i=testval\r\n"
 	if _, _, err := sWrapped.SaveTelemostLogin(wrappedCRLF, wantMeta.Saved); err != nil {
 		t.Fatalf("CRLF wrapped login: %v", err)
 	}
@@ -364,7 +374,7 @@ func TestDoctorTelemost(t *testing.T) {
 	}
 
 	// Once cookies are saved, only the ok count line remains.
-	if _, _, err := s.SaveTelemostLogin("Session_id=fake-uid; yandexuid=1", time.Now()); err != nil {
+	if _, _, err := s.SaveTelemostLogin("Session_id=3:1700000000.5.0|4242424242.-1.20000.0; yandexuid=1", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	d = &doctor{}
@@ -415,5 +425,31 @@ func TestTelemostInBotAndPanel(t *testing.T) {
 	showBody := wt.do("POST", "/c/phone/show", url.Values{}).Body.String()
 	if !strings.Contains(showBody, "1. mailru · 50") || !strings.Contains(showBody, "2. 📹 Яндекс Телемост · 120") {
 		t.Errorf("show page:\n%s", showBody)
+	}
+}
+
+// TestTelemostUID pins how the numeric account id is read out of Session_id:
+// the conference API rejects the session itself in X-Uid.
+func TestTelemostUID(t *testing.T) {
+	cases := []struct {
+		name    string
+		cookies string
+		want    string
+	}{
+		{"session with uid", "yandexuid=1; Session_id=3:1700000000.5.0|4242424242.-1.20000.0; i=x", "4242424242"},
+		{"no session", "yandexuid=1; i=x", ""},
+		{"session without a pipe", "Session_id=3:1700000000.5.0.plain", ""},
+		{"empty uid", "Session_id=3:1700000000.5.0|.-1.20000.0", ""},
+		{"non-numeric uid", "Session_id=3:1700000000.5.0|abc.-1", ""},
+		{"trailing dot only", "Session_id=|4242424242.", "4242424242"},
+		{"two pipes, uid second", "Session_id=9:1700000000.5.0.abcd|4242424242.-1.20000.0|1:1700000000.9.9.x", "4242424242"},
+		{"leading non-numeric segment", "Session_id=aaaa.bbbb|4242424242.-1.20000.0", "4242424242"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := telemostUID(tc.cookies); got != tc.want {
+				t.Errorf("telemostUID(%q) = %q, want %q", tc.cookies, got, tc.want)
+			}
+		})
 	}
 }
