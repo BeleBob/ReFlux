@@ -33,15 +33,15 @@ const (
 	// carrier (~245 KB/s on a mobile network vs ~50 for cups.online), so
 	// it takes the flows ahead of cups.online (100) and documents (50).
 	telemostPriority = 120
-	// telemostRenewBefore: a meeting whose 24 h run out sooner is replaced
-	// by a new one. The API grants a meeting exactly 24 h (expiration_time)
-	// and has nothing to extend it with, so a carrier on a Telemost meeting
-	// needs a fresh one every day (reflux telemost renew).
+	// telemostRenewBefore: how long before its end a meeting is worth telling
+	// the owner about. It changes nothing by itself - the bot replaces a
+	// meeting that will not live until the next quiet hour (telemostRenewDue).
 	telemostRenewBefore = 6 * time.Hour
-	// telemostRenewHour is the local hour when a meeting that is running out
-	// is replaced by itself: the node restarts for a few seconds, so it
-	// happens while nobody is usually online. A meeting that has already
-	// stopped working is replaced at once, whatever the hour.
+	// telemostRenewHour is the local hour when a meeting that would not live
+	// until the next such hour is replaced by itself: the node restarts for a
+	// few seconds, so it happens while nobody is usually online, once a day.
+	// A meeting that has already stopped working is replaced at once,
+	// whatever the hour - the bot may have been off for a day.
 	telemostRenewHour = 4
 
 	// Copied from transport/yandex/telemost.go (unexported telemostUserAgent).
@@ -476,6 +476,25 @@ func cmdTelemostCreate(s Store, args []string, stdout io.Writer) error {
 	return nil
 }
 
+// telemostRenewDue reports whether a meeting that stops working at expires
+// should be replaced at now. A meeting lives 24 h, so one that would not
+// survive until the next quiet hour is replaced in this one, and every
+// meeting is replaced at most once a day; one that has already stopped
+// working goes at any hour, because the bot may have been off for a day.
+func telemostRenewDue(now, expires time.Time) bool {
+	if expires.IsZero() {
+		return false
+	}
+	if !now.Before(expires) {
+		return true
+	}
+	if now.Hour() != telemostRenewHour {
+		return false
+	}
+	nextQuiet := time.Date(now.Year(), now.Month(), now.Day(), telemostRenewHour, 0, 0, 0, now.Location()).Add(24 * time.Hour)
+	return expires.Before(nextQuiet)
+}
+
 // renewTelemost replaces one client's meeting before its 24 hours are over:
 // one client per round, because the API call is slow and the node restarts
 // when the document changes. The doctor warns the owner and this keeps the
@@ -507,11 +526,7 @@ func (s Store) renewTelemost(now time.Time) ([]docChange, error) {
 		if i < 0 {
 			continue
 		}
-		left := meetings[c.Name].Expires.Sub(now)
-		if meetings[c.Name].Expires.IsZero() {
-			continue
-		}
-		if left > 0 && (left >= telemostRenewBefore || now.Hour() != telemostRenewHour) {
+		if !telemostRenewDue(now, meetings[c.Name].Expires) {
 			continue
 		}
 		uri, expires, err := createTelemostMeeting(cookies)
