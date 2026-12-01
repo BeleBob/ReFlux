@@ -139,6 +139,26 @@ func telemostSessionID(cookies string) string {
 	return ""
 }
 
+// telemostUID returns the numeric Yandex account id inside the Session_id
+// cookie value, the form "<session>|<uid>.-1.20000.0". The conference API
+// wants that id in X-Uid: sending the session itself is answered with 401,
+// and a request without the header with 400.
+func telemostUID(cookies string) string {
+	session := telemostSessionID(cookies)
+	segs := strings.Split(session, "|")
+	for _, seg := range segs[1:] {
+		uid, _, ok := strings.Cut(seg, ".")
+		if !ok || uid == "" {
+			continue
+		}
+		if strings.IndexFunc(uid, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+			continue
+		}
+		return uid
+	}
+	return ""
+}
+
 // telemostCookieNames returns only the names present in a Cookie header.
 func telemostCookieNames(header string) []string {
 	var names []string
@@ -191,6 +211,9 @@ func (s Store) SaveTelemostLogin(text string, now time.Time) (TelemostLogin, []s
 	if telemostSessionID(header) == "" {
 		return TelemostLogin{}, nil, errors.New("cookies carry no Session_id= (sign in to telemost.yandex.ru and copy the Cookie header)")
 	}
+	if telemostUID(header) == "" {
+		return TelemostLogin{}, nil, errors.New("Session_id= carries no numeric user id after '|', so the Telemost API would reject X-Uid: copy the Cookie header from a signed-in telemost.yandex.ru")
+	}
 	names := telemostCookieNames(header)
 	if err := writeFileAtomic(s.telemostCookiesPath(), []byte(header+"\n")); err != nil {
 		return TelemostLogin{}, nil, err
@@ -205,9 +228,9 @@ func (s Store) SaveTelemostLogin(text string, now time.Time) (TelemostLogin, []s
 // createTelemostMeeting creates a Yandex Telemost conference with the given
 // Cookie header and returns its meeting URL.
 func createTelemostMeeting(cookies string) (string, error) {
-	uid := telemostSessionID(cookies)
+	uid := telemostUID(cookies)
 	if uid == "" {
-		return "", errors.New("saved Yandex Telemost cookies carry no Session_id=: run 'reflux telemost login' again")
+		return "", errors.New("saved Yandex Telemost cookies carry no numeric user id inside Session_id=: run 'reflux telemost login' again")
 	}
 	apiURL := telemostAPI + "/conferences?next_gen_media_platform_allowed=true"
 	req, err := http.NewRequest(http.MethodPost, apiURL, bytes.NewBufferString("{}"))
