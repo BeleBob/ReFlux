@@ -75,7 +75,8 @@ func roomCount(list string) int {
 }
 
 // cupsRenewal says why rooms that are all there still need new ones: their
-// session expires soon, or they have none. "" when they don't.
+// session expires soon, they have none, or they are in the old format. ""
+// when they don't.
 func cupsRenewal(d Doc, now time.Time) string {
 	l, err := cupsonline.ParseRoomList(d.URL)
 	switch {
@@ -83,6 +84,8 @@ func cupsRenewal(d Doc, now time.Time) string {
 		return ""
 	case l.Until.IsZero():
 		return "the rooms have no session, and cups.online lets only their creator in"
+	case l.Version < 4:
+		return "the rooms are in the old format, which carries nothing since cups.online moves the cursor numbers"
 	case l.Until.Sub(now) < cupsRenewBefore:
 		return "the rooms' session expires " + l.Until.Local().Format("02.01 15:04")
 	}
@@ -122,6 +125,9 @@ var (
 	// errCupsNoSession: an egress image from before session lists made
 	// rooms that nobody but it can enter.
 	errCupsNoSession = errors.New("the egress made rooms without their session; update the images (reflux update)")
+	// errCupsOldFormat: an egress image from before 2026-12-01 makes lists
+	// whose cursor numbers cups.online now moves, so nothing gets through.
+	errCupsOldFormat = errors.New("the egress made rooms in the old format; update the images (reflux update)")
 )
 
 // createRoomsInEgress has the egress make n rooms.
@@ -146,6 +152,8 @@ func (s Store) createRoomsInEgress(n int) (string, int, error) {
 	}
 	if l, err := cupsonline.ParseRoomList(r.List); err != nil || l.Until.IsZero() {
 		return "", 0, errCupsNoSession
+	} else if l.Version < 4 {
+		return "", 0, errCupsOldFormat
 	}
 	return r.List, r.Rooms, nil
 }
