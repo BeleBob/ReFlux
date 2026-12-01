@@ -87,12 +87,15 @@ type docChange struct {
 	Backup bool
 	// Cups: the client's cups.online rooms (cups.go). Doc is the list
 	// whose rooms are gone, empty when the client got rooms it had not.
-	Cups   bool
-	Doc    Doc
-	Reason string // the check's answer
-	Client string // "" for a pool document
-	New    *Doc   // the replacement, nil when none was free
-	Err    error  // the client could not be changed
+	Cups bool
+	// Telemost: the client's Telemost meeting was replaced because its 24
+	// hours were over (telemost.go, renewTelemost).
+	Telemost bool
+	Doc      Doc
+	Reason   string // the check's answer
+	Client   string // "" for a pool document
+	New      *Doc   // the replacement, nil when none was free
+	Err      error  // the client could not be changed
 }
 
 // checkDocs checks the clients' documents and the pool's free ones once,
@@ -221,6 +224,14 @@ func (s Store) checkTargets(now time.Time, only []string) ([]docChange, bool, er
 	changes = append(changes, added...)
 	for _, ch := range added {
 		changed = changed || ch.Err == nil
+	}
+	// A Telemost meeting lasts 24 h and nothing extends it: a fresh one
+	// keeps the carrier alive without the owner.
+	if renewed, rerr := s.renewTelemost(now); len(renewed) > 0 {
+		changes = append(changes, renewed...)
+		changed = changed || renewed[0].Err == nil
+	} else if err == nil && rerr != nil {
+		err = rerr
 	}
 	if serr := s.saveDocsState(st); err == nil {
 		err = serr

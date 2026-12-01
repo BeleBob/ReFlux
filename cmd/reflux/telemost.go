@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"os"
@@ -32,6 +33,16 @@ const (
 	// carrier (~245 KB/s on a mobile network vs ~50 for cups.online), so
 	// it takes the flows ahead of cups.online (100) and documents (50).
 	telemostPriority = 120
+	// telemostRenewBefore: a meeting whose 24 h run out sooner is replaced
+	// by a new one. The API grants a meeting exactly 24 h (expiration_time)
+	// and has nothing to extend it with, so a carrier on a Telemost meeting
+	// needs a fresh one every day (reflux telemost renew).
+	telemostRenewBefore = 6 * time.Hour
+	// telemostRenewHour is the local hour when a meeting that is running out
+	// is replaced by itself: the node restarts for a few seconds, so it
+	// happens while nobody is usually online. A meeting that has already
+	// stopped working is replaced at once, whatever the hour.
+	telemostRenewHour = 4
 
 	// Copied from transport/yandex/telemost.go (unexported telemostUserAgent).
 	telemostUserAgent     = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36"
@@ -76,6 +87,30 @@ func (d *doctor) telemost(s Store) {
 		return
 	}
 	d.ok("telemost", "clients.telemost", n)
+	meetings, err := s.telemostMeetings()
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	for _, c := range clients {
+		held := false
+		for _, doc := range c.Docs() {
+			if isTelemost(doc) {
+				held = true
+				break
+			}
+		}
+		m := meetings[c.Name]
+		if !held || m.Expires.IsZero() {
+			continue
+		}
+		switch left := m.Expires.Sub(now); {
+		case left <= 0:
+			d.warn("telemost:"+c.Name, "clients.telemost.expired", c.Name, c.Name)
+		case left < telemostRenewBefore:
+			d.warn("telemost:"+c.Name, "clients.telemost.expiring", c.Name, durationPhrase(left), c.Name)
+		}
+	}
 	if _, have, err := s.telemostLogin(); err == nil && !have {
 		d.silent(levelOK, "telemost:cookies", "clients.telemost.nocookies")
 	}
@@ -125,6 +160,50 @@ func (s Store) saveTelemostState(st TelemostLogin) error {
 		return err
 	}
 	return writeFileAtomic(s.telemostStatePath(), append(b, '\n'))
+}
+
+// TelemostExpiry records how long the meeting a client holds keeps working.
+// It carries no link: the meeting URL lives in the client's own documents.
+type TelemostExpiry struct {
+	Created time.Time `json:"created,omitzero"`
+	Expires time.Time `json:"expires,omitzero"`
+}
+
+func (s Store) telemostMeetingsPath() string { return filepath.Join(s.telemostDir(), "meetings.json") }
+
+// telemostMeetings returns the recorded per-client meeting expiry, keyed by
+// client name; a missing file is not an error.
+func (s Store) telemostMeetings() (map[string]TelemostExpiry, error) {
+	b, err := os.ReadFile(s.telemostMeetingsPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]TelemostExpiry{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	m := map[string]TelemostExpiry{}
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// recordTelemostMeeting notes when a client's meeting expires, so the doctor
+// (and a later automatic renewal) can see it coming.
+func (s Store) recordTelemostMeeting(name string, e TelemostExpiry) error {
+	m, err := s.telemostMeetings()
+	if err != nil {
+		return err
+	}
+	m[name] = e
+	if err := os.MkdirAll(s.telemostDir(), 0o700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(s.telemostMeetingsPath(), append(b, '\n'))
 }
 
 // telemostSessionID extracts the value of Session_id= from a Cookie header,
@@ -227,15 +306,15 @@ func (s Store) SaveTelemostLogin(text string, now time.Time) (TelemostLogin, []s
 
 // createTelemostMeeting creates a Yandex Telemost conference with the given
 // Cookie header and returns its meeting URL.
-func createTelemostMeeting(cookies string) (string, error) {
+func createTelemostMeeting(cookies string) (string, time.Time, error) {
 	uid := telemostUID(cookies)
 	if uid == "" {
-		return "", errors.New("saved Yandex Telemost cookies carry no numeric user id inside Session_id=: run 'reflux telemost login' again")
+		return "", time.Time{}, errors.New("saved Yandex Telemost cookies carry no numeric user id inside Session_id=: run 'reflux telemost login' again")
 	}
 	apiURL := telemostAPI + "/conferences?next_gen_media_platform_allowed=true"
 	req, err := http.NewRequest(http.MethodPost, apiURL, bytes.NewBufferString("{}"))
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.6")
@@ -255,33 +334,40 @@ func createTelemostMeeting(cookies string) (string, error) {
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("telemost API request: %w", err)
+		return "", time.Time{}, fmt.Errorf("telemost API request: %w", err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", fmt.Errorf("telemost API response: %w", err)
+		return "", time.Time{}, fmt.Errorf("telemost API response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		msg := strings.TrimSpace(string(body))
 		if len(msg) > 200 {
 			msg = msg[:200] + "..."
 		}
-		return "", fmt.Errorf("telemost API returned status %d: %s", resp.StatusCode, msg)
+		return "", time.Time{}, fmt.Errorf("telemost API returned status %d: %s", resp.StatusCode, msg)
 	}
 	var out struct {
 		URI string `json:"uri"`
+		// Expiration is the meeting's end in milliseconds since the epoch;
+		// the API grants 24 h from creation and never extends it.
+		Expiration int64 `json:"expiration_time"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
-		return "", fmt.Errorf("parse telemost API response: %w", err)
+		return "", time.Time{}, fmt.Errorf("parse telemost API response: %w", err)
 	}
 	if err := validURL(out.URI); err != nil {
-		return "", fmt.Errorf("telemost API returned no usable meeting uri: %w", err)
+		return "", time.Time{}, fmt.Errorf("telemost API returned no usable meeting uri: %w", err)
 	}
-	return out.URI, nil
+	var expires time.Time
+	if out.Expiration > 0 {
+		expires = time.UnixMilli(out.Expiration)
+	}
+	return out.URI, expires, nil
 }
 
-// cmdTelemost is `reflux telemost [status | login | create [--no-apply] [<client>]]`.
+// cmdTelemost is `reflux telemost [status | login | create [--no-apply] [<client>] | renew [--no-apply] <client>]`.
 func cmdTelemost(s Store, args []string, stdin io.Reader, stdout io.Writer) error {
 	sub := "status"
 	if len(args) > 0 {
@@ -290,7 +376,7 @@ func cmdTelemost(s Store, args []string, stdin io.Reader, stdout io.Writer) erro
 	switch sub {
 	case "status":
 		if len(args) > 1 {
-			return errors.New("usage: reflux telemost [status | login | create [--no-apply] [<client>]]")
+			return errors.New("usage: reflux telemost [status | login | create [--no-apply] [<client>] | renew [--no-apply] <client>]")
 		}
 		return printTelemostStatus(s, stdout)
 	case "login":
@@ -313,8 +399,10 @@ func cmdTelemost(s Store, args []string, stdin io.Reader, stdout io.Writer) erro
 		return nil
 	case "create":
 		return cmdTelemostCreate(s, args[1:], stdout)
+	case "renew":
+		return cmdTelemostRenew(s, args[1:], stdout)
 	}
-	return errors.New("usage: reflux telemost [status | login | create [--no-apply] [<client>]]")
+	return errors.New("usage: reflux telemost [status | login | create [--no-apply] [<client>] | renew [--no-apply] <client>]")
 }
 
 func cmdTelemostCreate(s Store, args []string, stdout io.Writer) error {
@@ -352,7 +440,7 @@ func cmdTelemostCreate(s Store, args []string, stdout io.Writer) error {
 	if cookies == "" {
 		return errors.New("no Yandex Telemost cookies saved: run 'reflux telemost login' first")
 	}
-	uri, err := createTelemostMeeting(cookies)
+	uri, expires, err := createTelemostMeeting(cookies)
 	if err != nil {
 		return err
 	}
@@ -371,6 +459,9 @@ func cmdTelemostCreate(s Store, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if err := s.recordTelemostMeeting(name, TelemostExpiry{Created: time.Now(), Expires: expires}); err != nil {
+		return err
+	}
 	fmt.Fprintf(stdout, "%s: telemost meeting added as document %d (priority %d): %s\n", c.Name, len(c.Docs()), telemostPriority, uri)
 	if !*noApply && c.Active(time.Now()) {
 		if err := apply(s, stdout); err != nil {
@@ -383,6 +474,145 @@ func cmdTelemostCreate(s Store, args []string, stdout io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "The app picks the change up over the channel by itself (ConfigOffer), or import the new link: reflux show %s\n", c.Name)
 	return nil
+}
+
+// renewTelemost replaces one client's meeting before its 24 hours are over:
+// one client per round, because the API call is slow and the node restarts
+// when the document changes. The doctor warns the owner and this keeps the
+// carrier alive without him.
+func (s Store) renewTelemost(now time.Time) ([]docChange, error) {
+	cookies, err := s.telemostCookies()
+	if err != nil || cookies == "" {
+		return nil, nil // the doctor tells; without cookies nothing can be made
+	}
+	meetings, err := s.telemostMeetings()
+	if err != nil {
+		return nil, err
+	}
+	clients, err := s.List()
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range clients {
+		if !c.Active(now) {
+			continue
+		}
+		i := -1
+		for j, d := range c.Docs() {
+			if isTelemost(d) {
+				i = j
+				break
+			}
+		}
+		if i < 0 {
+			continue
+		}
+		left := meetings[c.Name].Expires.Sub(now)
+		if meetings[c.Name].Expires.IsZero() {
+			continue
+		}
+		if left > 0 && (left >= telemostRenewBefore || now.Hour() != telemostRenewHour) {
+			continue
+		}
+		uri, expires, err := createTelemostMeeting(cookies)
+		if err != nil {
+			return nil, nil // the doctor shows why; the next round asks again
+		}
+		old := c.Docs()[i]
+		d := Doc{Transport: telemostType, URL: uri}
+		c.setDoc(i, d)
+		if err := s.Save(c); err != nil {
+			return nil, err
+		}
+		if err := s.recordTelemostMeeting(c.Name, TelemostExpiry{Created: now, Expires: expires}); err != nil {
+			return nil, err
+		}
+		return []docChange{{Telemost: true, Doc: old, Client: c.Name, New: &d}}, nil
+	}
+	return nil, nil
+}
+
+// cmdTelemostRenew replaces a client's Telemost meeting with a fresh one.
+// The API gives every meeting 24 h and cannot extend it or hand out a
+// permanent room, so a client that must keep the carrier calls this before
+// the old meeting stops working; the doctor warns 6 h in advance.
+func cmdTelemostRenew(s Store, args []string, stdout io.Writer) error {
+	fs := newFlagSet("telemost renew")
+	noApply := fs.Bool("no-apply", false, "do not restart the node")
+	var pos []string
+	for rest := args; ; {
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		pos = append(pos, fs.Arg(0))
+		rest = fs.Args()[1:]
+	}
+	if len(pos) != 1 {
+		return errors.New("usage: reflux telemost renew [--no-apply] <client>")
+	}
+	name := pos[0]
+	c, err := s.Get(name)
+	if err != nil {
+		return err
+	}
+	idx := -1
+	for i, d := range c.Docs() {
+		if isTelemost(d) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("%s has no Telemost meeting: reflux telemost create %s", name, name)
+	}
+	if len(c.Docs()) == 1 {
+		return fmt.Errorf("%s has only this document: give it another first, or revoke the client", name)
+	}
+	cookies, err := s.telemostCookies()
+	if err != nil {
+		return err
+	}
+	if cookies == "" {
+		return errors.New("no Yandex Telemost cookies saved: run 'reflux telemost login' first")
+	}
+	uri, expires, err := createTelemostMeeting(cookies)
+	if err != nil {
+		return err
+	}
+	// The meeting takes the old one's place: the document order (and with it
+	// the priority) stays, and the old link never reaches the pool the way a
+	// room or a document would.
+	c.setDoc(idx, Doc{Transport: telemostType, URL: uri})
+	if err := s.Save(c); err != nil {
+		return err
+	}
+	if err := s.recordTelemostMeeting(name, TelemostExpiry{Created: time.Now(), Expires: expires}); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "%s: new telemost meeting as document %d (priority %d): %s\n", c.Name, idx+1, telemostPriority, uri)
+	if !*noApply && c.Active(time.Now()) {
+		if err := apply(s, stdout); err != nil {
+			return fmt.Errorf("changed, but restarting the node failed: %w", err)
+		}
+	} else {
+		if err := s.SyncConf(c); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(stdout, "The app picks the change up over the channel by itself (ConfigOffer), or import the new link: reflux show %s\n", c.Name)
+	return nil
+}
+
+// telemostChangeMessage tells the owner that a meeting was replaced.
+func telemostChangeMessage(ch docChange) (string, []any) {
+	e := html.EscapeString
+	if ch.Err != nil {
+		return "docs.telemost.failed", []any{e(ch.Client), e(ch.Err.Error())}
+	}
+	return "docs.telemost.renewed", []any{e(ch.Client)}
 }
 
 func printTelemostStatus(s Store, stdout io.Writer) error {
@@ -402,17 +632,23 @@ func printTelemostStatus(s Store, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	meetings, err := s.telemostMeetings()
+	if err != nil {
+		return err
+	}
 	var rows []struct {
-		name string
-		url  string
+		name    string
+		url     string
+		expires time.Time
 	}
 	for _, c := range clients {
 		for _, d := range c.Docs() {
 			if isTelemost(d) {
 				rows = append(rows, struct {
-					name string
-					url  string
-				}{name: c.Name, url: d.URL})
+					name    string
+					url     string
+					expires time.Time
+				}{name: c.Name, url: d.URL, expires: meetings[c.Name].Expires})
 			}
 		}
 	}
@@ -422,7 +658,11 @@ func printTelemostStatus(s Store, stdout io.Writer) error {
 	}
 	fmt.Fprintln(stdout, "Clients with telemost:")
 	for _, r := range rows {
-		fmt.Fprintf(stdout, "  %-16s %s\n", r.name, r.url)
+		line := fmt.Sprintf("  %-16s %s", r.name, r.url)
+		if !r.expires.IsZero() {
+			line += fmt.Sprintf("  (works until %s, %s left)", r.expires.Local().Format("02.01 15:04"), durationIn(langEN, time.Until(r.expires)))
+		}
+		fmt.Fprintln(stdout, line)
 	}
 	return nil
 }
