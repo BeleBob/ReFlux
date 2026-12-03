@@ -528,6 +528,54 @@ func TestDirectModeSkipsTheRussianTunnel(t *testing.T) {
 	}
 }
 
+// An RU list refresh may replace a prefix with its parts (or the reverse),
+// as RIPE allocations move: the set is an interval set, so an added prefix
+// overlapping one still in it is refused, and the whole batch fails. The
+// old prefix has to leave in the same transaction as the adds.
+func TestRUListRefreshSplitsAPrefix(t *testing.T) {
+	f := &fakeNet{routes: "default via 172.31.250.1 dev eth0\n"}
+	c := testController(t, f)
+	c.ruDirect, c.ru = true, awgConf{}
+	if err := c.setup(); err != nil {
+		t.Fatal(err)
+	}
+	prev := append([]netip.Prefix{netip.MustParsePrefix("10.0.0.0/20")}, ruPrefixes()[1:]...)
+	if err := c.setPrefixes(prev, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	next := append([]netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/21"),
+		netip.MustParsePrefix("10.0.8.0/23"),
+	}, ruPrefixes()[1:]...)
+	f.calls, f.stdin = nil, nil
+	if err := c.setPrefixes(next, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	set, routes := indexOf(f.calls, "nft -f -"), indexOf(f.calls, "ip -batch -")
+	if set < 0 || routes < 0 || set > routes {
+		t.Fatalf("the kill switch must open before routing out: %v", f.calls)
+	}
+	b := f.stdin[set]
+	del := strings.Index(b, "delete element inet reflux ru4 { 10.0.0.0/20 }")
+	add := strings.Index(b, "add element inet reflux ru4 { 10.0.0.0/21, 10.0.8.0/23 }")
+	if del < 0 || add < del {
+		t.Errorf("the old prefix and its parts are not in one batch:\n%s", b)
+	}
+	if strings.Contains(b, "flush set") {
+		t.Errorf("the set is flushed, not updated:\n%s", b)
+	}
+
+	// A prefix that no added one touches still leaves after the routes move.
+	f.calls, f.stdin = nil, nil
+	if err := c.setPrefixes(ruPrefixes(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	last := len(f.calls) - 1
+	if f.calls[last] != "nft -f -" || !strings.HasPrefix(f.stdin[last], "delete element inet reflux ru4 { 10.0.0.0/21,") {
+		t.Errorf("last step %q %q", f.calls[last], f.stdin[last])
+	}
+}
+
 func TestSetBatchSplitsLongLists(t *testing.T) {
 	var ps []netip.Prefix
 	for i := 0; i < 1201; i++ {

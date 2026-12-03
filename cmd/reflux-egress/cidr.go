@@ -108,6 +108,48 @@ func rangesToPrefixes(rs []ipRange) []netip.Prefix {
 	return out
 }
 
+// prefixRanges turns prefixes into merged, sorted address ranges.
+func prefixRanges(ps []netip.Prefix) []ipRange {
+	rs := make([]ipRange, 0, len(ps))
+	for _, p := range ps {
+		p = p.Masked()
+		first := u32(p.Addr())
+		last := first + uint32((uint64(1)<<(32-p.Bits()))-1)
+		rs = append(rs, ipRange{first, last})
+	}
+	return mergeRanges(rs)
+}
+
+// canonicalPrefixes is the fewest prefixes covering exactly the same
+// addresses as ps. An nftables interval set merges and splits elements on
+// its own, so the egress keeps its own list in the same shape: a list that
+// differs from the set by a split or a join cannot be added to it.
+func canonicalPrefixes(ps []netip.Prefix) []netip.Prefix {
+	return rangesToPrefixes(prefixRanges(ps))
+}
+
+// splitOverlapping divides del into the prefixes that overlap an added one
+// and the rest. The overlapping ones have to leave an interval set in the
+// same nft transaction as the adds: the set refuses an element overlapping
+// one still in it.
+func splitOverlapping(add, del []netip.Prefix) (conflict, rest []netip.Prefix) {
+	rs := prefixRanges(add)
+	hit := func(p netip.Prefix) bool {
+		first := u32(p.Masked().Addr())
+		last := first + uint32((uint64(1)<<(32-p.Bits()))-1)
+		i := sort.Search(len(rs), func(i int) bool { return rs[i].first > last })
+		return i > 0 && rs[i-1].last >= first
+	}
+	for _, d := range del {
+		if len(rs) > 0 && hit(d) {
+			conflict = append(conflict, d)
+		} else {
+			rest = append(rest, d)
+		}
+	}
+	return conflict, rest
+}
+
 // readPrefixes reads one prefix per line, as writePrefixes writes them.
 func readPrefixes(r io.Reader) ([]netip.Prefix, error) {
 	var out []netip.Prefix
@@ -123,7 +165,10 @@ func readPrefixes(r io.Reader) ([]netip.Prefix, error) {
 		}
 		out = append(out, p.Masked())
 	}
-	return out, sc.Err()
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return canonicalPrefixes(out), nil
 }
 
 func writePrefixes(w io.Writer, ps []netip.Prefix) error {
