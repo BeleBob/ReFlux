@@ -302,7 +302,7 @@ func routeBatch(add, del []netip.Prefix, target string) string {
 	return b.String()
 }
 
-// setBatch is an `nft -f` script adding add to and removing del from a
+// setBatch is an `nft -f` script adding add to or removing del from a
 // set, a few hundred elements a line.
 func setBatch(verb, set string, ps []netip.Prefix) string {
 	var b strings.Builder
@@ -315,6 +315,23 @@ func setBatch(verb, set string, ps []netip.Prefix) string {
 		fmt.Fprintf(&b, "%s element inet reflux %s { %s }\n", verb, set, strings.Join(parts, ", "))
 	}
 	return b.String()
+}
+
+// setMixBatch is one `nft -f` transaction removing del from a set and
+// adding add: an interval set refuses an added element that overlaps one
+// still in it, so an old prefix that a new one splits or covers has to
+// leave in the same batch.
+func setMixBatch(set string, del, add []netip.Prefix) string {
+	var b strings.Builder
+	for i := 0; i < len(del); i += 500 {
+		j := min(i+500, len(del))
+		parts := make([]string, j-i)
+		for k, p := range del[i:j] {
+			parts[k] = p.String()
+		}
+		fmt.Fprintf(&b, "delete element inet reflux %s { %s }\n", set, strings.Join(parts, ", "))
+	}
+	return b.String() + setBatch("add", set, add)
 }
 
 // ruTarget is where Russian prefixes are routed. The caller holds routeMu.
@@ -496,8 +513,15 @@ func (c *controller) setPrefixes(next []netip.Prefix, at time.Time) error {
 	prev := c.prefixes
 	c.mu.Unlock()
 	add, del := diffPrefixes(prev, next)
-	if c.onDirect && len(add) > 0 {
-		if _, err := c.run(setBatch("add", "ru4", add), "nft", "-f", "-"); err != nil {
+	// The set is an interval set: adding a prefix that overlaps, contains or
+	// is contained by an element still in it fails ("interval overlaps with
+	// an existing one"), and with a failing batch the list would never be
+	// applied. Those old prefixes leave in the same transaction as the adds,
+	// one transaction being atomic, so the kill switch stays correct at
+	// every moment; the rest leave after the routes have moved.
+	nested, rest := splitOverlapping(add, del)
+	if c.onDirect && len(add)+len(nested) > 0 {
+		if _, err := c.run(setMixBatch("ru4", nested, add), "nft", "-f", "-"); err != nil {
 			return err
 		}
 	}
@@ -506,8 +530,8 @@ func (c *controller) setPrefixes(next []netip.Prefix, at time.Time) error {
 			return err
 		}
 	}
-	if c.onDirect && len(del) > 0 {
-		if _, err := c.run(setBatch("delete", "ru4", del), "nft", "-f", "-"); err != nil {
+	if c.onDirect && len(rest) > 0 {
+		if _, err := c.run(setBatch("delete", "ru4", rest), "nft", "-f", "-"); err != nil {
 			return err
 		}
 	}
