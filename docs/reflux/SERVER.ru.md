@@ -515,6 +515,134 @@ reflux restart
 сервере: канал через mail.ru с ~0,05 до ~3 МБ/с, потому что российский
 AWG-сервер давал ~1 Мбит/с. Вернуть туннель: удалить файл и `reflux restart`.
 
+## Хост на VPS: свой мир вместо чужих конфигов
+
+ReFlux можно держать не дома, а на VPS в России, а мировой выход сделать
+своим сервером за границей (например, тем же, где стоит Xray для остальных
+устройств). Тогда:
+
+- Россия идёт напрямую с российского адреса VPS (`ru-direct`), российский
+  AmneziaWG-туннель не нужен вовсе;
+- остальной мир уходит на свой сервер через один `world-1.conf`;
+- чужие мировые конфиги провайдера (`world-2.conf` и дальше) можно удалить:
+  переключения между ними не будет, зато и оплачивать нечего.
+
+Хосту подходит обычный VPS без своих правил маршрутизации: тогда правило
+`reflux-egress-route` и его юнит не нужны, `reflux apply` не откажет. Модуль
+`amneziawg` нужен на обоих серверах: на хосте — чтобы egress поднял
+клиентский туннель, на мировом — чтобы держать сервер.
+
+### Мировой сервер (Debian/Ubuntu)
+
+```sh
+sudo apt install -y dkms build-essential linux-headers-$(uname -r)
+# PPA amnezia по README amneziawg-linux-kernel-module, затем:
+sudo apt install -y amneziawg
+sudo modprobe amneziawg && grep amneziawg /proc/modules
+```
+
+Ключи — `awg genkey` / `awg pubkey` для каждой стороны. Конфиг лежит в
+`/etc/amnezia/amneziawg/world.conf`: пакет из PPA ищет конфиги там, а имя
+файла становится именем интерфейса.
+
+```ini
+[Interface]
+Address = 10.90.0.1/24
+ListenPort = 51821
+PrivateKey = <ключ сервера>
+MTU = 1380
+Jc = 7
+Jmin = 15
+Jmax = 240
+S1 = 42
+S2 = 57
+H1 = 1876543210
+H2 = 876543210
+H3 = 1628904321
+H4 = 321892107
+PostUp = /etc/amneziawg/world-up.sh
+PostDown = /etc/amneziawg/world-down.sh
+
+[Peer]
+PublicKey = <публичный ключ egress>
+AllowedIPs = 10.90.0.2/32
+```
+
+`world-up.sh` — NAT для адресов туннеля (имя внешнего интерфейса своё):
+
+```sh
+#!/bin/sh
+set -e
+nft delete table ip reflux 2>/dev/null || true
+nft add table ip reflux
+nft add chain ip reflux post { type nat hook postrouting priority srcnat\; }
+nft add rule ip reflux post ip saddr 10.90.0.0/24 oifname "enp0s3" masquerade
+```
+
+`world-down.sh` — `nft delete table ip reflux` и больше ничего. Пересылку
+включить (`net.ipv4.ip_forward = 1` в `/etc/sysctl.d/`), порт открыть только
+хосту ReFlux и разрешить пересылку в файрволе: в ufw это отдельные правила,
+без них пакеты из туннеля не выйдут (`DEFAULT_FORWARD_POLICY="DROP"`).
+
+```sh
+sudo ufw allow from <IP хоста ReFlux> to any port 51821 proto udp
+sudo ufw route allow in on world out on enp0s3 from 10.90.0.0/24
+sudo ufw route allow in on enp0s3 out on world to 10.90.0.2
+sudo systemctl enable --now awg-quick@world
+```
+
+### Клиентский конфиг egress
+
+`~/reflux/egress/world-1.conf` — те же `Jc`…`H4` и MTU, что на сервере:
+
+```ini
+[Interface]
+PrivateKey = <ключ egress>
+Address = 10.90.0.2/24
+MTU = 1380
+Jc = 7
+Jmin = 15
+Jmax = 240
+S1 = 42
+S2 = 57
+H1 = 1876543210
+H2 = 876543210
+H3 = 1628904321
+H4 = 321892107
+
+[Peer]
+PublicKey = <публичный ключ сервера>
+Endpoint = <IP мирового сервера>:51821
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25
+```
+
+`DNS` и `ListenPort` egress игнорирует: резолвер у него свой, порт он
+выбирает сам. Набор `Jc/Jmin/Jmax/S1/S2/H1–H4` понимают и пакет из PPA, и
+`awg` в образе egress. Файлы egress перечитывает сам, но уже поднятый
+туннель не переподнимает: после замены `world-1.conf` — `reflux restart`.
+Проверка: `reflux status` (world up) и внешний адрес из контейнера
+(`docker exec reflux-egress wget -qO- https://ifconfig.me`).
+
+### Что учесть на хосте в датацентре
+
+- **Панели не будет.** `reflux web` слушает только частный адрес, а у VPS
+  его нет. Управление — бот и `ssh`. Нужна панель — поднимите частную сеть
+  (например, ZeroTier) и укажите её адрес в `reflux web install --listen`.
+- **Российский адрес — датацентровый.** Банки и госуслуги показывают капчи
+  чаще, чем с домашнего адреса.
+- **mail.ru увидит новый адрес.** Cookies переезжают вместе с данными, но
+  проверьте `reflux mailru`; при отказе дайте новые.
+- **Комнаты и встречи привязаны к прошлому хосту** — после переезда
+  пересоздайте: `reflux cups add <имя>`, `reflux telemost create <имя>`.
+- **Два хоста на одних документах не держать.** Ноды читают документы
+  клиента и слушают один ключ, второй хост перехватит канал. На старом
+  остановите ноды, бота и cron `heal`.
+
+Переезд: на старом хосте `reflux backup`, на новом — `reflux restore <файл>`,
+поправить `~/reflux/egress/`, `reflux apply`, затем `reflux bot install`,
+`reflux backup install` и cron `heal`.
+
 ## Гости: чужой контейнер через туннель ReFlux
 
 Контейнер в сети egress (`reflux0`, 172.31.250.0/24), например тестовая
