@@ -3,6 +3,8 @@ package yandex
 import (
 	"testing"
 	"time"
+
+	"github.com/p1neappleXpress/OpenFlux/transport"
 )
 
 // The extra lanes park only after TELEMOST_IDLE_PARK_SEC seconds of silence;
@@ -39,5 +41,64 @@ func TestParkDecision(t *testing.T) {
 	}
 	if parkDecision(now, time.Time{}, time.Minute) {
 		t.Error("no activity recorded: nothing to decide")
+	}
+}
+
+// The idle park stops every lane but the first; wakeLane puts a fresh
+// participant in the stopped lane's place and swaps it into the stripe.
+func TestTelemostWakeLane(t *testing.T) {
+	f := newFakeTelemost(t)
+	g := NewTelemostGroup("", "https://telemost.yandex.ru/j/1", 2, true, transport.DefaultConfig())
+	type swapped struct {
+		idx int
+		l   transport.Transport
+	}
+	swaps := make(chan swapped, 2)
+	g.SetSwapHook(func(idx int, l transport.Transport) { swaps <- swapped{idx, l} })
+	lanes := g.Lanes()
+	for _, l := range lanes {
+		lane := l.(*TelemostTransport)
+		if err := lane.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = lane.Stop() })
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(f.helloList()) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("lanes never said hello: %v", f.helloList())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// What the park does to an extra lane ...
+	stopped := lanes[1].(*TelemostTransport)
+	if err := stopped.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	// ... and what the first traffic after the idle does about it.
+	g.wakeLane(1, stopped)
+
+	select {
+	case s := <-swaps:
+		t.Cleanup(func() { _ = s.l.Stop() })
+		if s.idx != 1 {
+			t.Fatalf("lane %d was replaced, want 1", s.idx)
+		}
+		nl := s.l.(*TelemostTransport)
+		if !nl.IsRunning() {
+			t.Fatal("the woken lane is not running")
+		}
+		if g.Lanes()[1] != s.l {
+			t.Fatal("the group kept the stopped lane")
+		}
+		if nl.laneName != stopped.laneName {
+			t.Error("the woken participant does not carry the lane's tag")
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatalf("lane not woken; hellos %v", f.helloList())
+	}
+	if g.Lanes()[0] != lanes[0] {
+		t.Fatal("the first lane changed")
 	}
 }
