@@ -21,6 +21,14 @@ All notable changes to the OpenFlux core. Format loosely follows
   13.4 KB/s with the filler thinned to 30 fps. On a phone that is metered
   traffic and a radio wakeup for every frame. `TELEMOST_IDLE_FPS` sets the
   idle rate (0 keeps every tick).
+- **Telemost lanes leave the room while the tunnel is idle.** With
+  `idle_park` in a transport's params (or `TELEMOST_IDLE_PARK_SEC`), every lane
+  but the first stops once the tunnel has moved less than 16 KB/s for the set
+  time, and the first real traffic brings them back as new participants.
+  Measured 2026-12-06 on six lanes: idle downlink fell from 452 to 94 KB/s. A
+  transfer that starts right after a long idle begins slower (~60 KB/s over its
+  first 20 s) and reaches the usual rate once the lanes are back, so the park is
+  off by default.
 
 ## [0.13.0] / node-v1.6.0 - 2026-10-16
 

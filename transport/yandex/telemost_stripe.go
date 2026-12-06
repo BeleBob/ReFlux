@@ -42,6 +42,7 @@ func NewTelemostGroup(cookies, conferenceURL string, n int, isExitNode bool, con
 			g.recompute()
 		}
 	}()
+	go g.watchIdlePark()
 	return g
 }
 
@@ -51,12 +52,13 @@ type TelemostGroup struct {
 	isExit       bool
 	config       transport.TransportConfig
 
-	mu      sync.Mutex
-	lanes   []*TelemostTransport
-	grow    func()
-	swap    func(int, transport.Transport) // SetSwapHook
-	growing atomic.Bool
-	silent  map[string]time.Time // peers a lane watched and got nothing from
+	mu       sync.Mutex
+	lanes    []*TelemostTransport
+	grow     func()
+	swap     func(int, transport.Transport) // SetSwapHook
+	growing  atomic.Bool
+	silent   map[string]time.Time // peers a lane watched and got nothing from
+	idlePark time.Duration        // SetIdlePark; 0 falls back to TELEMOST_IDLE_PARK_SEC
 
 	id    string // this run of the group, in every lane's tag
 	start int64  // when it started (unix ms), to tell the newest run
