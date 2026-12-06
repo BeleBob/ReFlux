@@ -14,6 +14,13 @@ All notable changes to the OpenFlux core. Format loosely follows
   0.18-0.27 MB/s without it. `TELEMOST_SLOTS_KEEPALIVE_SEC` sets the period,
   `0` turns it off. A lane the stripe cannot hear from now rejoins the room as
   a new participant instead of staying dead.
+- **Telemost sends its idle filler at 30 fps.** The publish clock still runs
+  at 120 fps so real data leaves with the smallest wait, but a tick with
+  nothing to send used to put one RTP datagram per lane on the wire anyway:
+  measured 2026-12-06, an idle 3-lane client sent 37.8 KB/s of filler, and
+  13.4 KB/s with the filler thinned to 30 fps. On a phone that is metered
+  traffic and a radio wakeup for every frame. `TELEMOST_IDLE_FPS` sets the
+  idle rate (0 keeps every tick).
 
 ## [0.13.0] / node-v1.6.0 - 2026-10-16
 

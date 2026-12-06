@@ -1770,11 +1770,17 @@ func (t *TelemostTransport) runPublisherKeepalive() {
 	if t.isExitNode {
 		filler = probeKeepalivePayload
 	}
-	sent := 0
+	// A tick with nothing to send still costs one RTP/SRTP/UDP datagram per
+	// lane, and on a phone every one of those is metered traffic and a radio
+	// wakeup. Real data keeps the full clock; the idle filler runs at
+	// fillerEvery ticks (see telemost_idle.go).
+	idleEvery := fillerEvery()
+	sent, tick := 0, 0
 	for range ticker.C {
 		if !t.IsRunning() || !t.trackReady.Load() {
 			continue
 		}
+		tick++
 		frames := t.popFrames()
 		if src := t.frameSource.Load(); src != nil && len(frames) < maxFramesPerTick {
 			for _, w := range (*src)(maxFramesPerTick - len(frames)) {
@@ -1787,6 +1793,9 @@ func (t *TelemostTransport) runPublisherKeepalive() {
 			}
 		}
 		if len(frames) == 0 {
+			if idleEvery > 1 && tick%idleEvery != 0 {
+				continue
+			}
 			frames = [][]byte{filler(sent)}
 		}
 		// Spread this tick's frames evenly across the tick instead of
