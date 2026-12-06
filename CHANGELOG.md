@@ -5,6 +5,16 @@ All notable changes to the OpenFlux core. Format loosely follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Telemost lanes keep their slot interest.** A subscriber now re-sends
+  `setSlots` every 20 s by default: the SFU stops forwarding a subscribed stream
+  after ~28-30 s without a refresh, which used to freeze a long tunnel. On a
+  6-lane tunnel the download held 0.57-0.80 MB/s with the refresh and fell to
+  0.18-0.27 MB/s without it. `TELEMOST_SLOTS_KEEPALIVE_SEC` sets the period,
+  `0` turns it off. A lane the stripe cannot hear from now rejoins the room as
+  a new participant instead of staying dead.
+
 ## [0.13.0] / node-v1.6.0 - 2026-10-16
 
 node-install.sh installs **node-v1.6.0** from **p1neappleXpress/OpenFlux**.
