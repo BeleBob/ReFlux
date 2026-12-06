@@ -159,3 +159,34 @@ func TestTelemostLaneRejoinsAsANewParticipant(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// The stripe asks a lane whose media stopped to join again; the hard revive
+// puts a new participant in its place straight away.
+func TestTelemostReviveLaneRejoins(t *testing.T) {
+	f := newFakeTelemost(t)
+	g := NewTelemostGroup("", "https://telemost.yandex.ru/j/1", 1, true, transport.DefaultConfig())
+	swaps := make(chan transport.Transport, 2)
+	g.SetSwapHook(func(idx int, l transport.Transport) { swaps <- l })
+	lane := g.Lanes()[0].(*TelemostTransport)
+	if err := lane.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lane.Stop() })
+	deadline := time.Now().Add(3 * time.Second)
+	for len(f.helloList()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the lane never said hello")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	lane.ReviveLane(true)
+	select {
+	case nl := <-swaps:
+		t.Cleanup(func() { _ = nl.Stop() })
+		if nl == lane {
+			t.Fatal("the lane revived itself instead of joining as a new participant")
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatalf("the lane was not revived; hellos: %v", f.helloList())
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/transport/avito"
@@ -170,6 +171,9 @@ func newTelemost(url string, params map[string]interface{}, o Options) transport
 		maxLanes = n
 	}
 	g := yandex.NewTelemostGroup(str("cookies"), url, n, o.IsExit, o.Base)
+	if v, err := strconv.Atoi(str("idle_park")); err == nil && v > 0 {
+		g.SetIdlePark(time.Duration(v) * time.Second)
+	}
 	stripe := transport.NewStripedTransportAuto(g.Lanes(), g, maxLanes, auto)
 	// A lane that drops joins the room again as a new participant in its
 	// place (TelemostGroup.rejoin), so the stripe never closes itself when

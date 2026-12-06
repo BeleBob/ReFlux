@@ -645,11 +645,29 @@ func (t *TelemostTransport) sendSetSlotsOffset(off int) error {
 	return t.writeWSMessage(websocket.TextMessage, data)
 }
 
+// slotsKeepaliveSec is how often a subscriber re-sends setSlots: the SFU
+// stops forwarding a long-lived stream after ~28-30 s without a refresh (see
+// slotsKeepaliveLoop). 20 s by default - measured 2026-12-05, a tunnel that
+// refreshed held 0.57-0.80 MB/s where one that did not fell to 0.18-0.27 -
+// and TELEMOST_SLOTS_KEEPALIVE_SEC sets any positive number of seconds, with
+// 0 turning it off.
+func slotsKeepaliveSec() int {
+	v := os.Getenv("TELEMOST_SLOTS_KEEPALIVE_SEC")
+	if v == "" {
+		return 20
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 20
+	}
+	return n
+}
+
 // slotsKeepaliveLoop re-sends setSlots every `sec` seconds. The SFU stops
 // forwarding a subscribed sharing stream after ~28-30s of a long-lived stream
 // unless the subscriber refreshes its slot interest; without this a high-rate
 // tunnel stream freezes mid-run (delivery hard-stops, PC stays connected, no
-// RTCP error). Gated by TELEMOST_SLOTS_KEEPALIVE_SEC (0 = off).
+// RTCP error). On by default since 2026-12-05 (TELEMOST_SLOTS_KEEPALIVE_SEC, 0 = off); see slotsKeepaliveSec.
 func (t *TelemostTransport) slotsKeepaliveLoop(sec int) {
 	ticker := time.NewTicker(time.Duration(sec) * time.Second)
 	defer ticker.Stop()
@@ -871,7 +889,7 @@ func (t *TelemostTransport) handleTextMessage(data []byte) {
 			_ = t.sendSDKCodecsInfo()
 		}()
 		// Keepalives to defeat the SFU's ~28-30s share-forward reclaim on
-		// long-lived streams (see slotsKeepaliveLoop). Env-gated, 0 = off.
+		// long-lived streams (see slotsKeepaliveLoop): on by default, 0 = off.
 		if envOrDefault("TELEMOST_TELEMETRY", "1") != "0" {
 			iv := 10 * time.Second
 			if tc, ok := sh["telemetryConfiguration"].(map[string]interface{}); ok {
@@ -881,10 +899,8 @@ func (t *TelemostTransport) handleTextMessage(data []byte) {
 			}
 			utils.SafeGo("telemost.telemetry", func() { t.telemetryLoop(iv) })
 		}
-		if v := os.Getenv("TELEMOST_SLOTS_KEEPALIVE_SEC"); v != "" {
-			if sec, _ := strconv.Atoi(v); sec > 0 {
-				utils.SafeGo("telemost.slots-keepalive", func() { t.slotsKeepaliveLoop(sec) })
-			}
+		if sec := slotsKeepaliveSec(); sec > 0 {
+			utils.SafeGo("telemost.slots-keepalive", func() { t.slotsKeepaliveLoop(sec) })
 		}
 		if v := os.Getenv("TELEMOST_PUBDESC_KEEPALIVE_SEC"); v != "" {
 			if sec, _ := strconv.Atoi(v); sec > 0 {
@@ -1754,11 +1770,17 @@ func (t *TelemostTransport) runPublisherKeepalive() {
 	if t.isExitNode {
 		filler = probeKeepalivePayload
 	}
-	sent := 0
+	// A tick with nothing to send still costs one RTP/SRTP/UDP datagram per
+	// lane, and on a phone every one of those is metered traffic and a radio
+	// wakeup. Real data keeps the full clock; the idle filler runs at
+	// fillerEvery ticks (see telemost_idle.go).
+	idleEvery := fillerEvery()
+	sent, tick := 0, 0
 	for range ticker.C {
 		if !t.IsRunning() || !t.trackReady.Load() {
 			continue
 		}
+		tick++
 		frames := t.popFrames()
 		if src := t.frameSource.Load(); src != nil && len(frames) < maxFramesPerTick {
 			for _, w := range (*src)(maxFramesPerTick - len(frames)) {
@@ -1771,6 +1793,9 @@ func (t *TelemostTransport) runPublisherKeepalive() {
 			}
 		}
 		if len(frames) == 0 {
+			if idleEvery > 1 && tick%idleEvery != 0 {
+				continue
+			}
 			frames = [][]byte{filler(sent)}
 		}
 		// Spread this tick's frames evenly across the tick instead of
