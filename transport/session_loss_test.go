@@ -37,7 +37,7 @@ func lossyPair(t *testing.T) (client *Session, direct *lossyCarrier, echoes *ato
 		s.keepaliveInterval = 50 * time.Millisecond
 		s.linkTimeout = time.Hour
 		s.idleAfter = 0
-		s.peerDataWindow = 300 * time.Millisecond
+		s.peerDataWindow = 10 * time.Second // the exit keeps following the data carrier
 		s.lossyAbove = 0.3
 		s.lossyFor = 100 * time.Millisecond
 	}
@@ -128,5 +128,69 @@ func TestSessionKeepsACarrierThatLostOnlyBriefly(t *testing.T) {
 	client.mu.Unlock()
 	if !left.IsZero() {
 		t.Errorf("a carrier that reports nothing keeps a lossySince: %v", left)
+	}
+}
+
+// The exit answers where the client's data came in - but not into a
+// direction that carries nothing: when the only carrier that carried data
+// loses most of what is sent back on it, the exit answers on the carriers it
+// hears the client on that deliver. On 2026-12-07 the exit stuck to Telemost
+// while its other direction carried neither data nor answers, and the client
+// re-handshook every 30 s for want of an answer.
+func TestExitAnswersOnAWorkingCarrierWhenTheDataOneIsLossy(t *testing.T) {
+	client, _ := NewSession(testParams, false)
+	exit, _ := NewSession(testParams, true)
+	for _, s := range []*Session{client, exit} {
+		s.restartMin = 10 * time.Millisecond
+		s.restartMax = 20 * time.Millisecond
+		s.handshakeTimeout = 3 * time.Second
+		s.keepaliveInterval = 50 * time.Millisecond
+		s.linkTimeout = time.Hour
+		s.idleAfter = 0
+		s.peerDataWindow = 10 * time.Second // the exit keeps following the data carrier
+		s.lossyAbove = 0.3
+		s.lossyFor = 100 * time.Millisecond
+	}
+	t.Cleanup(func() { _ = client.Stop(); _ = exit.Stop() })
+
+	add := func(name string, prio int, exitSide *lossyCarrier) {
+		a, b := &startCountingWire{}, &startCountingWire{}
+		a.peer, b.peer = &b.negotiationWire, &a.negotiationWire
+		clientSide := Transport(a)
+		exitT := Transport(b)
+		if exitSide != nil {
+			exitSide.startCountingWire = b
+			exitT = exitSide
+		}
+		if err := client.AddTransport(name, clientSide, testSessionSecret, testSessionCtx, prio); err != nil {
+			t.Fatal(err)
+		}
+		if err := exit.AddTransport(name, exitT, testSessionSecret, testSessionCtx, prio); err != nil {
+			t.Fatal(err)
+		}
+	}
+	direct := &lossyCarrier{}
+	add("direct", 100, direct)
+	add("yandex", 90, nil)
+	echoes := new(atomic.Int32)
+	exit.Receive(func(p []byte) { _ = exit.Send(p) })
+	client.Receive(func([]byte) { echoes.Add(1) })
+	startPair(t, client, exit)
+	echoed(t, client, echoes, 3, 3*time.Second)
+
+	// The client sends on "direct" (the top priority); the exit answers
+	// only there, and the carrier reports losing most of what is sent back.
+	eventually(t, "the exit to follow the client's data", func() bool {
+		got := liveNames(exit)
+		return len(got) == 1 && got[0] == "direct"
+	})
+	direct.setLoss(0.8, true)
+	eventually(t, "the exit to answer on the carrier that delivers", func() bool {
+		got := liveNames(exit)
+		return len(got) == 1 && got[0] == "yandex"
+	})
+	// The client hears the exit there now, so its answers reach it.
+	if took := echoed(t, client, echoes, 5, 3*time.Second); took > 3*time.Second {
+		t.Errorf("echoes took %v", took.Round(time.Millisecond))
 	}
 }

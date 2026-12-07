@@ -97,7 +97,7 @@ func (s *Session) answeringLocked(heard []*transportLink, now time.Time) []*tran
 		}
 		out = f
 	}
-	return s.dropLossyLocked(out, now)
+	return s.dropLossyLocked(heard, out, now)
 }
 
 // logFollowed reports whether the carriers the exit answers on have
