@@ -270,9 +270,17 @@ func TestClientLogAsksForMissingParts(t *testing.T) {
 		t.Fatalf("answer %+v, want a resend of part %d", a, lost)
 	}
 	ts.handle(control.SubtypeClientLog, parts[lost].Encode())
-	// The clock here is the test's, so the exit may ask again in between;
-	// what matters is that the resent part completes the log.
-	waitFor(t, "the log to be kept", func() bool { return ts.last().Status == control.ClientLogOK })
+	// The clock here is the test's, so the exit may ask again in between - an
+	// ask can even land after the answer that completes the log - so any
+	// answer saying the log was kept is the one to look for, not the last.
+	waitFor(t, "the log to be kept", func() bool {
+		for _, a := range ts.answers() {
+			if a.Status == control.ClientLogOK {
+				return true
+			}
+		}
+		return false
+	})
 	if n := len(keptLogs(t, dir)); n != 1 {
 		t.Errorf("%d logs kept, want 1", n)
 	}
