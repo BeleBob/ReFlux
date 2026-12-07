@@ -74,3 +74,7 @@ phpbox_bundle/
 # Local builds of the ReFlux host CLI (go build ./cmd/reflux).
 /reflux
 /reflux-egress
+
+# The documented CI command builds the exit in place:
+# CGO_ENABLED=0 go build -tags exitnode .
+/OpenFlux
