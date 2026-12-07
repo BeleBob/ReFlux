@@ -74,7 +74,9 @@ func runConfigOffer(s configOfferSession, path string, stop <-chan struct{}) {
 				break
 			}
 			if id != peer || offer.Version != sentVer {
-				utils.Debugf("[CONFIG] offered version %d to the client", offer.Version)
+				// One line per handshake and per change: the one place that
+				// says a phone was told its documents moved.
+				utils.Infof("[CONFIG] offered version %d to the client", offer.Version)
 			}
 			peer, sentVer, sentAt = id, offer.Version, time.Now()
 		}
