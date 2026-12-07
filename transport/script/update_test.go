@@ -145,7 +145,13 @@ func TestCheckUpdateBlocksAndErrors(t *testing.T) {
 	if rep := check(); rep.Status != UpdateBlocked || rep.Code != CodeNeedsNewerApp {
 		t.Fatalf("api too new: %+v", rep)
 	}
-	set(IndexChannel{Version: "1.1.0", PublicKey: "00" + r.pubHex()[2:]})
+	// A key that differs in the first byte: "00" + the rest is the same key
+	// when the rig's random key starts with 00 (one run in 256).
+	key, changed := r.pubHex(), "01"
+	if key[:2] == "01" {
+		changed = "00"
+	}
+	set(IndexChannel{Version: "1.1.0", PublicKey: changed + key[2:]})
 	if rep := check(); rep.Status != UpdateBlocked || rep.Code != CodeKeyChanged {
 		t.Fatalf("announced key change: %+v", rep)
 	}
