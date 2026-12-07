@@ -21,3 +21,30 @@ func TestShownLinkIsReflux(t *testing.T) {
 		t.Fatalf("decoded %+v, %v", cfg, err)
 	}
 }
+
+// The channels layout names every path under the channel's own directory, so
+// several channels can share one container without sharing a key, a socket or
+// a cookie jar.
+func TestNodeConfInTheChannelsLayout(t *testing.T) {
+	c := Client{Name: "phone", Transport: "mailru", URL: testURL}
+	conf := nodeConfAt(c, channelNodePaths("phone"))
+	for _, want := range []string{
+		"EncryptionKeyFile = /config/channels/phone/config/key",
+		"ConfigOfferFile = /config/channels/phone/config/offer",
+		"CookieStore = /config/channels/phone/state/cookies.json",
+		"IPCSocket = /config/channels/phone/state/ipc.sock",
+		"ClientLogDir = /config/channels/phone/state/client-logs",
+	} {
+		if !strings.Contains(conf, want+"\n") {
+			t.Errorf("channel node.conf lacks %q:\n%s", want, conf)
+		}
+	}
+	if strings.Contains(conf, "/state/ipc.sock\n") && !strings.Contains(conf, "/config/channels/phone/state/ipc.sock") {
+		t.Errorf("channel node.conf keeps a shared path:\n%s", conf)
+	}
+	// The classic layout is untouched.
+	classic := nodeConf(c)
+	if !strings.Contains(classic, "IPCSocket = /state/ipc.sock\n") || !strings.Contains(classic, "EncryptionKeyFile = /config/key\n") {
+		t.Errorf("classic node.conf changed:\n%s", classic)
+	}
+}
