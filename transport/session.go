@@ -1318,6 +1318,28 @@ func (s *Session) SendControl(subtype control.Subtype, payload []byte) error {
 	return s.sendControlVia(links[0], subtype, payload)
 }
 
+// SendControlEverywhere sends a control message on every live carrier, not
+// just the first: a message with no acknowledgement of its own - the exit's
+// ConfigOffer, sent once per handshake and every few minutes (config_offer.go)
+// - otherwise rides one carrier, and a carrier that carries one way loses it.
+// The receivers of such messages take them once (the offer keeps the newest
+// version, mobile/config_offer.go), so a duplicate costs nothing.
+func (s *Session) SendControlEverywhere(subtype control.Subtype, payload []byte) error {
+	s.mu.Lock()
+	links := s.liveLinksLocked()
+	s.mu.Unlock()
+	if len(links) == 0 {
+		return errors.New("session: no live transport for control")
+	}
+	var firstErr error
+	for _, l := range links {
+		if err := s.sendControlVia(l, subtype, payload); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 func (s *Session) sendControlVia(link *transportLink, subtype control.Subtype, payload []byte) error {
 	if subtype == 0 {
 		return errors.New("session: empty control subtype")

@@ -21,10 +21,17 @@ var (
 	configOfferRepeat = 5 * time.Minute
 )
 
-// configOfferSession is what the offer needs of a Session.
+// configOfferSession is what the offer needs of a Session. SendControlEverywhere
+// is used when the session has it (a Session does): the offer has no
+// acknowledgement, so it goes out on every carrier the peer is heard on.
 type configOfferSession interface {
 	PeerID() [32]byte
 	SendControl(control.Subtype, []byte) error
+}
+
+// configOfferEverywhere is the wider sender a *transport.Session provides.
+type configOfferEverywhere interface {
+	SendControlEverywhere(control.Subtype, []byte) error
 }
 
 func runConfigOffer(s configOfferSession, path string, stop <-chan struct{}) {
@@ -58,7 +65,11 @@ func runConfigOffer(s configOfferSession, path string, stop <-chan struct{}) {
 			peer = id
 		case raw == nil:
 		case id != peer || offer.Version != sentVer || time.Since(sentAt) >= repeat:
-			if err := s.SendControl(control.SubtypeConfigOffer, raw); err != nil {
+			send := s.SendControl
+			if e, ok := s.(configOfferEverywhere); ok {
+				send = e.SendControlEverywhere
+			}
+			if err := send(control.SubtypeConfigOffer, raw); err != nil {
 				utils.Debugf("[CONFIG] offer: %v", err)
 				break
 			}
