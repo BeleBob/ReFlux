@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -53,6 +54,25 @@ func TestPrefixWriter(t *testing.T) {
 	}
 }
 
+// lockedBuffer is written by the supervisor's goroutines and read by the
+// test.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
 // A channel that keeps exiting is started again, with a pause that grows and
 // then stops growing, and the supervisor stops starting it once it is asked
 // to shut down.
@@ -61,7 +81,7 @@ func TestSupervisorRestartsAChannelThatExits(t *testing.T) {
 	channelRestartMin, channelRestartMax = 5*time.Millisecond, 20*time.Millisecond
 	defer func() { channelRestartMin, channelRestartMax = oldMin, oldMax }()
 
-	var out strings.Builder
+	var out lockedBuffer // the supervisor writes from its own goroutines
 	done := make(chan struct{})
 	s := &supervisor{children: map[string]*exec.Cmd{}}
 	finished := make(chan struct{})
