@@ -86,17 +86,23 @@ func TestPacedQueueKeepsAFlowsOrder(t *testing.T) {
 		}
 	}
 	close(inner.gate)
-	eventually(t, "the queue drained", func() bool { return b.pacing.queuedBytes() == 0 })
+	// An empty queue is not the same as the packets out: the batch being
+	// flushed is still on its way. Wait for the packets themselves, or a
+	// loaded machine reads 27 of 30 and calls it a failure.
 	var got []byte
-	for i := 0; i < inner.sendCount(); i++ {
-		pkts, err := decodeBatch(inner.sentAt(i))
-		if err != nil {
-			t.Fatal(err)
+	eventually(t, "the 30 packets to leave", func() bool {
+		got = got[:0]
+		for i := 0; i < inner.sendCount(); i++ {
+			pkts, err := decodeBatch(inner.sentAt(i))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range pkts {
+				got = append(got, p[29])
+			}
 		}
-		for _, p := range pkts {
-			got = append(got, p[29])
-		}
-	}
+		return len(got) >= n
+	})
 	if len(got) != n {
 		t.Fatalf("%d packets left, want %d", len(got), n)
 	}
