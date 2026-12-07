@@ -58,6 +58,10 @@ type Session struct {
 	peerDataWindow       time.Duration
 	unansweredAfter      time.Duration
 	probeUnansweredAfter time.Duration
+	// Carriers that deliver little, see session_loss.go. lossyAbove 0 turns
+	// the rule off.
+	lossyAbove float64
+	lossyFor   time.Duration
 	followed             string    // the carriers last reported as the client's
 	activeSince          time.Time // when IPv4 resumed after an idle spell
 	// peerHeard: the last time anything came from the peer on any carrier
@@ -165,6 +169,10 @@ type transportLink struct {
 	pongHeard time.Time // the last LinkPong on it
 	sendWait  time.Time // the first IPv4 sent since the peer last answered
 	probed    bool      // pinged since sendWait
+
+	// See session_loss.go: since when the carrier loses most of what is
+	// sent on it.
+	lossySince time.Time
 }
 
 // SetClassic lets this Session also speak the classic layering: a client
@@ -285,6 +293,9 @@ func NewSession(p PeerParameters, exit bool) (*Session, error) {
 		peerDataWindow:       10 * time.Second,
 		unansweredAfter:      8 * time.Second,
 		probeUnansweredAfter: 3 * time.Second,
+
+		lossyAbove: lossyAbove,
+		lossyFor:   lossyFor,
 	}
 	if _, err := rand.Read(s.local[:]); err != nil {
 		return nil, err
