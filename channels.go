@@ -166,6 +166,10 @@ func (s *supervisor) serve(exe, name, conf string, stdout, stderr io.Writer, don
 		cmd.Stdout = newPrefixWriter(name, stdout)
 		cmd.Stderr = newPrefixWriter(name, stderr)
 		cmd.Env = os.Environ()
+		// A path a channel's conf leaves relative is its own: two children
+		// of one container must not share a cookie jar in the working
+		// directory.
+		cmd.Dir = filepath.Dir(conf)
 		started := time.Now()
 		if err := cmd.Start(); err != nil {
 			fmt.Fprintf(stderr, "channels: %s: %v\n", name, err)
