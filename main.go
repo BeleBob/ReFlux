@@ -243,6 +243,12 @@ func main() {
 	if len(os.Args) == 3 && os.Args[1] == "--make-link" {
 		os.Exit(runMakeLink(os.Args[2], os.Stdin, os.Stdout))
 	}
+	// Several channels in one container: a child core per channel directory
+	// (channels.go). Handled before the flags, like the app helpers above: a
+	// channel's own .conf is what the children are given.
+	if len(os.Args) == 3 && os.Args[1] == "--channels-dir" {
+		os.Exit(runChannels(os.Args[2], os.Stdout, os.Stderr))
+	}
 	// A downloaded script transport's trust report, for an app (desktop) that
 	// cannot call transport/script in-process the way the mobile gomobile
 	// bindings do: --inspect-script --data=<path> [--sig=<path>] [--pubkey=<hex>]
