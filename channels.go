@@ -31,10 +31,10 @@ import (
 // Nothing about a channel's conf changes: the same file that runs one
 // container today runs a child here.
 
-const (
+var (
 	// channelRestartMin/Max bound the pause before a channel that exited is
 	// started again: a wrong key or a document that never opens must not
-	// spin.
+	// spin. Variables, not constants: a test runs the loop in milliseconds.
 	channelRestartMin = time.Second
 	channelRestartMax = 30 * time.Second
 	// channelStopGrace is how long a channel gets to shut down after a

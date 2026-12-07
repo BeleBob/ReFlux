@@ -2,9 +2,11 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // channelDirs lists the subdirectories that hold a node.conf, in name order,
@@ -48,5 +50,48 @@ func TestPrefixWriter(t *testing.T) {
 	want := "[phone] one\n[phone] two\n[phone] \n[phone] three"
 	if out.String() != want {
 		t.Errorf("output %q, want %q", out.String(), want)
+	}
+}
+
+// A channel that keeps exiting is started again, with a pause that grows and
+// then stops growing, and the supervisor stops starting it once it is asked
+// to shut down.
+func TestSupervisorRestartsAChannelThatExits(t *testing.T) {
+	oldMin, oldMax := channelRestartMin, channelRestartMax
+	channelRestartMin, channelRestartMax = 5*time.Millisecond, 20*time.Millisecond
+	defer func() { channelRestartMin, channelRestartMax = oldMin, oldMax }()
+
+	var out strings.Builder
+	done := make(chan struct{})
+	s := &supervisor{children: map[string]*exec.Cmd{}}
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		// /bin/false exits at once, so the loop must restart it.
+		s.serve("/bin/false", "phone", filepath.Join(t.TempDir(), "node.conf"), &out, &out, done)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for strings.Count(out.String(), "starting again") < 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the channel was started %d times:\n%s", strings.Count(out.String(), "starting again"), out.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(done)
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the supervisor kept restarting after it was asked to stop")
+	}
+	// The pause grew and stayed within the bound: three restarts say at
+	// least min, 2*min, max (5, 10, 20 ms here).
+	if !strings.Contains(out.String(), "starting again in 5ms") || !strings.Contains(out.String(), "starting again in 20ms") {
+		t.Errorf("pauses did not grow to the bound:\n%s", out.String())
+	}
+	s.mu.Lock()
+	left := len(s.children)
+	s.mu.Unlock()
+	if left != 0 {
+		t.Errorf("%d children left behind", left)
 	}
 }
