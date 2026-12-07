@@ -60,10 +60,10 @@ type Session struct {
 	probeUnansweredAfter time.Duration
 	// Carriers that deliver little, see session_loss.go. lossyAbove 0 turns
 	// the rule off.
-	lossyAbove float64
-	lossyFor   time.Duration
-	followed             string    // the carriers last reported as the client's
-	activeSince          time.Time // when IPv4 resumed after an idle spell
+	lossyAbove  float64
+	lossyFor    time.Duration
+	followed    string    // the carriers last reported as the client's
+	activeSince time.Time // when IPv4 resumed after an idle spell
 	// peerHeard: the last time anything came from the peer on any carrier
 	// (PeerHeard). Not cleared when a carrier is marked stalled.
 	peerHeard time.Time
