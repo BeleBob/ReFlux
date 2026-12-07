@@ -2,6 +2,7 @@ package oneme
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -40,6 +41,10 @@ func (c *MaxClient) Connect() error {
 
 func (c *MaxClient) SetEventCallback(cb func(MaxPacket)) { c.onEvent = cb }
 
+// errNotConnected: a request before Connect, or after the connection was
+// lost. It used to write into a nil websocket and take the process down.
+var errNotConnected = errors.New("oneme: not connected")
+
 func (c *MaxClient) readLoop() {
 	defer func() {
 		if r := recover(); r != nil {
@@ -71,6 +76,10 @@ func (c *MaxClient) invoke(opcode int, payload map[string]interface{}) (*MaxPack
 	c.pending.Store(seq, ch)
 	defer c.pending.Delete(seq)
 	c.mu.Lock()
+	if c.conn == nil {
+		c.mu.Unlock()
+		return nil, errNotConnected
+	}
 	err := c.conn.WriteMessage(websocket.TextMessage, data)
 	c.mu.Unlock()
 	if err != nil {
@@ -85,14 +94,16 @@ func (c *MaxClient) invoke(opcode int, payload map[string]interface{}) (*MaxPack
 }
 
 func (c *MaxClient) LoginByToken(token string) error {
-	c.invoke(6, map[string]interface{}{
+	if _, err := c.invoke(6, map[string]interface{}{
 		"userAgent": map[string]interface{}{
 			"deviceType": "WEB", "locale": "ru_RU", "osVersion": "macOS",
 			"deviceName": "vkmax Go", "appVersion": "25.9.15",
 			"screen": "956x1470 2.0x", "timezone": "Asia/Vladivostok",
 		},
 		"deviceId": c.deviceID,
-	})
+	}); err != nil {
+		return err
+	}
 	resp, err := c.invoke(19, map[string]interface{}{
 		"interactive": true, "token": token, "chatsSync": 0,
 		"contactsSync": 0, "presenceSync": 0, "draftsSync": 0, "chatsCount": 40,
