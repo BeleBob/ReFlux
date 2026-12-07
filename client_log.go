@@ -22,11 +22,11 @@ import (
 // exit (ReFlux). Who sent one is never in question: an exit serves the one
 // client that holds its key, and nothing from the log names the file. What
 // a client may send is bounded here, where the client cannot change it:
-// one log every clientLogEvery, clientLogPerDay a day, clientLogMaxText of
-// text, clientLogKept logs kept. The limits are counted from the files
-// themselves, so a restart of the exit does not reset them. A log is kept
-// as plain text, its control characters dropped. An exit without the
-// option answers every log with "off".
+// clientLogEvery between two logs (0: none), clientLogPerDay a day,
+// clientLogMaxText of text, clientLogKept logs kept. The limits are counted
+// from the files themselves, so a restart of the exit does not reset them.
+// A log is kept as plain text, its control characters dropped. An exit
+// without the option answers every log with "off".
 
 var (
 	// clientLogGap: a log with holes this long after its last part is
@@ -36,7 +36,7 @@ var (
 	// the person looking at "the server did not answer".
 	clientLogGap      = 3 * time.Second
 	clientLogAsks     = 5
-	clientLogEvery    = 2 * time.Minute
+	clientLogEvery    = time.Duration(0) // no gap between logs: whoever chases a fault sends one after another
 	clientLogPerDay   = 20
 	clientLogKept     = 10
 	clientLogMaxText  = 1 << 20
@@ -247,7 +247,7 @@ func cleanClientLog(raw []byte) string {
 func (c *clientLogSink) waitLocked(now time.Time) time.Duration {
 	kept := c.keptLocked()
 	var wait time.Duration
-	if len(kept) > 0 {
+	if len(kept) > 0 && clientLogEvery > 0 {
 		if w := kept[len(kept)-1].Add(clientLogEvery).Sub(now); w > wait {
 			wait = w
 		}
@@ -308,8 +308,26 @@ func (c *clientLogSink) namesLocked(prefix string) []string {
 
 func clientLogTime(name, prefix string) (time.Time, bool) {
 	stamp := strings.TrimSuffix(strings.TrimPrefix(name, prefix), ".txt")
+	if len(stamp) > len("20060102T150405Z") {
+		stamp = stamp[:len("20060102T150405Z")] // the same-second suffix: _2, _3, ...
+	}
 	t, err := time.Parse(clientLogStamp, stamp)
 	return t, err == nil
+}
+
+// freeNameLocked names a log for the second it came in: two logs may arrive
+// within one second (there is no gap between them), and neither may
+// overwrite the other, so the later one carries _2, _3, ... ("_" sorts after
+// "." of the first name, so the newest stays last in a name sort). The same
+// holds for the empty sent-<stamp> markers that keep pruned logs counted.
+func (c *clientLogSink) freeNameLocked(prefix, stamp, ext string) string {
+	name := prefix + stamp + ext
+	for n := 2; ; n++ {
+		if _, err := os.Stat(filepath.Join(c.dir, name)); err != nil {
+			return name
+		}
+		name = fmt.Sprintf("%s%s_%d%s", prefix, stamp, n, ext)
+	}
 }
 
 // saveLocked writes a log and prunes old ones; it returns the bytes kept.
@@ -331,13 +349,13 @@ func (c *clientLogSink) saveLocked(text string, now time.Time) (int, error) {
 	if err := tmp.Close(); err != nil {
 		return 0, err
 	}
-	if err := os.Rename(tmp.Name(), filepath.Join(c.dir, clientLogPrefix+stamp+".txt")); err != nil {
+	if err := os.Rename(tmp.Name(), filepath.Join(c.dir, c.freeNameLocked(clientLogPrefix, stamp, ".txt"))); err != nil {
 		return 0, err
 	}
 	logs := c.namesLocked(clientLogPrefix)
 	for len(logs) > clientLogKept {
 		if t, ok := clientLogTime(logs[0], clientLogPrefix); ok && now.Sub(t) < 24*time.Hour {
-			_ = os.WriteFile(filepath.Join(c.dir, clientLogTimes+t.UTC().Format(clientLogStamp)), nil, 0o600)
+			_ = os.WriteFile(filepath.Join(c.dir, c.freeNameLocked(clientLogTimes, t.UTC().Format(clientLogStamp), "")), nil, 0o600)
 		}
 		if err := os.Remove(filepath.Join(c.dir, logs[0])); err != nil {
 			return 0, err
