@@ -111,9 +111,13 @@ func cmdClientLogs(s Store, args []string, stdout io.Writer) error {
 	return err
 }
 
-// logStampText reads the time out of client-log-<stamp>.txt.
+// logStampText reads the time out of client-log-<stamp>.txt (and out of the
+// _2, _3, ... of a second log within the same second).
 func logStampText(file string) string {
 	stamp := strings.TrimSuffix(strings.TrimPrefix(file, "client-log-"), ".txt")
+	if len(stamp) > len("20060102T150405Z") {
+		stamp = stamp[:len("20060102T150405Z")]
+	}
 	t, err := time.Parse("20060102T150405Z", stamp)
 	if err != nil {
 		return "?"

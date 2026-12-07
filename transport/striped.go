@@ -85,6 +85,15 @@ type StripedTransport struct {
 
 	healthDeadline time.Duration
 	allDeadSince   time.Time
+
+	// See DeliveryLoss (session_loss.go): the share of the sends that had
+	// to be repeated, over the last samples.
+	lossMu      sync.Mutex
+	lossShare   atomic.Uint64
+	lossShareOK atomic.Bool
+	lossPrev    struct {
+		pieces, rtx uint64
+	}
 }
 
 const maxStripeLanes = 64
@@ -729,6 +738,7 @@ func (s *StripedTransport) statsLoop() {
 		}
 		s.watchMu.Unlock()
 		ss := s.snd.snapshot()
+		s.noteDeliveryLoss(ss)
 		var per []string
 		for i := range lanes {
 			if i >= maxStripeLanes {
@@ -755,6 +765,59 @@ func (s *StripedTransport) statsLoop() {
 			ss.pieces, ss.rtx, ss.rtxTimeout, ss.dups, ss.gaveUp, ss.inflight, ss.queueBytes/1024, ss.queueDelay.Milliseconds(), ss.codelDrops, s.dropped.Load(), s.ackRecv.Load(),
 			ss.srtt.Round(time.Millisecond), ss.rto.Round(time.Millisecond), loss*100)
 	}
+}
+
+// DeliveryLoss is the share of the sends that had to be repeated (0..1),
+// smoothed over the last samples, and false until the stripe has carried
+// anything. A Session reads it to leave a carrier that is reachable but
+// delivers badly (session_loss.go).
+func (s *StripedTransport) DeliveryLoss() (float64, bool) {
+	if !s.lossShareOK.Load() {
+		return 0, false
+	}
+	return math.Float64frombits(s.lossShare.Load()), true
+}
+
+// noteDeliveryLoss rolls DeliveryLoss from one stats sample: of the pieces
+// enqueued since the last one, how many had to be sent again. A carrier
+// that loses most of what is put on it resends each piece several times
+// (the Telemost lanes of 2026-12-07: 6.2 sends per piece), while a working
+// one keeps it near the piece count. Windows with less than two pieces are
+// not a judgement: a carrier left for its loss carries only keepalives
+// then, and its figure is let go slowly so it is tried again now and then
+// - its keepalives alone cannot tell whether it recovered.
+func (s *StripedTransport) noteDeliveryLoss(ss senderStats) {
+	s.lossMu.Lock()
+	defer s.lossMu.Unlock()
+	prevPieces, prevRtx := s.lossPrev.pieces, s.lossPrev.rtx
+	s.lossPrev.pieces, s.lossPrev.rtx = ss.pieces, ss.rtx
+	if ss.pieces < prevPieces || ss.rtx < prevRtx {
+		return // a stopped stripe freezes its counters: wait for the next one
+	}
+	sent := float64(ss.pieces - prevPieces)
+	resend := float64(ss.rtx - prevRtx)
+	prev, judged := s.DeliveryLoss()
+	if sent < 2 {
+		if judged {
+			s.storeDeliveryLoss(prev * lossForget)
+		}
+		return
+	}
+	sample := resend / (sent + resend) // share of the sends that were retries
+	if judged {
+		weight := math.Min(sent/50, 1) * 0.5
+		sample = (1-weight)*prev + weight*sample
+	}
+	s.storeDeliveryLoss(sample)
+}
+
+// lossForget is the share left of DeliveryLoss after a stats sample that
+// carried too little to judge (a carrier with nothing but keepalives).
+const lossForget = 0.94
+
+func (s *StripedTransport) storeDeliveryLoss(share float64) {
+	s.lossShare.Store(math.Float64bits(share))
+	s.lossShareOK.Store(true)
 }
 
 // uplinkLoss averages the lanes' reported uplink loss (ready lanes only).
@@ -1543,7 +1606,7 @@ type senderStats struct {
 	pieces, rtx, rtxTimeout, codelDrops, dups, gaveUp uint64
 	inflight, queueBytes                              int
 	queueDelay, srtt, rto                             time.Duration
-	laneLoss, laneRate                                [maxStripeLanes]float64
+	laneLoss, laneLossAvg, laneRate                   [maxStripeLanes]float64
 	laneDead                                          [maxStripeLanes]bool
 	laneWin                                           [maxStripeLanes]float64
 	laneFlight                                        [maxStripeLanes]int

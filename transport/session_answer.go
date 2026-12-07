@@ -31,7 +31,10 @@ import (
 //     answers on the carriers that data came in on (within peerDataWindow)
 //     and not on one it only hears pings on.
 //
-// Neither changes the wire: both read what the peer already sends.
+// A third rule, session_loss.go, leaves a carrier that is reachable but
+// loses most of what is sent on it (Telemost lanes, 2026-12-07).
+//
+// None of them changes the wire: they read what the peer already sends.
 
 // answeredAt is when the peer last answered on l: data or a pong.
 func (l *transportLink) answeredAt() time.Time {
@@ -94,7 +97,7 @@ func (s *Session) answeringLocked(heard []*transportLink, now time.Time) []*tran
 		}
 		out = f
 	}
-	return out
+	return s.dropLossyLocked(heard, out, now)
 }
 
 // logFollowed reports whether the carriers the exit answers on have

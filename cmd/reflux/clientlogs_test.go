@@ -28,19 +28,23 @@ func TestClientLogsCommand(t *testing.T) {
 	os.MkdirAll(dir, 0o700)
 	os.WriteFile(filepath.Join(dir, "client-log-20261020T120000Z.txt"), []byte("the first\n"), 0o600)
 	os.WriteFile(filepath.Join(dir, "client-log-20261020T130000Z.txt"), []byte("the second\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "client-log-20261020T130000Z_2.txt"), []byte("the third\n"), 0o600)
 	os.WriteFile(filepath.Join(dir, "sent-20261020T110000Z"), nil, 0o600)
 	os.WriteFile(filepath.Join(home, "secret.txt"), []byte("not a log\n"), 0o600)
 
 	out.Reset()
-	if err := run([]string{"client-logs"}, nil, &out); err != nil || !strings.Contains(out.String(), "phone") || !strings.Contains(out.String(), " 2 log(s)") {
+	if err := run([]string{"client-logs"}, nil, &out); err != nil || !strings.Contains(out.String(), "phone") || !strings.Contains(out.String(), " 3 log(s)") {
 		t.Errorf("who sent logs: %q, %v", out.String(), err)
 	}
 	out.Reset()
-	if err := run([]string{"client-logs", "phone"}, nil, &out); err != nil || strings.Count(out.String(), "client-log-") != 2 {
+	if err := run([]string{"client-logs", "phone"}, nil, &out); err != nil || strings.Count(out.String(), "client-log-") != 3 {
 		t.Errorf("phone's logs: %q, %v", out.String(), err)
 	}
+	if strings.Contains(out.String(), " ?") {
+		t.Errorf("a second log within one second has no time: %q", out.String())
+	}
 	out.Reset()
-	if err := run([]string{"client-logs", "phone", "last"}, nil, &out); err != nil || out.String() != "the second\n" {
+	if err := run([]string{"client-logs", "phone", "last"}, nil, &out); err != nil || out.String() != "the third\n" {
 		t.Errorf("the last log: %q, %v", out.String(), err)
 	}
 	out.Reset()

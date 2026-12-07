@@ -146,9 +146,10 @@ func TestClientLogIsKeptAsPlainText(t *testing.T) {
 	}
 }
 
-// One log every clientLogEvery, clientLogPerDay a day, the last
-// clientLogKept kept; logs pruned from the directory still count for the
-// day, and a new sink (an exit restart) counts them too.
+// clientLogPerDay a day, the last clientLogKept kept, and no gap between
+// two logs: whoever chases a fault sends them one after another. Logs
+// pruned from the directory still count for the day, and a new sink (an
+// exit restart) counts them too. Two logs in one second both stay.
 func TestClientLogLimits(t *testing.T) {
 	dir := t.TempDir()
 	ts := logSink(t, dir)
@@ -156,12 +157,14 @@ func TestClientLogLimits(t *testing.T) {
 	if a := sendLog(t, ts, 1, data); a.Status != control.ClientLogOK {
 		t.Fatalf("first log: %+v", a)
 	}
-	ts.advance(30 * time.Second)
-	if a := sendLog(t, ts, 2, data); a.Status != control.ClientLogTooSoon || a.RetryAfter != 90 {
-		t.Fatalf("a log 30 s later: %+v, want too_soon in 90 s", a)
+	if a := sendLog(t, ts, 2, data); a.Status != control.ClientLogOK {
+		t.Fatalf("a log in the same second: %+v", a)
 	}
-	for id := uint32(3); id <= 21; id++ {
-		ts.advance(clientLogEvery)
+	if n := len(keptLogs(t, dir)); n != 2 {
+		t.Fatalf("%d logs kept after two in one second, want 2: %v", n, keptLogs(t, dir))
+	}
+	for id := uint32(3); id <= 20; id++ {
+		ts.advance(time.Second)
 		if a := sendLog(t, ts, id, data); a.Status != control.ClientLogOK {
 			t.Fatalf("log %d: %+v", id, a)
 		}
@@ -169,16 +172,16 @@ func TestClientLogLimits(t *testing.T) {
 	if n := len(keptLogs(t, dir)); n != clientLogKept {
 		t.Errorf("%d logs kept, want %d", n, clientLogKept)
 	}
-	ts.advance(clientLogEvery)
+	ts.advance(time.Second)
 	restarted := logSink(t, dir) // an exit restart
 	restarted.clock = ts.at()
 	ts = restarted
-	a := sendLog(t, ts, 22, data)
+	a := sendLog(t, ts, 21, data)
 	if a.Status != control.ClientLogTooSoon {
 		t.Fatalf("log 21 of the day: %+v, want too_soon", a)
 	}
-	// The first log came at 12:00:00, this one 40 min 30 s later.
-	if want := 24*60*60 - (40*60 + 30); a.RetryAfter != want {
+	// The first log came at 12:00:00; this one 19 s later.
+	if want := 24*60*60 - 19; a.RetryAfter != want {
 		t.Errorf("retry after %d s, want about %d (the first log of the day plus 24 h)", a.RetryAfter, want)
 	}
 	ts.advance(time.Duration(a.RetryAfter) * time.Second)
@@ -267,9 +270,17 @@ func TestClientLogAsksForMissingParts(t *testing.T) {
 		t.Fatalf("answer %+v, want a resend of part %d", a, lost)
 	}
 	ts.handle(control.SubtypeClientLog, parts[lost].Encode())
-	// The clock here is the test's, so the exit may ask again in between;
-	// what matters is that the resent part completes the log.
-	waitFor(t, "the log to be kept", func() bool { return ts.last().Status == control.ClientLogOK })
+	// The clock here is the test's, so the exit may ask again in between - an
+	// ask can even land after the answer that completes the log - so any
+	// answer saying the log was kept is the one to look for, not the last.
+	waitFor(t, "the log to be kept", func() bool {
+		for _, a := range ts.answers() {
+			if a.Status == control.ClientLogOK {
+				return true
+			}
+		}
+		return false
+	})
 	if n := len(keptLogs(t, dir)); n != 1 {
 		t.Errorf("%d logs kept, want 1", n)
 	}
