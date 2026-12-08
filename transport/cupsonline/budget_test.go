@@ -138,8 +138,10 @@ func TestRateLimitedRoomsPause(t *testing.T) {
 	if refused == 0 {
 		t.Fatal("the load never reached the limit; the test proves nothing")
 	}
-	// Measured: ~50 with the pause, well over 1000 without.
-	if refused > 200 {
+	// Measured: ~50 with the pause here, well over 1000 without. A stalled
+	// 4-core runner reached 212 (08.12), so the bound keeps room for a slow
+	// runner and still tells the paused wire from the unpaused one.
+	if refused > 400 {
 		t.Fatalf("the server refused %d messages: the rooms kept sending into the limit", refused)
 	}
 }
