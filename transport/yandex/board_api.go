@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -31,6 +32,10 @@ const (
 	boardReadTimeout  = 20 * time.Second
 	boardWriteTimeout = 20 * time.Second
 )
+
+// ErrNoBoard is a hash that opens nothing: the server refuses the guest
+// login, so the board is gone, private to its owner, or the hash is wrong.
+var ErrNoBoard = errors.New("boards: no such board")
 
 // boardConn is one guest's session: the login, the socket and the snapshot.
 type boardConn struct {
@@ -60,7 +65,9 @@ func openBoard(hash string, timeout time.Duration) (*boardConn, error) {
 	tr := NewBoardsTransport("https://"+boardsBase+"/whiteboard/?hash="+hash, transport.DefaultConfig())
 	info, err := tr.authorize(hash, name)
 	if err != nil {
-		return nil, err
+		// The guest login is where a board that is gone, private or the
+		// wrong hash shows itself first.
+		return nil, fmt.Errorf("%w: %v", ErrNoBoard, err)
 	}
 	wsURL := fmt.Sprintf("wss://%s/socket.io/?EIO=4&transport=websocket", info.wsHost)
 	header := http.Header{}

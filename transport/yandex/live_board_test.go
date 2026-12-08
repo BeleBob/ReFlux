@@ -24,19 +24,13 @@ func TestLiveWhiteboard(t *testing.T) {
 		t.Skip("OPENFLUX_BOARDS_HASH is not set")
 	}
 
-	// The index: is the board there at all?
-	info, err := WhiteboardInfo(hash, 10*time.Second)
-	if err != nil {
-		t.Fatalf("index: %v", err)
-	}
-	t.Logf("board %s: %d slide(s), current %q, ws %q", hash[:8], len(info.Slides), info.Current, info.WSHost)
-
 	writer, err := OpenBoardWriter(hash, 20*time.Second)
 	if err != nil {
 		t.Fatalf("open the board: %v", err)
 	}
 	defer writer.Close()
-	t.Logf("snapshot: %d bytes, objects: %v", len(writer.c.ack), bytes.Contains(writer.c.ack, []byte(`"objects"`)))
+	t.Logf("board %s: ws %q, snapshot %d bytes, objects: %v", hash[:8], writer.c.info.wsHost,
+		len(writer.c.ack), bytes.Contains(writer.c.ack, []byte(`"objects"`)))
 
 	// A reader that joins *after* the write: does it see the object?
 	first := []byte("RFB1\x00probe")

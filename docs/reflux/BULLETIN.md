@@ -65,6 +65,30 @@
 пишем до этапа 0б (проверить, не открывает ли создание комнат аккаунт или
 новый путь API).
 
+## Живая проверка доски (08.12.2026, настоящая доска `b394daa2…`, гость)
+
+- Вход гостем обязателен: `GET /whiteboard/?hash=…` → `request-guest-token` →
+  cookie `token_<hash>`. Без него `get-whiteboard-info` отвечает `Access denied
+  for unknown user`, то есть индекс доски читается только после гостевого входа.
+- Снимок приходит в ACK `431` (`431[{…}]`), объекты лежат в `[0].objects` —
+  это либо массив объектов, либо карта по id; у каждого `_attributes_.value` —
+  base64 данных. Запись, сделанная до подключения читателя, **есть в снимке**
+  (проверено: второй гость видит значение), а подписанный заранее читатель
+  видит новую запись широковещательным `server-modify-objects`.
+- Значит «читать без Session» = гостевая WS-подписка и разбор снимка, без
+  удаления. Транспорт `boards.go` для этого не годится: он удаляет прочитанные
+  чужие объекты.
+- Запись: `modify-objects`, `textbox` с base64 в `value`, подтверждения нет —
+  читатель после записи проверяет снимком. Своя запись автором удаляется:
+  `yandex.BoardWriter.Drop(id)` шлёт `drop-objects` с атрибутами объекта.
+- API в коде: `yandex.ReadBoardObjects(hash, timeout)` (read-only снимок) и
+  `yandex.OpenBoardWriter` / `Write` / `Drop` / `Close`; `bulletin.Whiteboard`
+  (Write/Read с фильтром `RFB1`, выбором максимальной `(epoch, seq)` и
+  `ErrStale`). Живые тесты: `OPENFLUX_BOARDS_HASH=<hash> go test
+  ./transport/yandex ./transport/bulletin -run TestLiveWhiteboard -v`.
+  Прогон 08.12: запись → чтение вторым гостем → удаление, доска осталась
+  пустой (0 объектов).
+
 ## Дальше
 
 1. `boardsBoard` в `transport/bulletin`: `ReadRaw` (POST `get-whiteboard-info`,
