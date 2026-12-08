@@ -41,9 +41,24 @@ func boardDigest(c Client, secret string, now time.Time) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// boardRead reads one board's newest record of a channel, of at least the
+// given version: the shape of bulletin.Whiteboard.Read, replaceable in tests.
+type boardRead func(keys bulletin.Keys, hash string, minEpoch uint32, minSeq uint64) (*bulletin.Record, bool, error)
+
+// whiteboardRead is the real board.
+func whiteboardRead(keys bulletin.Keys, hash string, minEpoch uint32, minSeq uint64) (*bulletin.Record, bool, error) {
+	rec, ok, err := (bulletin.Whiteboard{Hash: hash, Timeout: 30 * time.Second}).Read(keys, minEpoch, minSeq)
+	return &rec, ok, err
+}
+
 // boardHasRecord reads the boards and says whether every one of them carries
-// the channel's record as the store knows it.
+// the channel's record.
 func boardHasRecord(s Store, c Client) (bool, error) {
+	return boardHasRecordWith(s, c, whiteboardRead)
+}
+
+// boardHasRecordWith is boardHasRecord over the given reader.
+func boardHasRecordWith(s Store, c Client, read boardRead) (bool, error) {
 	secret, err := s.Key(c.Name)
 	if err != nil {
 		return false, err
@@ -64,7 +79,7 @@ func boardHasRecord(s Store, c Client) (bool, error) {
 		// (a new ConfigOffer for the node, offer.go), and a record one step
 		// behind says the same thing - what the check is for is a board that
 		// lost the record altogether.
-		rec, ok, err := (bulletin.Whiteboard{Hash: hash, Timeout: 30 * time.Second}).Read(keys, c.ConfigEpoch, 0)
+		rec, ok, err := read(keys, hash, c.ConfigEpoch, 0)
 		if err != nil {
 			return false, err
 		}
