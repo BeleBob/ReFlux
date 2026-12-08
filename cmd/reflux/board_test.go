@@ -99,7 +99,9 @@ func TestBoardRecordCarriesTheChannel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open the record: %v", err)
 	}
-	if rec.Kind != bulletin.KindConfig || rec.Epoch != 3 || rec.Seq != 17 {
+	// The record is one step above the pair the client had: a publish is a
+	// new version, and a reader refuses one that is not newer.
+	if rec.Kind != bulletin.KindConfig || rec.Epoch != 3 || rec.Seq != 18 {
 		t.Fatalf("record %+v", rec.Header)
 	}
 	var cfg boardConfig

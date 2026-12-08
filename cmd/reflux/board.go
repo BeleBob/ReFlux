@@ -163,6 +163,17 @@ func publishBoardWith(s Store, c Client, now time.Time, write func(hash string, 
 	if err != nil {
 		return 0, err
 	}
+	// Every publish is a new version: a reader keeps the highest (epoch, seq)
+	// it saw, and a record with the same number as before would be refused as
+	// stale. A client made before the pair existed starts at (1, 1).
+	if c.ConfigEpoch == 0 {
+		c.ConfigEpoch, c.ConfigSeq = 1, 1
+	} else {
+		c.ConfigSeq++
+	}
+	if err := s.Save(c); err != nil {
+		return 0, err
+	}
 	payload, err := boardPayload(c, secret, now)
 	if err != nil {
 		return 0, err
