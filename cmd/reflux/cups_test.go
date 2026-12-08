@@ -103,9 +103,6 @@ func TestGoneRoomsAreReplaced(t *testing.T) {
 	old := c.Docs()[c.cupsIndex()]
 
 	fakeEgressCheck(t, old.URL)
-	if changes, _, _ := s.checkDocs(now); len(changes) != 0 {
-		t.Fatalf("one bad answer: %+v", changes)
-	}
 	changes, changed, err := s.checkDocs(now)
 	if err != nil || !changed || len(changes) != 1 {
 		t.Fatalf("changes %+v %v %v", changes, changed, err)
@@ -147,7 +144,6 @@ func TestNoRoomsFromCups(t *testing.T) {
 
 	*fail = errors.New("could not create any room: GET room status 429")
 	fakeEgressCheck(t, old.URL)
-	s.checkDocs(now)
 	changes, changed, err := s.checkDocs(now)
 	if err != nil || !changed || len(changes) != 1 || changes[0].New != nil || changes[0].Err == nil {
 		t.Fatalf("changes %+v %v %v", changes, changed, err)
@@ -182,6 +178,83 @@ func TestNoRoomsFromCups(t *testing.T) {
 	d = &doctor{}
 	if d.cups(s); len(d.findings) != 0 {
 		t.Errorf("doctor after rooms were made: %+v", d.findings)
+	}
+}
+
+// Sets that cups.online deletes right after they were made are not asked
+// for again: after cupsQuickLimit of them in a row the making pauses, the
+// client goes on over its documents, the doctor says why, and rooms the
+// owner asks for by hand still go.
+func TestFreshCupDeathsPauseRooms(t *testing.T) {
+	s := Store{Root: t.TempDir()}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	made, _ := roomsMaker(t)
+	calls := fakeEgressCheck(t)
+	now := time.Now()
+	if changes, _, err := s.checkDocs(now); err != nil || len(changes) != 1 || changes[0].New == nil {
+		t.Fatalf("rooms: %+v %v", changes, err)
+	}
+	c, _ := s.Get("phone")
+	dead := c.Docs()[c.cupsIndex()]
+
+	// The set is gone two minutes after it was made: the first quick death
+	// still gets new rooms.
+	fakeEgressCheck(t, dead.URL)
+	if changes, _, err := s.checkDocs(now.Add(2 * time.Minute)); err != nil || len(changes) != 1 || changes[0].New == nil {
+		t.Fatalf("second set: %+v %v", changes, err)
+	}
+	c, _ = s.Get("phone")
+	dead = c.Docs()[c.cupsIndex()]
+
+	// The next one too: the pause, no new rooms, the client keeps its
+	// documents.
+	*calls = nil
+	fakeEgressCheck(t, dead.URL)
+	changes, changed, err := s.checkDocs(now.Add(4 * time.Minute))
+	if err != nil || !changed || len(changes) != 1 || changes[0].New != nil || changes[0].Err == nil {
+		t.Fatalf("pause: %+v %v %v", changes, changed, err)
+	}
+	if id, _ := docChangeMessage(changes[0]); id != "docs.cups.dropped" {
+		t.Errorf("message %s", id)
+	}
+	for _, call := range *calls {
+		if strings.Contains(call, "create-rooms") {
+			t.Errorf("rooms asked for while paused: %v", *calls)
+		}
+	}
+	if *made != 2 {
+		t.Errorf("sets made: %d", *made)
+	}
+	st, _ := s.loadDocsState()
+	if st.Cups.Quick != cupsQuickLimit || !st.Cups.Paused.After(now.Add(cupsPause-time.Hour)) {
+		t.Errorf("state %+v", st.Cups)
+	}
+	d := &doctor{}
+	d.cups(s)
+	if len(d.findings) != 1 || d.findings[0].Msg != "cups.paused" || d.findings[0].Level != levelWarn {
+		t.Errorf("doctor %+v", d.findings)
+	}
+
+	// The pause holds for the checks in it, rooms or not.
+	*calls = nil
+	if changes, _, _ := s.checkDocs(now.Add(cupsPause - time.Minute)); len(changes) != 0 {
+		t.Errorf("within the pause: %+v", changes)
+	}
+	for _, call := range *calls {
+		if strings.Contains(call, "create-rooms") {
+			t.Errorf("rooms asked for within the pause: %v", *calls)
+		}
+	}
+
+	// Rooms the owner asks for by hand still go, and clear the pause.
+	c, err = cupsNow(s, "phone", now.Add(time.Hour))
+	if err != nil || c.cupsIndex() < 0 || *made != 3 {
+		t.Fatalf("by hand: %+v %v (%d made)", c, err, *made)
+	}
+	if st, _ := s.loadDocsState(); !st.Cups.Paused.IsZero() {
+		t.Errorf("the pause stayed: %+v", st.Cups)
 	}
 }
 

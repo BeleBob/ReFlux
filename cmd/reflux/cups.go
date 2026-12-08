@@ -51,6 +51,16 @@ const (
 	cupsRetry    = time.Hour
 	// cupsRenewBefore: rooms whose session expires sooner get new ones.
 	cupsRenewBefore = 3 * 24 * time.Hour
+	// cupsQuickDeath: a set of rooms gone sooner than this after it was
+	// made died for a reason of its own, not because the client stopped
+	// using it (2026-12-08: a fresh set was gone in two minutes, with
+	// nobody in it).
+	cupsQuickDeath = 20 * time.Minute
+	// cupsQuickLimit: this many such sets in a row stop the making for
+	// cupsPause: cups.online deletes the fresh rooms anyway, and asking
+	// again right away is what it takes for spam.
+	cupsQuickLimit = 2
+	cupsPause      = 6 * time.Hour
 )
 
 func isCups(d Doc) bool { return d.Transport == cupsType }
@@ -118,10 +128,18 @@ type cupsState struct {
 	Since  time.Time `json:"since,omitzero"`  // failing since
 	Failed time.Time `json:"failed,omitzero"` // the last failure
 	Made   time.Time `json:"made,omitzero"`   // the last rooms made
+	// Quick counts the sets gone within cupsQuickDeath of being made;
+	// Paused keeps the making off until it (cupsQuickLimit of them in a
+	// row means cups.online deletes the rooms, not the client).
+	Quick  int       `json:"quick,omitempty"`
+	Paused time.Time `json:"paused,omitzero"`
 }
 
 var (
 	errCupsWait = errors.New("cups.online made no rooms a while ago; asked again after an hour")
+	// errCupsPaused: fresh sets kept dying, so no rooms are made for a
+	// while; the channel goes on over the documents.
+	errCupsPaused = errors.New("cups.online deletes fresh rooms; no new ones for a while")
 	// errCupsNoSession: an egress image from before session lists made
 	// rooms that nobody but it can enter.
 	errCupsNoSession = errors.New("the egress made rooms without their session; update the images (reflux update)")
@@ -159,8 +177,12 @@ func (s Store) createRoomsInEgress(n int) (string, int, error) {
 }
 
 // makeRooms makes a channel's rooms, unless cups.online refused less than
-// cupsRetry ago (force asks anyway); st records how it went.
+// cupsRetry ago, or fresh ones kept dying and the pause holds (force asks
+// anyway: the owner asked by hand); st records how it went.
 func (s Store) makeRooms(st *docsState, now time.Time, force bool) (Doc, error) {
+	if !force && st.Cups.Paused.After(now) {
+		return Doc{}, errCupsPaused
+	}
 	if !force && st.Cups.Error != "" && now.Sub(st.Cups.Failed) < cupsRetry {
 		return Doc{}, errCupsWait
 	}
@@ -172,7 +194,8 @@ func (s Store) makeRooms(st *docsState, now time.Time, force bool) (Doc, error) 
 		st.Cups.Error, st.Cups.Failed = err.Error(), now
 		return Doc{}, err
 	}
-	st.Cups = cupsState{Made: now}
+	quick := st.Cups.Quick // a fresh set does not clear the run of quick deaths
+	st.Cups = cupsState{Made: now, Quick: quick}
 	return Doc{Transport: cupsType, URL: list}, nil
 }
 
@@ -238,7 +261,18 @@ func (s Store) replaceCups(name string, dead Doc, st *docsState, now time.Time) 
 	if i < 0 {
 		return nil, false, errors.New("the rooms are no longer the client's")
 	}
-	d, err := s.makeRooms(st, now, true)
+	// A set that is gone right after it was made is not the client's doing:
+	// count it, and when sets keep dying at once stop asking cups.online for
+	// more for a while instead of churning them.
+	if !st.Cups.Made.IsZero() && now.Sub(st.Cups.Made) < cupsQuickDeath {
+		st.Cups.Quick++
+	} else {
+		st.Cups.Quick = 0
+	}
+	if st.Cups.Quick >= cupsQuickLimit {
+		st.Cups.Paused = now.Add(cupsPause)
+	}
+	d, err := s.makeRooms(st, now, false)
 	if err != nil {
 		if len(c.Docs()) == 1 {
 			return nil, false, err
@@ -311,7 +345,14 @@ func cupsChangeMessage(ch docChange) (string, []any) {
 // cups is the doctor's line about making rooms.
 func (d *doctor) cups(s Store) {
 	st, err := s.loadDocsState()
-	if err != nil || s.cupsOff() || st.Cups.Error == "" {
+	if err != nil || s.cupsOff() {
+		return
+	}
+	if now := time.Now(); st.Cups.Paused.After(now) {
+		d.warn("cups", "cups.paused", st.Cups.Quick, st.Cups.Paused.Local().Format("02.01 15:04"))
+		return
+	}
+	if st.Cups.Error == "" {
 		return
 	}
 	d.warn("cups", "cups.failing", st.Cups.Since.Local().Format("02.01 15:04"), st.Cups.Error)
