@@ -106,6 +106,45 @@ func TestBoardsSyncFollowsTheChannel(t *testing.T) {
 	}
 }
 
+// A board that holds the record one version behind (the version moved for the
+// node's own ConfigOffer, offer.go) still has it: the check asks for any record
+// of the channel's epoch, and only a board without one is republished.
+func TestBoardsCheckTakesARecordOneVersionBehind(t *testing.T) {
+	s, c := testChannel(t)
+	c = addBoard(t, s, c.Name, "b394daa2f1d45b1a26800651fc3c9453")
+	c.ChannelID = testChannelID
+	if err := s.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.Get(c.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The record on the board was left at the version the store had, then the
+	// version moved on its own.
+	board := sealedConfig(t, s, c, c.ConfigSeq)
+	c.ConfigSeq++
+	if err := s.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	c, err = s.Get(c.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	read := func(_ bulletin.Keys, _ string, minEpoch uint32, minSeq uint64) (*bulletin.Record, bool, error) {
+		// What a board does: a record below the asked version is not given.
+		if board.Epoch < minEpoch || (board.Epoch == minEpoch && board.Seq < minSeq) {
+			return nil, false, nil
+		}
+		return board, true, nil
+	}
+	ok, err := boardHasRecordWith(s, c, read)
+	if err != nil || !ok {
+		t.Fatalf("a record one version behind was counted as lost: %v, %v", ok, err)
+	}
+}
+
 // A write that failed is not marked as done and is tried again; a board that
 // lost its record is noticed by the check and gets a new one, while an
 // ordinary tick inside the check window costs nothing.
@@ -155,4 +194,43 @@ func TestBoardsSyncHealsAndRetries(t *testing.T) {
 	if err != nil || len(published) != 0 || board.writes != 2 {
 		t.Fatalf("an offer bump published: %v %v, %d write(s)", published, err, board.writes)
 	}
+}
+
+// sealedConfig is a config record of the channel at the given version, the way
+// a publish leaves it on the board.
+func sealedConfig(t *testing.T, s Store, c Client, seq uint64) *bulletin.Record {
+	t.Helper()
+	secret, err := s.Key(c.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sign, err := s.SigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawID, err := hex.DecodeString(c.ChannelID)
+	if err != nil || len(rawID) != 16 {
+		t.Fatalf("channel id %q", c.ChannelID)
+	}
+	var id [16]byte
+	copy(id[:], rawID)
+	payload, err := boardPayload(c, secret, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := bulletin.Seal(bulletin.Header{
+		Kind:     bulletin.KindConfig,
+		Epoch:    c.ConfigEpoch,
+		Seq:      seq,
+		IssuedAt: time.Now().Unix(),
+		TTL:      boardRecordTTL,
+	}, payload, bulletin.SealKeys{ChannelID: id, Secret: secret, Sign: sign})
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	rec, err := bulletin.Open(raw, bulletin.Keys{ChannelID: id, Secrets: []string{secret}, ServerPub: func() []byte { p, _ := s.SigningPublicKey(); return p }()}, 0, 0, time.Now())
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	return &rec
 }
