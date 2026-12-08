@@ -372,6 +372,7 @@ func (b *bot) watch() {
 		}
 		b.mu.Unlock()
 		b.docsTick(time.Now())
+		b.boardsTick(time.Now())
 		time.Sleep(checkEvery)
 	}
 }
