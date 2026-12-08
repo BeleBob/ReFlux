@@ -5,6 +5,21 @@ All notable changes to the OpenFlux core. Format loosely follows
 
 ## [Unreleased]
 
+### Added
+
+- **Carriers can leave through an HTTP proxy with extra roots, for filtered
+  networks.** `--outbound-proxy=http://[user:pass@]host:port` sends the
+  carriers' HTTP, HTTPS and websocket connections through it (raw TCP
+  carriers, `direct` above all, use CONNECT without resolving the name
+  locally), and `--outbound-ca=root.pem[,more.pem]` trusts the network's own
+  root next to the system ones. The `.conf` keys are `OutboundProxy` and
+  `OutboundCA`; the phone bridge gets `Mobile.setOutboundProxy(proxy, caPEM)`,
+  `clearOutboundProxy()`, `outboundProxyActive()` and
+  `outboundProxyAddress()`. Loopback and private addresses stay direct. This
+  is what a school network with a Rostelecom certificate and a proxy needs;
+  the tunnel's payload is unaffected, the filter sees only the carriers'
+  outer TLS.
+
 ### Changed
 
 - **Telemost lanes keep their slot interest.** A subscriber now re-sends
