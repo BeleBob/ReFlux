@@ -70,6 +70,9 @@ type Client struct {
 	// Boards are the whiteboards (their hashes) the channel's record is left
 	// on: places the app can read without a Session.
 	Boards []string `json:"boards,omitempty"`
+	// BoardUp is the board the device writes its reports to (a second
+	// whiteboard): the app's help reaches the server without a Session.
+	BoardUp string `json:"board_up,omitempty"`
 }
 
 // TGAccount is a Telegram account a client is linked to.

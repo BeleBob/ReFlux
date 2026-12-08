@@ -34,6 +34,8 @@ type boardConfig struct {
 	Transports []boardTransport `json:"transports"`
 	Key        boardKey         `json:"key"`
 	Access     boardAccess      `json:"access"`
+	// BoardUp is the board this device writes its reports to.
+	BoardUp string `json:"board_up,omitempty"`
 }
 
 type boardTransport struct {
@@ -59,6 +61,7 @@ func boardPayload(c Client, secret string, now time.Time) ([]byte, error) {
 		Name:    c.Name,
 		Context: c.context(),
 		Key:     boardKey{Secret: secret},
+		BoardUp: c.BoardUp,
 	}
 	for i, doc := range docs {
 		cfg.Transports = append(cfg.Transports, boardTransport{Type: doc.Transport, URL: doc.URL, Priority: docPriority(docs, i)})
@@ -147,6 +150,45 @@ func publishBoardWith(s Store, c Client, now time.Time, write func(hash string, 
 	return done, nil
 }
 
+// printBoardReport shows the newest report the device left on its up board:
+// what the app says when the tunnel cannot carry its log.
+func printBoardReport(s Store, c Client, stdout io.Writer) error {
+	secret, err := s.Key(c.Name)
+	if err != nil {
+		return err
+	}
+	rawID, err := hex.DecodeString(c.ChannelID)
+	if err != nil || len(rawID) != 16 {
+		return fmt.Errorf("%s: no channel id", c.Name)
+	}
+	var id [16]byte
+	copy(id[:], rawID)
+	objects, err := bulletin.Whiteboard{Hash: c.BoardUp, Timeout: 30 * time.Second}.ReadObjects()
+	if err != nil {
+		return err
+	}
+	var newest *bulletin.Record
+	for _, object := range objects {
+		rec, err := bulletin.Open(object, bulletin.Keys{ChannelID: id, Secrets: []string{secret}}, 0, 0, time.Now())
+		if err != nil || rec.Kind != bulletin.KindClientReport {
+			continue
+		}
+		if newest == nil || rec.Epoch > newest.Epoch ||
+			(rec.Epoch == newest.Epoch && rec.Seq > newest.Seq) {
+			r := rec
+			newest = &r
+		}
+	}
+	if newest == nil {
+		fmt.Fprintf(stdout, "%s: no report on board %s\n", c.Name, shortHash(c.BoardUp))
+		return nil
+	}
+	fmt.Fprintf(stdout, "%s: report of %s, version (epoch %d, seq %d)\n",
+		c.Name, time.Unix(newest.IssuedAt, 0).Format("2006-01-02 15:04:05"), newest.Epoch, newest.Seq)
+	fmt.Fprintln(stdout, string(newest.Payload))
+	return nil
+}
+
 func shortHash(hash string) string {
 	if len(hash) <= 8 {
 		return hash
@@ -229,6 +271,44 @@ func cmdBoard(s Store, args []string, stdout io.Writer) error {
 		}
 		fmt.Fprintf(stdout, "%s: board removed\n", c.Name)
 		return nil
+	case "up":
+		if len(args) < 3 {
+			return fmt.Errorf("usage: reflux board up <name> <hash>")
+		}
+		c, err := s.Get(args[1])
+		if err != nil {
+			return err
+		}
+		hash := strings.TrimSpace(args[2])
+		if hash == "" {
+			c.BoardUp = ""
+			if err := s.Save(c); err != nil {
+				return err
+			}
+			fmt.Fprintf(stdout, "%s: the report board is off\n", c.Name)
+			return nil
+		}
+		if !validBoardHash(hash) {
+			return fmt.Errorf("%q is not a board hash (32 hex characters, the ?hash= of a board's link)", hash)
+		}
+		c.BoardUp = hash
+		if err := s.Save(c); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "%s: reports go to board %s\n", c.Name, hash)
+		return nil
+	case "report":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: reflux board report <name>")
+		}
+		c, err := s.Get(args[1])
+		if err != nil {
+			return err
+		}
+		if c.BoardUp == "" {
+			return fmt.Errorf("%s has no report board: reflux board up %s <hash>", c.Name, c.Name)
+		}
+		return printBoardReport(s, c, stdout)
 	case "invite":
 		if len(args) < 2 {
 			return fmt.Errorf("usage: reflux board invite <name>")
@@ -259,6 +339,7 @@ func cmdBoard(s Store, args []string, stdout io.Writer) error {
 			Public:  base64.StdEncoding.EncodeToString(pub),
 			Name:    c.Name,
 			Secret:  secret,
+			Up:      c.BoardUp,
 		})
 		if err != nil {
 			return err

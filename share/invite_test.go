@@ -79,6 +79,25 @@ func TestInviteRejectsBrokenPayloads(t *testing.T) {
 	}
 }
 
+// The up board travels in the invite when the channel has one; without it
+// the device has nowhere to leave a report.
+func TestInviteCarriesTheUpBoard(t *testing.T) {
+	inv := sampleInvite(t)
+	inv.Up = "14997450f17b3e7d646b296a0c8e8963"
+	link, err := MakeInviteLink(inv)
+	if err != nil {
+		t.Fatalf("make: %v", err)
+	}
+	got, err := ParseInviteLink(link)
+	if err != nil || got.Up != inv.Up {
+		t.Fatalf("up board %q, %v", got.Up, err)
+	}
+	inv.Up = "not-a-hash"
+	if _, err := MakeInviteLink(inv); err == nil {
+		t.Fatal("a broken up board hash was accepted")
+	}
+}
+
 func TestMakeInviteLinkChecksTheFields(t *testing.T) {
 	inv := sampleInvite(t)
 	inv.Channel = "abc"

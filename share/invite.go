@@ -32,6 +32,9 @@ type Invite struct {
 	// documents or rotate the key afterwards. Without it a new device could
 	// not read the channel's record at all.
 	Secret string `json:"s"`
+	// Up is the board the device writes its reports to (a second whiteboard):
+	// help and state reach the server without the tunnel.
+	Up string `json:"u,omitempty"`
 }
 
 var (
@@ -102,6 +105,9 @@ func (inv Invite) check() error {
 	}
 	if len(inv.Secret) < 16 {
 		return fmt.Errorf("%w: the channel secret is missing", ErrInviteFormat)
+	}
+	if inv.Up != "" && (len(inv.Up) != 32 || !isHex(inv.Up)) {
+		return fmt.Errorf("%w: the up board hash is not 32 hex characters", ErrInviteFormat)
 	}
 	return nil
 }
