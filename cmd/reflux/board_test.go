@@ -53,7 +53,7 @@ func TestBoardRecordCarriesTheChannel(t *testing.T) {
 		hash string
 		raw  []byte
 	}
-	written, err := publishBoardWith(s, c, time.Now(), func(hash string, raw []byte) error {
+	written, err := publishBoardWith(s, c, time.Now(), func(_ Client, hash string, raw []byte) error {
 		got.hash, got.raw = hash, append([]byte(nil), raw...)
 		return nil
 	})
@@ -66,7 +66,7 @@ func TestBoardRecordCarriesTheChannel(t *testing.T) {
 	}
 
 	c = addBoard(t, s, c.Name, "b394daa2f1d45b1a26800651fc3c9453")
-	written, err = publishBoardWith(s, c, time.Now(), func(hash string, raw []byte) error {
+	written, err = publishBoardWith(s, c, time.Now(), func(_ Client, hash string, raw []byte) error {
 		got.hash, got.raw = hash, append([]byte(nil), raw...)
 		return nil
 	})
@@ -310,6 +310,32 @@ func TestAccessLinkPrefersTheBoardInvite(t *testing.T) {
 	}
 	if inv.Secret != func() string { k, _ := s.Key(c.Name); return k }() {
 		t.Fatal("the invite does not carry the channel's key")
+	}
+}
+
+// A channel published for the first time has no channel id yet, and the
+// record is sealed with the one the publish makes: the writer must get the
+// client that has it, not the copy from before.
+func TestFirstPublishMakesTheChannelID(t *testing.T) {
+	s, c := testChannel(t)
+	c = addBoard(t, s, c.Name, "b394daa2f1d45b1a26800651fc3c9453")
+	c.ChannelID = ""
+	if err := s.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	var seen string
+	written, err := publishBoardWith(s, c, time.Now(), func(got Client, hash string, raw []byte) error {
+		seen = got.ChannelID
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("first publish: %v", err)
+	}
+	if written != 1 || len(seen) != 32 {
+		t.Fatalf("published %d record(s), the writer got channel id %q", written, seen)
+	}
+	if c, err = s.Get(c.Name); err != nil || c.ChannelID != seen {
+		t.Fatalf("stored channel id %q, %v", c.ChannelID, err)
 	}
 }
 

@@ -92,10 +92,13 @@ USAGE
   reflux backup install [--dir <dir>] [--keep <n>]
                            a backup a day (default ~/reflux-backups, 14 kept);
                            backups stay on this server
-  reflux board [show <name> | add <name> <hash> | remove <name> <hash> | publish <name> | invite <name>]
+  reflux board [show <name> | add <name> <hash> | remove <name> <hash> | up <name> <hash> |
+                check <name> | report <name> | invite <name> | publish <name> | sync [<name>]]
                            the whiteboard a channel's record is left on: the
                            app reads its config there without a Session, and a
-                           record the server signs cannot be forged
+                           record the server signs cannot be forged. The bot
+                           keeps the record up to date by itself; sync does it
+                           now, publish always makes a new version
   reflux restore <backup> [--yes]
                            put a backup back (the current state is backed up
                            first) and recreate egress and every node

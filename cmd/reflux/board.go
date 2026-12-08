@@ -108,46 +108,51 @@ func ensureChannelID(s Store, c Client) (Client, [16]byte, error) {
 // with no board is left alone: the board is opt-in, and the Session's
 // ConfigOffer keeps working without it.
 func publishBoard(s Store, c Client, now time.Time) (int, error) {
-	return publishBoardWith(s, c, now, func(hash string, raw []byte) error {
-		secret, err := s.Key(c.Name)
-		if err != nil {
-			return err
-		}
-		pub, err := s.SigningPublicKey()
-		if err != nil {
-			return err
-		}
-		rawID, err := hex.DecodeString(c.ChannelID)
-		if err != nil || len(rawID) != 16 {
-			return fmt.Errorf("%s: no channel id", c.Name)
-		}
-		var id [16]byte
-		copy(id[:], rawID)
-		w, err := yandex.OpenBoardWriter(hash, 30*time.Second)
-		if err != nil {
-			return err
-		}
-		defer w.Close()
-		// An older config record of this channel goes first: one record per
-		// channel keeps the board small and the reader unambiguous.
-		if _, err := w.Prune(func(value []byte) bool {
-			if !bytes.HasPrefix(value, []byte(bulletin.Magic)) {
-				return false
-			}
-			rec, err := bulletin.Open(value, bulletin.Keys{ChannelID: id, Secrets: []string{secret}, ServerPub: pub}, 0, 0, time.Now())
-			if err != nil || rec.Kind != bulletin.KindConfig {
-				return false
-			}
-			return rec.Epoch < c.ConfigEpoch || (rec.Epoch == c.ConfigEpoch && rec.Seq < c.ConfigSeq)
-		}); err != nil {
-			return err
-		}
-		_, err = w.Write(raw, 30*time.Second)
-		return err
+	return publishBoardWith(s, c, now, func(c Client, hash string, raw []byte) error {
+		return writeBoardRecord(s, c, hash, raw)
 	})
 }
 
-func publishBoardWith(s Store, c Client, now time.Time, write func(hash string, raw []byte) error) (int, error) {
+// writeBoardRecord puts one sealed record on one board, after dropping the
+// channel's older config record there: one record per channel keeps the board
+// small and the reader unambiguous. The client must have a channel id.
+func writeBoardRecord(s Store, c Client, hash string, raw []byte) error {
+	secret, err := s.Key(c.Name)
+	if err != nil {
+		return err
+	}
+	pub, err := s.SigningPublicKey()
+	if err != nil {
+		return err
+	}
+	rawID, err := hex.DecodeString(c.ChannelID)
+	if err != nil || len(rawID) != 16 {
+		return fmt.Errorf("%s: no channel id", c.Name)
+	}
+	var id [16]byte
+	copy(id[:], rawID)
+	w, err := yandex.OpenBoardWriter(hash, 30*time.Second)
+	if err != nil {
+		return err
+	}
+	defer w.Close()
+	if _, err := w.Prune(func(value []byte) bool {
+		if !bytes.HasPrefix(value, []byte(bulletin.Magic)) {
+			return false
+		}
+		rec, err := bulletin.Open(value, bulletin.Keys{ChannelID: id, Secrets: []string{secret}, ServerPub: pub}, 0, 0, time.Now())
+		if err != nil || rec.Kind != bulletin.KindConfig {
+			return false
+		}
+		return rec.Epoch < c.ConfigEpoch || (rec.Epoch == c.ConfigEpoch && rec.Seq < c.ConfigSeq)
+	}); err != nil {
+		return err
+	}
+	_, err = w.Write(raw, 30*time.Second)
+	return err
+}
+
+func publishBoardWith(s Store, c Client, now time.Time, write func(c Client, hash string, raw []byte) error) (int, error) {
 	if len(c.Boards) == 0 {
 		return 0, nil
 	}
@@ -190,7 +195,7 @@ func publishBoardWith(s Store, c Client, now time.Time, write func(hash string, 
 	}
 	done := 0
 	for _, hash := range c.Boards {
-		if err := write(hash, raw); err != nil {
+		if err := write(c, hash, raw); err != nil {
 			return done, fmt.Errorf("board %s: %w", shortHash(hash), err)
 		}
 		done++
@@ -278,7 +283,7 @@ func shortHash(hash string) string {
 // it, and publish the record now.
 func cmdBoard(s Store, args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: reflux board show <name> | add <name> <hash> | remove <name> <hash> | publish <name>")
+		return fmt.Errorf("usage: reflux board show <name> | add <name> <hash> | remove <name> <hash> | up <name> <hash> | check <name> | report <name> | invite <name> | publish <name> | sync [<name>]")
 	}
 	switch args[0] {
 	case "show":
@@ -482,8 +487,51 @@ func cmdBoard(s Store, args []string, stdout io.Writer) error {
 		fmt.Fprintf(stdout, "%s: the record is on %d board(s), version (epoch %d, seq %d)\n",
 			published.Name, n, published.ConfigEpoch, published.ConfigSeq)
 		return nil
+	case "sync":
+		// The bot does this every minute (boardsync.go); one name is handy
+		// for a first publish or after an edit by hand.
+		now := time.Now()
+		write := func(c Client, hash string, raw []byte) error { return writeBoardRecord(s, c, hash, raw) }
+		has := func(c Client) (bool, error) { return boardHasRecord(s, c) }
+		if len(args) > 1 {
+			c, err := s.Get(args[1])
+			if err != nil {
+				return err
+			}
+			if len(c.Boards) == 0 {
+				return fmt.Errorf("%s has no board: add one with reflux board add %s <hash>", c.Name, c.Name)
+			}
+			published, err := syncBoardsOf(s, []Client{c}, now, write, has)
+			if err != nil {
+				return err
+			}
+			if len(published) == 0 {
+				fmt.Fprintf(stdout, "%s: the boards carry the record as it is\n", c.Name)
+				return nil
+			}
+			c, err = s.Get(c.Name)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(stdout, "%s: the record is updated on the boards, version (epoch %d, seq %d)\n", c.Name, c.ConfigEpoch, c.ConfigSeq)
+			return nil
+		}
+		published, err := syncBoards(s, now, write, has)
+		if err != nil {
+			return err
+		}
+		if len(published) == 0 {
+			fmt.Fprintln(stdout, "every board carries its channel's record as it is")
+			return nil
+		}
+		for _, name := range published {
+			if c, err := s.Get(name); err == nil {
+				fmt.Fprintf(stdout, "%s: updated, version (epoch %d, seq %d)\n", name, c.ConfigEpoch, c.ConfigSeq)
+			}
+		}
+		return nil
 	default:
-		return fmt.Errorf("unknown board command %q: show, add, remove or publish", args[0])
+		return fmt.Errorf("unknown board command %q: show, add, remove, up, check, report, invite, publish or sync", args[0])
 	}
 }
 

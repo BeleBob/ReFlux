@@ -73,6 +73,14 @@ type Client struct {
 	// BoardUp is the board the device writes its reports to (a second
 	// whiteboard): the app's help reaches the server without a Session.
 	BoardUp string `json:"board_up,omitempty"`
+	// ConfigDigest, ConfigPublished and ConfigChecked follow the record on
+	// the boards (boardsync.go): what the record says, when it was left
+	// there, and when the boards were last seen carrying it. The bot leaves
+	// a new record only when the digest moves (documents, key, access state)
+	// or the boards lost the one they had.
+	ConfigDigest    string    `json:"config_digest,omitempty"`
+	ConfigPublished time.Time `json:"config_published,omitzero"`
+	ConfigChecked   time.Time `json:"config_checked,omitzero"`
 }
 
 // TGAccount is a Telegram account a client is linked to.
