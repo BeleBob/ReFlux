@@ -9,6 +9,12 @@
 // Set installs it, Clear takes it away. The zero state (no profile) is what
 // every deployment had before this package: direct connections and the system
 // roots.
+//
+// The profile covers the core's own connections and nothing else: the
+// carriers' TLS is the only layer the extra roots verify. The tunnel's
+// payload is already sealed by the Session, and the embedding app's own
+// traffic (its updater, its web views) never sees these roots — a filtered
+// network's root must not become the app's trust anchor for everything.
 package outbound
 
 import (
