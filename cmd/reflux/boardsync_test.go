@@ -49,11 +49,11 @@ func (f *fakeBoard) has(s Store, c Client) (bool, error) {
 	}
 	var id [16]byte
 	copy(id[:], rawID)
-	rec, err := bulletin.Open(raw, bulletin.Keys{ChannelID: id, Secrets: []string{secret}, ServerPub: pub}, c.ConfigEpoch, c.ConfigSeq, time.Now())
+	rec, err := bulletin.Open(raw, bulletin.Keys{ChannelID: id, Secrets: []string{secret}, ServerPub: pub}, c.ConfigEpoch, 0, time.Now())
 	if err != nil {
 		return false, nil
 	}
-	return rec.Kind == bulletin.KindConfig && rec.Epoch == c.ConfigEpoch && rec.Seq == c.ConfigSeq, nil
+	return rec.Kind == bulletin.KindConfig && rec.Epoch == c.ConfigEpoch, nil
 }
 
 // The record follows the channel: one is left on the first tick, a tick
@@ -138,5 +138,21 @@ func TestBoardsSyncHealsAndRetries(t *testing.T) {
 	published, err = syncBoards(s, now.Add(boardVerifyEvery+2*time.Minute), board.write, read)
 	if err != nil || len(published) != 1 || board.writes != 2 {
 		t.Fatalf("healing sync: %v %v, %d write(s)", published, err, board.writes)
+	}
+
+	// The version moves for the node's own ConfigOffer as well: a record that
+	// is one step behind still says what the channel says, so nothing is
+	// published for it.
+	c, err = s.Get(c.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ConfigSeq++
+	if err := s.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	published, err = syncBoards(s, now.Add(2*boardVerifyEvery+2*time.Minute), board.write, read)
+	if err != nil || len(published) != 0 || board.writes != 2 {
+		t.Fatalf("an offer bump published: %v %v, %d write(s)", published, err, board.writes)
 	}
 }

@@ -60,11 +60,15 @@ func boardHasRecord(s Store, c Client) (bool, error) {
 	copy(id[:], rawID)
 	keys := bulletin.Keys{ChannelID: id, Secrets: []string{secret}, ServerPub: pub}
 	for _, hash := range c.Boards {
-		rec, ok, err := (bulletin.Whiteboard{Hash: hash, Timeout: 30 * time.Second}).Read(keys, c.ConfigEpoch, c.ConfigSeq)
+		// Any record of this epoch counts: the version moves on its own too
+		// (a new ConfigOffer for the node, offer.go), and a record one step
+		// behind says the same thing - what the check is for is a board that
+		// lost the record altogether.
+		rec, ok, err := (bulletin.Whiteboard{Hash: hash, Timeout: 30 * time.Second}).Read(keys, c.ConfigEpoch, 0)
 		if err != nil {
 			return false, err
 		}
-		if !ok || rec.Kind != bulletin.KindConfig || rec.Epoch != c.ConfigEpoch || rec.Seq != c.ConfigSeq {
+		if !ok || rec.Kind != bulletin.KindConfig || rec.Epoch != c.ConfigEpoch {
 			return false, nil
 		}
 	}
