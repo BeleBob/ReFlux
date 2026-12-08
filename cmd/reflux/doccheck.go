@@ -174,18 +174,20 @@ func (s Store) checkTargets(now time.Time, only []string) ([]docChange, bool, er
 		default:
 			continue
 		}
-		st.Suspect[t.doc.URL]++
-		if st.Suspect[t.doc.URL] < docDeadAfter {
-			continue
-		}
 		if isCups(t.doc) {
-			// Gone rooms never come back: no dead list, new rooms.
+			// Gone rooms never come back, and cups.online says so plainly
+			// (a room page that answers 404): one answer is enough, and
+			// fresh rooms replace the list at once (cups.go).
 			delete(st.Suspect, t.doc.URL)
 			ch := docChange{Cups: true, Doc: t.doc, Reason: v.Error, Client: t.client}
 			var moved bool
 			ch.New, moved, ch.Err = s.replaceCups(t.client, t.doc, &st, now)
 			changed = changed || moved
 			changes = append(changes, ch)
+			continue
+		}
+		st.Suspect[t.doc.URL]++
+		if st.Suspect[t.doc.URL] < docDeadAfter {
 			continue
 		}
 		st.markDead(t.doc, t.client, v.Error, now)

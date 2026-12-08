@@ -58,6 +58,7 @@ var Messages = map[string][2]string{
 	"mailru.unchecked":           {"mail.ru: the login of %s could not be checked: %s", "mail.ru: вход %s не удалось проверить: %s"},
 	"mailru.ok":                  {"mail.ru: signed in as %s, checked %s ago", "mail.ru: вход %s, проверен %s назад"},
 	"cups.failing":               {"cups.online makes no rooms since %s (%s): clients without rooms go on over mail.ru; asked again every hour", "cups.online не даёт комнаты с %s (%s): клиенты без комнат работают через mail.ru, повтор раз в час"},
+	"cups.paused":                {"cups.online deleted %d sets of rooms right after they were made: clients without rooms go on over mail.ru; no new ones before %s, then one fresh set is asked for", "cups.online удалил %d набора комнат сразу после создания: клиенты без комнат работают через mail.ru; новые не запрашиваются до %s, потом будет одна попытка"},
 	"clients.telemost":           {"telemost: %d client(s) with a meeting", "телемост: клиентов со встречей: %d"},
 	"clients.telemost.none":      {"telemost: no clients with a meeting", "телемост: нет клиентов со встречей"},
 	"clients.telemost.expiring":  {"telemost: %s's meeting stops working in %s — reflux telemost renew %s", "телемост: встреча %s перестанет работать через %s — reflux telemost renew %s"},
