@@ -81,6 +81,12 @@ type Client struct {
 	ConfigDigest    string    `json:"config_digest,omitempty"`
 	ConfigPublished time.Time `json:"config_published,omitzero"`
 	ConfigChecked   time.Time `json:"config_checked,omitzero"`
+	// ReportHash, ReportAt and ReportChecked follow the newest report on the
+	// device's up board (boardup.go): what it said, when it was left, and when
+	// the board was last read. The bot tells the owner once per new report.
+	ReportHash    string    `json:"report_hash,omitempty"`
+	ReportAt      time.Time `json:"report_at,omitzero"`
+	ReportChecked time.Time `json:"report_checked,omitzero"`
 }
 
 // TGAccount is a Telegram account a client is linked to.

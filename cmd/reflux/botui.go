@@ -566,6 +566,9 @@ func (b *bot) clientScreen(name string) screen {
 	if len(c.Boards) > 0 {
 		t.WriteString(b.tr("ui.client.board", html.EscapeString(shortHash(c.Boards[0]))) + "\n")
 	}
+	if !c.ReportAt.IsZero() {
+		t.WriteString(b.tr("ui.client.report", c.ReportAt.Local().Format("02.01 15:04")) + "\n")
+	}
 	t.WriteString(b.tr("ui.client.created", c.Created.Local().Format(time.DateOnly)))
 	toggle := b.btn("b.pause", "pa:"+c.Name)
 	if c.Paused {

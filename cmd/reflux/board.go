@@ -206,31 +206,12 @@ func publishBoardWith(s Store, c Client, now time.Time, write func(c Client, has
 // printBoardReport shows the newest report the device left on its up board:
 // what the app says when the tunnel cannot carry its log.
 func printBoardReport(s Store, c Client, stdout io.Writer) error {
-	secret, err := s.Key(c.Name)
+	if c.BoardUp == "" {
+		return fmt.Errorf("%s has no report board: add one with reflux board up %s <hash>", c.Name, c.Name)
+	}
+	newest, err := newestBoardReport(s, c, time.Now())
 	if err != nil {
 		return err
-	}
-	rawID, err := hex.DecodeString(c.ChannelID)
-	if err != nil || len(rawID) != 16 {
-		return fmt.Errorf("%s: no channel id", c.Name)
-	}
-	var id [16]byte
-	copy(id[:], rawID)
-	objects, err := bulletin.Whiteboard{Hash: c.BoardUp, Timeout: 30 * time.Second}.ReadObjects()
-	if err != nil {
-		return err
-	}
-	var newest *bulletin.Record
-	for _, object := range objects {
-		rec, err := bulletin.Open(object, bulletin.Keys{ChannelID: id, Secrets: []string{secret}}, 0, 0, time.Now())
-		if err != nil || rec.Kind != bulletin.KindClientReport {
-			continue
-		}
-		if newest == nil || rec.Epoch > newest.Epoch ||
-			(rec.Epoch == newest.Epoch && rec.Seq > newest.Seq) {
-			r := rec
-			newest = &r
-		}
 	}
 	if newest == nil {
 		fmt.Fprintf(stdout, "%s: no report on board %s\n", c.Name, shortHash(c.BoardUp))
