@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/p1neappleXpress/OpenFlux/netbind"
+	"github.com/p1neappleXpress/OpenFlux/outbound"
 	"github.com/p1neappleXpress/OpenFlux/socks5"
 	"github.com/p1neappleXpress/OpenFlux/streamproxy"
 	"github.com/p1neappleXpress/OpenFlux/transport"
@@ -333,6 +334,8 @@ func main() {
 			"Empty = no IPC server.")
 	socksAddr := flag.String("socks5", ":1080", "SOCKS5 address")
 	upstreamProxy := flag.String("upstream-proxy", "", "Exit (l4): open TCP connections through this SOCKS5 proxy, e.g. 127.0.0.1:10808 or socks5://user:pass@host:port")
+	outboundProxy := flag.String("outbound-proxy", "", "Client: send the carriers' connections through this HTTP proxy, e.g. http://user:pass@10.0.0.1:3128 (a filtered network such as a school's)")
+	outboundCA := flag.String("outbound-ca", "", "Client: extra PEM root certificate files to trust, comma-separated (the filtered network's root)")
 	httpProxyAddr := flag.String("http-proxy", "", "Client: also serve an HTTP proxy (CONNECT and plain requests) on this address, through the same tunnel")
 	flag.StringVar(&localIP, "local-ip", "", "Egress IP for exit node (l3 mode only, scoped RST drop)")
 
@@ -460,6 +463,14 @@ TRANSPORT MODIFIERS
                                (INI-like, similar to wg-quick). Command-line
                                flags override values from the file.
 
+FILTERED NETWORKS  (a school network with a proxy and its own root)
+      --outbound-proxy=<URL>   Send the carriers' HTTP/HTTPS and websocket
+                               connections through an HTTP proxy
+                               (http://[user:pass@]host:port). Direct TCP
+                               carriers go through it with CONNECT too.
+      --outbound-ca=<paths>    Comma-separated PEM files with extra roots to
+                               trust, e.g. the network's filtering root.
+
 BENCHMARK  (only with --role=bench-*)
       --bench-bytes=<MB>       MB to push (bench-send).
       --bench-compressible     Repetitive payload (bench-send).
@@ -548,6 +559,8 @@ DEPRECATED (removed in v2)
 		applyConfString(conf.Interface, "ConfigOfferFile", "config-offer-file", configOfferFile, setFlags)
 		applyConfString(conf.Interface, "ClientLogDir", "client-log-dir", clientLogDir, setFlags)
 		applyConfString(conf.Interface, "URL", "url", &globalDocUrl, setFlags)
+		applyConfString(conf.Interface, "OutboundProxy", "outbound-proxy", outboundProxy, setFlags)
+		applyConfString(conf.Interface, "OutboundCA", "outbound-ca", outboundCA, setFlags)
 		if v, ok := confValue(conf.Interface, "Debug"); ok && !setFlags["debug"] {
 			if b, err := strconv.Atoi(v); err == nil {
 				*debug = b
@@ -714,6 +727,22 @@ DEPRECATED (removed in v2)
 		}
 		if addr := tunnel.ExitUpstream(); addr != "" {
 			log.Printf("Exit TCP goes through SOCKS5 %s", addr)
+		}
+	}
+
+	if *outboundProxy != "" || *outboundCA != "" {
+		extra, err := readPEMFiles(*outboundCA)
+		if err != nil {
+			log.Fatalf("--outbound-ca: %v", err)
+		}
+		if err := outbound.Set(*outboundProxy, extra); err != nil {
+			log.Fatalf("--outbound-proxy: %v", err)
+		}
+		if p := outbound.Proxy(); p != "" {
+			log.Printf("Carriers go through the HTTP proxy %s", p)
+		}
+		if len(extra) > 0 {
+			log.Printf("Extra root certificates trusted: %s", *outboundCA)
 		}
 	}
 
