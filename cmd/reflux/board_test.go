@@ -1,0 +1,234 @@
+package main
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/p1neappleXpress/OpenFlux/transport/bulletin"
+)
+
+// testChannel makes a client with a key and two documents, the way add does.
+func testChannel(t *testing.T) (Store, Client) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("REFLUX_HOME", home)
+	s := Store{Root: home}
+	c, err := s.Add("probe", "mailru", "https://cloud.mail.ru/public/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Backups = []Doc{{Transport: "mailru", URL: "https://cloud.mail.ru/public/backup"}}
+	if err := s.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	c, err = s.Get("probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ConfigEpoch, c.ConfigSeq = 3, 17
+	if err := s.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	return s, c
+}
+
+// The record is the channel as the app needs it: every document with its
+// priority, the key, the access state, and a version copied from the pair.
+func TestBoardRecordCarriesTheChannel(t *testing.T) {
+	s, c := testChannel(t)
+	c, err := s.Get(c.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var got struct {
+		hash string
+		raw  []byte
+	}
+	written, err := publishBoardWith(s, c, time.Now(), func(hash string, raw []byte) error {
+		got.hash, got.raw = hash, append([]byte(nil), raw...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	// No board on the client: nothing is written, which is the opt-in rule.
+	if written != 0 || got.raw != nil {
+		t.Fatalf("a channel with no board published %d record(s)", written)
+	}
+
+	c = addBoard(t, s, c.Name, "b394daa2f1d45b1a26800651fc3c9453")
+	written, err = publishBoardWith(s, c, time.Now(), func(hash string, raw []byte) error {
+		got.hash, got.raw = hash, append([]byte(nil), raw...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	if written != 1 || got.hash != "b394daa2f1d45b1a26800651fc3c9453" {
+		t.Fatalf("published %d to %q", written, got.hash)
+	}
+
+	c, err = s.Get(c.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ChannelID == "" {
+		t.Fatal("no channel id was made")
+	}
+	secret, err := s.Key(c.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := s.SigningPublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawID, _ := hex.DecodeString(c.ChannelID)
+	var id [16]byte
+	copy(id[:], rawID)
+	rec, err := bulletin.Open(got.raw, bulletin.Keys{ChannelID: id, Secrets: []string{secret}, ServerPub: pub}, 0, 0, time.Now())
+	if err != nil {
+		t.Fatalf("open the record: %v", err)
+	}
+	if rec.Kind != bulletin.KindConfig || rec.Epoch != 3 || rec.Seq != 17 {
+		t.Fatalf("record %+v", rec.Header)
+	}
+	var cfg boardConfig
+	if err := json.Unmarshal(rec.Payload, &cfg); err != nil {
+		t.Fatalf("payload: %v", err)
+	}
+	if cfg.Key.Secret != secret || cfg.Name != c.Name {
+		t.Fatalf("payload %+v", cfg)
+	}
+	// Documents of one carrier share a priority on purpose (docs.go): both
+	// mail.ru documents are equal, so the record must not invent an order.
+	if len(cfg.Transports) != 2 || cfg.Transports[0].URL != c.URL ||
+		cfg.Transports[1].URL != "https://cloud.mail.ru/public/backup" ||
+		cfg.Transports[0].Priority != cfg.Transports[1].Priority {
+		t.Fatalf("transports %+v", cfg.Transports)
+	}
+	if cfg.Access.State != "active" {
+		t.Fatalf("access %+v", cfg.Access)
+	}
+
+	// Another channel's key must not open it, even with the same secret.
+	otherID, _ := bulletin.NewChannelID()
+	if _, err := bulletin.Open(got.raw, bulletin.Keys{ChannelID: otherID, Secrets: []string{secret}, ServerPub: pub}, 0, 0, time.Now()); err == nil {
+		t.Fatal("the record opened for another channel")
+	}
+}
+
+// Paused and expired channels say so in the record: the app shows the state
+// instead of retrying a node that is not there.
+func TestBoardRecordSaysTheAccessState(t *testing.T) {
+	s, c := testChannel(t)
+	c.Paused = true
+	if err := s.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	secret, _ := s.Key(c.Name)
+	payload, err := boardPayload(c, secret, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg boardConfig
+	json.Unmarshal(payload, &cfg)
+	if cfg.Access.State != "paused" {
+		t.Fatalf("paused channel: %+v", cfg.Access)
+	}
+
+	c.Paused = false
+	c.Expires = time.Now().Add(-time.Hour)
+	payload, _ = boardPayload(c, secret, time.Now())
+	json.Unmarshal(payload, &cfg)
+	if cfg.Access.State != "expired" || cfg.Access.ExpiresAt == 0 {
+		t.Fatalf("expired channel: %+v", cfg.Access)
+	}
+}
+
+// The signing key is made once, kept 0600, and does not change under a
+// second call - every channel's record is signed with the same key.
+func TestSigningKeyIsMadeOnce(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("REFLUX_HOME", home)
+	s := Store{Root: home}
+	first, err := s.SigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.SigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(first, second) {
+		t.Fatal("the signing key changed between calls")
+	}
+	info, err := os.Stat(filepath.Join(home, signingKeyFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("signing key mode %v", info.Mode().Perm())
+	}
+	pub, err := s.SigningPublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(pub, first.Public().(ed25519.PublicKey)) {
+		t.Fatal("public key does not match")
+	}
+}
+
+// The channel id is made once and kept: a record from before a restart must
+// still open.
+func TestChannelIDIsMadeOnce(t *testing.T) {
+	s, c := testChannel(t)
+	first, id1, err := ensureChannelID(s, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, id2, err := ensureChannelID(s, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.ChannelID == "" || first.ChannelID != again.ChannelID || id1 != id2 {
+		t.Fatalf("channel id changed: %q then %q", first.ChannelID, again.ChannelID)
+	}
+}
+
+func TestBoardHashIsValidated(t *testing.T) {
+	good := "b394daa2f1d45b1a26800651fc3c9453"
+	if !validBoardHash(good) {
+		t.Fatal("a real hash is refused")
+	}
+	for _, bad := range []string{"", "abc", good + "0", "zz" + good[2:], "https://boards.yandex.ru/whiteboard/?hash=" + good} {
+		if validBoardHash(bad) {
+			t.Fatalf("%q is accepted", bad)
+		}
+	}
+}
+
+// addBoard attaches a board the way `reflux board add` does.
+func addBoard(t *testing.T, s Store, name, hash string) Client {
+	t.Helper()
+	c, err := s.Get(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Boards = append(c.Boards, hash)
+	if err := s.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	c, err = s.Get(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
