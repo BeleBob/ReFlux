@@ -161,10 +161,82 @@ func ReadBoardObjects(hash string, timeout time.Duration) ([][]byte, error) {
 	return parseBoardObjects(c.ack)
 }
 
+// boardObject is one text object on the board: its value and the attributes
+// a drop needs.
+type boardObject struct {
+	Value []byte
+	attrs map[string]interface{}
+}
+
+// parseBoardObjectsFull pulls every text object out of a 431 snapshot, with
+// the attributes that deleting it takes.
+func parseBoardObjectsFull(ack []byte) ([]boardObject, error) {
+	i := bytes.IndexByte(ack, '[')
+	if i < 0 {
+		return nil, fmt.Errorf("boards: no payload in the snapshot")
+	}
+	var top []map[string]json.RawMessage
+	if err := json.Unmarshal(ack[i:], &top); err != nil {
+		return nil, fmt.Errorf("boards: snapshot: %w", err)
+	}
+	var raw json.RawMessage
+	for _, el := range top {
+		if r, ok := el["objects"]; ok {
+			raw = r
+			break
+		}
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var docs []map[string]json.RawMessage
+	if bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+		var byID map[string]map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &byID); err != nil {
+			return nil, fmt.Errorf("boards: objects: %w", err)
+		}
+		for _, doc := range byID {
+			docs = append(docs, doc)
+		}
+	} else if err := json.Unmarshal(raw, &docs); err != nil {
+		return nil, fmt.Errorf("boards: objects: %w", err)
+	}
+	out := make([]boardObject, 0, len(docs))
+	for _, doc := range docs {
+		var whole map[string]interface{}
+		encoded, err := json.Marshal(doc)
+		if err != nil || json.Unmarshal(encoded, &whole) != nil {
+			continue
+		}
+		attrs, _ := whole["_attributes_"].(map[string]interface{})
+		value, _ := attrs["value"].(string)
+		if value == "" {
+			continue
+		}
+		decoded, err := base64.StdEncoding.DecodeString(value)
+		if err != nil {
+			continue
+		}
+		out = append(out, boardObject{Value: decoded, attrs: whole})
+	}
+	return out, nil
+}
+
 // parseBoardObjects pulls every text object's value out of a 431 snapshot.
-// The ack is a one-element array whose element has an "objects" field; the
-// field is either an array of objects or a map keyed by object id.
 func parseBoardObjects(ack []byte) ([][]byte, error) {
+	objects, err := parseBoardObjectsFull(ack)
+	if err != nil {
+		return nil, err
+	}
+	out := make([][]byte, 0, len(objects))
+	for _, o := range objects {
+		out = append(out, o.Value)
+	}
+	return out, nil
+}
+
+// parseBoardObjectsAt is the old body kept under a different name.
+func parseBoardObjectsAt(ack []byte) ([][]byte, error) {
 	i := bytes.IndexByte(ack, '[')
 	if i < 0 {
 		return nil, fmt.Errorf("boards: no payload in the snapshot")
@@ -286,6 +358,26 @@ func (w *BoardWriter) Drop(objID string) error {
 	w.c.tr.dropObjects(w.c.sess, []map[string]interface{}{obj})
 	delete(w.written, objID)
 	return nil
+}
+
+// Prune drops every object of the snapshot whose value matches, including
+// the ones an earlier writer left there: a board must not grow one record per
+// publish. The server may refuse a drop of somebody else's object; the caller
+// is told, and a reader still sees the record.
+func (w *BoardWriter) Prune(match func(value []byte) bool) (int, error) {
+	objects, err := parseBoardObjectsFull(w.c.ack)
+	if err != nil {
+		return 0, err
+	}
+	dropped := 0
+	for _, object := range objects {
+		if !match(object.Value) {
+			continue
+		}
+		w.c.tr.dropObjects(w.c.sess, []map[string]interface{}{object.attrs})
+		dropped++
+	}
+	return dropped, nil
 }
 
 // Close ends the guest session.
