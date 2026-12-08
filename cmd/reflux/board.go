@@ -345,6 +345,51 @@ func cmdBoard(s Store, args []string, stdout io.Writer) error {
 		}
 		fmt.Fprintf(stdout, "%s: reports go to board %s\n", c.Name, hash)
 		return nil
+	case "check":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: reflux board check <name>")
+		}
+		c, err := s.Get(args[1])
+		if err != nil {
+			return err
+		}
+		if len(c.Boards) == 0 {
+			return fmt.Errorf("%s has no board", c.Name)
+		}
+		secret, err := s.Key(c.Name)
+		if err != nil {
+			return err
+		}
+		pub, err := s.SigningPublicKey()
+		if err != nil {
+			return err
+		}
+		rawID, err := hex.DecodeString(c.ChannelID)
+		if err != nil || len(rawID) != 16 {
+			return fmt.Errorf("%s: no channel id", c.Name)
+		}
+		var id [16]byte
+		copy(id[:], rawID)
+		for _, hash := range c.Boards {
+			rec, ok, err := (bulletin.Whiteboard{Hash: hash, Timeout: 30 * time.Second}).Read(
+				bulletin.Keys{ChannelID: id, Secrets: []string{secret}, ServerPub: pub}, 0, 0)
+			if err != nil {
+				fmt.Fprintf(stdout, "%s: board %s: %v\n", c.Name, shortHash(hash), err)
+				continue
+			}
+			if !ok {
+				fmt.Fprintf(stdout, "%s: board %s: no record for this channel\n", c.Name, shortHash(hash))
+				continue
+			}
+			var cfg boardConfig
+			if err := json.Unmarshal(rec.Payload, &cfg); err != nil {
+				fmt.Fprintf(stdout, "%s: board %s: record of %s, payload unreadable: %v\n", c.Name, shortHash(hash), rec.Kind, err)
+				continue
+			}
+			fmt.Fprintf(stdout, "%s: board %s: record of %s, version (epoch %d, seq %d), %d transport(s), access %s, up board %s\n",
+				c.Name, shortHash(hash), rec.Kind, rec.Epoch, rec.Seq, len(cfg.Transports), cfg.Access.State, shortHash(cfg.BoardUp))
+		}
+		return nil
 	case "report":
 		if len(args) < 2 {
 			return fmt.Errorf("usage: reflux board report <name>")
@@ -420,8 +465,12 @@ func cmdBoard(s Store, args []string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
+		published, err := s.Get(c.Name)
+		if err != nil {
+			return err
+		}
 		fmt.Fprintf(stdout, "%s: the record is on %d board(s), version (epoch %d, seq %d)\n",
-			c.Name, n, c.ConfigEpoch, c.ConfigSeq)
+			published.Name, n, published.ConfigEpoch, published.ConfigSeq)
 		return nil
 	default:
 		return fmt.Errorf("unknown board command %q: show, add, remove or publish", args[0])
