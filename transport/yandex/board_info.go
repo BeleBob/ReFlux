@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/p1neappleXpress/OpenFlux/transport"
 	"net/http"
 	"time"
 )
@@ -66,7 +67,14 @@ func WhiteboardInfo(hash string, timeout time.Duration) (BoardInfo, error) {
 	if timeout <= 0 {
 		timeout = 20 * time.Second
 	}
-	client := &http.Client{Timeout: timeout}
+	// A board that needs guests answers "Access denied for unknown user" to a
+	// bare POST: the index is readable only after the guest login the
+	// transport already knows (GET the board, request-guest-token, cookies).
+	tr := NewBoardsTransport("https://"+boardsBase+"/whiteboard/?hash="+hash, transport.DefaultConfig())
+	if _, err := tr.authorize(hash, randomGuestName()); err != nil {
+		return BoardInfo{}, fmt.Errorf("%w: %v", ErrNoBoard, err)
+	}
+	client := &http.Client{Jar: tr.jar(), Transport: carrierTransport(tr.network()), Timeout: timeout}
 	req := boardRequest(hash, "get-whiteboard-info", map[string]string{"hash": hash})
 	resp, err := client.Do(req)
 	if err != nil {
