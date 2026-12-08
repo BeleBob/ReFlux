@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/p1neappleXpress/OpenFlux/share"
 	"github.com/p1neappleXpress/OpenFlux/transport/bulletin"
 )
 
@@ -200,6 +202,55 @@ func TestChannelIDIsMadeOnce(t *testing.T) {
 	}
 	if first.ChannelID == "" || first.ChannelID != again.ChannelID || id1 != id2 {
 		t.Fatalf("channel id changed: %q then %q", first.ChannelID, again.ChannelID)
+	}
+}
+
+// The invite link gives a device the board, the channel and the server's
+// key - nothing that a device able to read the board does not already get.
+func TestBoardInviteLink(t *testing.T) {
+	s, c := testChannel(t)
+	c = addBoard(t, s, c.Name, "b394daa2f1d45b1a26800651fc3c9453")
+	var out bytes.Buffer
+	if err := cmdBoard(s, []string{"invite", c.Name}, &out); err != nil {
+		t.Fatalf("invite: %v", err)
+	}
+	link := strings.TrimSpace(out.String())
+	if !share.IsInviteLink(link) {
+		t.Fatalf("not an invite link: %q", link)
+	}
+	inv, err := share.ParseInviteLink(link)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if inv.Board != "b394daa2f1d45b1a26800651fc3c9453" || inv.Name != c.Name {
+		t.Fatalf("invite %+v", inv)
+	}
+	saved, err := s.Get(c.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inv.Channel != saved.ChannelID || inv.Channel == "" {
+		t.Fatalf("invite channel %q, client %q", inv.Channel, saved.ChannelID)
+	}
+	pub, err := s.SigningPublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := share.DecodePublicKey(inv.Public)
+	if err != nil || !bytes.Equal(decoded, pub) {
+		t.Fatalf("invite key: %v", err)
+	}
+	// A client without a board cannot make one.
+	other, err := s.Get(c.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.Boards = nil
+	if err := s.Save(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdBoard(s, []string{"invite", c.Name}, &out); err == nil {
+		t.Fatal("an invite was made with no board")
 	}
 }
 

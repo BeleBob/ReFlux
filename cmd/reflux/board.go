@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/p1neappleXpress/OpenFlux/share"
 	"github.com/p1neappleXpress/OpenFlux/transport/bulletin"
 )
 
@@ -226,6 +228,42 @@ func cmdBoard(s Store, args []string, stdout io.Writer) error {
 			return err
 		}
 		fmt.Fprintf(stdout, "%s: board removed\n", c.Name)
+		return nil
+	case "invite":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: reflux board invite <name>")
+		}
+		c, err := s.Get(args[1])
+		if err != nil {
+			return err
+		}
+		if len(c.Boards) == 0 {
+			return fmt.Errorf("%s has no board: add one with reflux board add %s <hash>", c.Name, c.Name)
+		}
+		pub, err := s.SigningPublicKey()
+		if err != nil {
+			return err
+		}
+		c, _, err = ensureChannelID(s, c)
+		if err != nil {
+			return err
+		}
+		secret, err := s.Key(c.Name)
+		if err != nil {
+			return err
+		}
+		link, err := share.MakeInviteLink(share.Invite{
+			V:       1,
+			Board:   c.Boards[0],
+			Channel: c.ChannelID,
+			Public:  base64.StdEncoding.EncodeToString(pub),
+			Name:    c.Name,
+			Secret:  secret,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(stdout, link)
 		return nil
 	case "publish":
 		if len(args) < 2 {
