@@ -92,7 +92,7 @@ USAGE
   reflux backup install [--dir <dir>] [--keep <n>]
                            a backup a day (default ~/reflux-backups, 14 kept);
                            backups stay on this server
-  reflux board [show <name> | add <name> <hash> | remove <name> <hash> | publish <name>]
+  reflux board [show <name> | add <name> <hash> | remove <name> <hash> | publish <name> | invite <name>]
                            the whiteboard a channel's record is left on: the
                            app reads its config there without a Session, and a
                            record the server signs cannot be forged
