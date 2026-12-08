@@ -288,6 +288,9 @@ func main() {
 	encryptionKeyFile := flag.String("encryption-key-file", "",
 		"Optional: encrypt the transport with AES-256-GCM using a shared secret read from this file. "+
 			"Both peers must use the same secret; unset means unencrypted, unchanged behavior")
+	previousKeyFile := flag.String("previous-encryption-key-file", "",
+		"Optional: the secret a key rotation replaced. Packets under it still open, so a peer "+
+			"that has not moved to the new key yet keeps working; answers stay on the current key")
 	sessionContextFlag := flag.String("session-context", "",
 		"Explicit KDF context for --encryption-key-file. Both peers must use the same value. "+
 			"Default: derived from the document URL (--url, any --<type>-url, or [Transport] URL "+
@@ -541,6 +544,7 @@ DEPRECATED (removed in v2)
 		applyConfString(conf.Interface, "Codec", "codec", codec, setFlags)
 		applyConfString(conf.Interface, "Socks5", "socks5", socksAddr, setFlags)
 		applyConfString(conf.Interface, "EncryptionKeyFile", "encryption-key-file", encryptionKeyFile, setFlags)
+		applyConfString(conf.Interface, "PreviousEncryptionKeyFile", "previous-encryption-key-file", previousKeyFile, setFlags)
 		applyConfString(conf.Interface, "SessionContext", "session-context", sessionContextFlag, setFlags)
 		applyConfString(conf.Interface, "CookieStore", "cookie-store", cookieStorePath, setFlags)
 		applyConfString(conf.Interface, "MailruCookiesFile", "mailru-cookies-file", &mailruCookiesFile, setFlags)
@@ -959,6 +963,25 @@ DEPRECATED (removed in v2)
 		}
 	}
 
+	// The secret a rotation replaced: read it the same way, and only when a
+	// primary key is in use at all.
+	var previousSecret string
+	if *previousKeyFile != "" && *encryptionKeyFile != "" {
+		b, err := os.ReadFile(*previousKeyFile)
+		if err != nil {
+			log.Fatalf("Read the previous encryption key file: %v", err)
+		}
+		previousSecret = strings.TrimSpace(string(b))
+		if n := utils.SecretChars(previousSecret); n < utils.MinSecretChars {
+			log.Fatalf("Previous encryption key from %s is too short (%d chars, need at least %d)",
+				*previousKeyFile, n, utils.MinSecretChars)
+		}
+		if previousSecret == secret {
+			log.Fatalf("Previous encryption key file %s holds the same secret as the current one", *previousKeyFile)
+		}
+		utils.Debugf("[KEY] previous secret loaded from %s: len=%d", *previousKeyFile, len(previousSecret))
+	}
+
 	sessionContext, contextAlternates := transport.KDFContexts(*sessionContextFlag, globalDocUrl, contextSources(specs))
 	if *encryptionKeyFile != "" {
 		utils.Debugf("[KEY] context=%q sha256=%s (MUST match on both peers; %d alternates tried on mismatch)",
@@ -1011,6 +1034,10 @@ DEPRECATED (removed in v2)
 			sess.SetClassic(*codec)
 		}
 		sess.SetAlternateContexts(contextAlternates)
+		if previousSecret != "" {
+			sess.SetAlternateSecrets([]string{previousSecret})
+			log.Printf("Key rotation: the previous encryption secret is accepted")
+		}
 
 		// Build the factory that SubtypeTransportStart will use for
 		// dynamic transports.
@@ -1137,6 +1164,11 @@ DEPRECATED (removed in v2)
 				log.Fatalf("Configure encrypted transport: %v", err)
 			}
 			encrypted.SetAlternateContexts(contextAlternates)
+			if previousSecret != "" {
+				if err := encrypted.SetAlternateSecrets([]string{previousSecret}); err != nil {
+					log.Fatalf("Configure the previous encryption secret: %v", err)
+				}
+			}
 			inner = encrypted
 			log.Printf("Transport encryption: AES-256-GCM enabled")
 		} else {
