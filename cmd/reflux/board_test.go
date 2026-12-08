@@ -283,6 +283,36 @@ func TestBoardPayloadCarriesTheUpBoard(t *testing.T) {
 	}
 }
 
+// A person's link from the client bot: the board invite once the channel has
+// a board (the app reads its config there), the share link before that.
+func TestAccessLinkPrefersTheBoardInvite(t *testing.T) {
+	s, c := testChannel(t)
+	c, _ = s.Get(c.Name)
+	link, err := accessLink(s, c)
+	if err != nil {
+		t.Fatalf("access link: %v", err)
+	}
+	if share.IsInviteLink(link) {
+		t.Fatalf("a channel with no board got an invite: %q", link)
+	}
+
+	c = addBoard(t, s, c.Name, "b394daa2f1d45b1a26800651fc3c9453")
+	link, err = accessLink(s, c)
+	if err != nil {
+		t.Fatalf("access link with a board: %v", err)
+	}
+	if !share.IsInviteLink(link) {
+		t.Fatalf("a channel with a board got %q, want the board invite", link)
+	}
+	inv, err := share.ParseInviteLink(link)
+	if err != nil || inv.Board != "b394daa2f1d45b1a26800651fc3c9453" {
+		t.Fatalf("invite %+v, %v", inv, err)
+	}
+	if inv.Secret != func() string { k, _ := s.Key(c.Name); return k }() {
+		t.Fatal("the invite does not carry the channel's key")
+	}
+}
+
 func TestBoardHashIsValidated(t *testing.T) {
 	good := "b394daa2f1d45b1a26800651fc3c9453"
 	if !validBoardHash(good) {

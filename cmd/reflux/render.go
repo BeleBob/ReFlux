@@ -118,6 +118,21 @@ const refluxPrefix = "reflux://v1/"
 
 // shownLink is a channel's link as the bots, the panel, `reflux show` and
 // the ConfigOffer a node sends its app (offer.go) give it.
+// accessLink is what a person gets from the client bot: the channel's board
+// invite when it has a board, the plain share link otherwise.
+func accessLink(s Store, c Client) (string, error) {
+	if len(c.Boards) > 0 {
+		if link, err := inviteLink(s, c); err == nil {
+			return link, nil
+		}
+	}
+	key, err := s.Key(c.Name)
+	if err != nil {
+		return "", err
+	}
+	return shownLink(c, key)
+}
+
 func shownLink(c Client, key string) (string, error) {
 	link, err := share.MakeLink(shareConfig(c, key))
 	if err != nil {

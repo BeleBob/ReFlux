@@ -437,13 +437,12 @@ func (cb *clientBot) access(u *telegram.User) screen {
 	return screen{}
 }
 
-// sendAccess sends a channel's QR and link to its person's chat.
+// sendAccess sends a channel's QR and link to its person's chat. With a
+// board the link is the channel's invite (reflux://inv1/…): the app reads its
+// config there, and the server can move the documents later without another
+// link. Without a board it stays the plain share link.
 func (cb *clientBot) sendAccess(chat int64, c Client, l lang) error {
-	key, err := cb.s.Key(c.Name)
-	if err != nil {
-		return err
-	}
-	link, err := shownLink(c, key)
+	link, err := accessLink(cb.s, c)
 	if err != nil {
 		return err
 	}
