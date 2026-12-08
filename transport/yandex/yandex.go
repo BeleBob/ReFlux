@@ -19,6 +19,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/p1neappleXpress/OpenFlux/outbound"
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
@@ -335,10 +336,10 @@ func (t *YandexDocsTransport) connectToDoc(attempt int) {
 		// Hard TCP dial timeout so a stuck connect/DNS to the balancer host
 		// can't hang the whole transport (HandshakeTimeout alone proved
 		// insufficient on iOS).
-		dialer := websocket.Dialer{
+		dialer := outbound.TuneWS(&websocket.Dialer{
 			HandshakeTimeout: 15 * time.Second,
 			NetDialContext: dialIPv4FirstOn(t.network()),
-		}
+		})
 		// Join the engine.io session by long polling first; strict balancers
 		// refuse a bare websocket (#31). Lenient ones still get a direct dial
 		// if polling fails.

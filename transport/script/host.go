@@ -23,6 +23,7 @@ import (
 	"github.com/pierrec/lz4/v4"
 
 	"github.com/p1neappleXpress/OpenFlux/netbind"
+	"github.com/p1neappleXpress/OpenFlux/outbound"
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
 
@@ -495,11 +496,11 @@ func registerWS(vm *goja.Runtime, t *ScriptTransport) {
 
 		promise, resolve, reject := vm.NewPromise()
 		utils.SafeGo("script."+t.name+".ws-dial", func() {
-			dialer := websocket.Dialer{
+			dialer := outbound.TuneWS(&websocket.Dialer{
 				HandshakeTimeout:  15 * time.Second,
 				NetDialContext:    t.dialer().DialContext,
 				EnableCompression: compress,
-			}
+			})
 			conn, resp, err := dialer.Dial(reqURL, headers)
 			t.loop.RunOnLoop(func(vm *goja.Runtime) {
 				if err != nil {

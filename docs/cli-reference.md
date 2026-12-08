@@ -18,6 +18,8 @@ with inline examples.
 | `--url` | `-u` | `http://#` | Document URL |
 | `--socks5` | `-s` | `:1080` | SOCKS5 listen address |
 | `--http-proxy` | | | Also serve an HTTP proxy (CONNECT + plain requests) on this address |
+| `--outbound-proxy` | | | Client: send the carriers' HTTP/HTTPS and websocket connections through this HTTP proxy (`http://user:pass@10.0.0.1:3128`); raw TCP carriers use CONNECT. A filtered network such as a school's |
+| `--outbound-ca` | | | Client: comma-separated PEM files with extra root certificates to trust (`--outbound-ca=school.pem`), e.g. the network's filtering root |
 | `--local-ip` | `-l` | (auto) | Egress IP for l3 SNAT / RST filter |
 | `--debug` | `-d`, `-dd`, `-ddd` | `0` | `1`: one line per packet; `2`: plus operational logs; `3`: plus hexdumps |
 | `--sensitive` | | `false` | Also log key material and, with `-ddd`, plaintext frames (cookie jars, tokens) |

@@ -21,6 +21,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/p1neappleXpress/OpenFlux/netbind"
+	"github.com/p1neappleXpress/OpenFlux/outbound"
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
@@ -203,12 +204,12 @@ func (w *avitoWS) dial() (*websocket.Conn, error) {
 	header.Set("Origin", baseURL)
 	header.Set("Cookie", w.cookies)
 
-	dialer := websocket.Dialer{
+	dialer := outbound.TuneWS(&websocket.Dialer{
 		NetDialContext:   netbind.DialContext,
 		HandshakeTimeout: w.config.WSHandshakeTimeout,
 		ReadBufferSize:   w.config.ReadBufferSize,
 		WriteBufferSize:  w.config.WriteBufferSize,
-	}
+	})
 	conn, _, err := dialer.DialContext(w.ctx, wsURL, header)
 	if err != nil {
 		return nil, fmt.Errorf("dial: %w", err)

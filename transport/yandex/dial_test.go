@@ -5,6 +5,8 @@ import (
 	"net"
 	"strings"
 	"testing"
+
+	"github.com/p1neappleXpress/OpenFlux/outbound"
 )
 
 func stubLookup(t *testing.T, addrs ...string) {
@@ -111,5 +113,21 @@ func TestCarrierTransportDialsIPv4First(t *testing.T) {
 	tr := carrierTransport("")
 	if tr.DialContext == nil {
 		t.Fatal("carrier transport has no DialContext")
+	}
+}
+
+// A filtered network's profile must reach the carriers' transports: this is
+// the one place the yandex clients are built from.
+func TestCarrierTransportFollowsOutboundProfile(t *testing.T) {
+	if err := outbound.Set("http://10.0.0.1:3128", nil); err != nil {
+		t.Fatal(err)
+	}
+	defer outbound.Clear()
+	tr := carrierTransport("")
+	if tr.Proxy == nil {
+		t.Fatal("carrier transport has no proxy under an outbound profile")
+	}
+	if got := outbound.Proxy(); got != "http://10.0.0.1:3128" {
+		t.Fatalf("profile %q", got)
 	}
 }

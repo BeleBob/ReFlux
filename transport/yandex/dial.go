@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/p1neappleXpress/OpenFlux/netbind"
+	"github.com/p1neappleXpress/OpenFlux/outbound"
 )
 
 // The tunnel itself is IPv4: the L3 exit's raw sockets, the client's gVisor
@@ -91,7 +92,7 @@ func carrierTransport(bind string) *http.Transport {
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
 		t := dt.Clone()
 		t.DialContext = dialIPv4FirstOn(bind)
-		return t
+		return outbound.TuneHTTP(t)
 	}
-	return &http.Transport{DialContext: dialIPv4FirstOn(bind), ForceAttemptHTTP2: true}
+	return outbound.TuneHTTP(&http.Transport{DialContext: dialIPv4FirstOn(bind), ForceAttemptHTTP2: true})
 }

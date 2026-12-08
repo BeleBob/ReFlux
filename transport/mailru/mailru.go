@@ -25,6 +25,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/p1neappleXpress/OpenFlux/netbind"
+	"github.com/p1neappleXpress/OpenFlux/outbound"
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
@@ -551,7 +552,7 @@ func (t *MailruDocsTransport) connect(attempt int, replace *DocSession) {
 			return
 		}
 
-		dialer := websocket.Dialer{
+		dialer := outbound.TuneWS(&websocket.Dialer{
 			// Mail.ru's nginx answers 409 Conflict to an upgrade that does
 			// not offer permessage-deflate. gorilla/websocket only sends the
 			// Sec-WebSocket-Extensions header when compression is enabled, so
@@ -563,7 +564,7 @@ func (t *MailruDocsTransport) connect(attempt int, replace *DocSession) {
 				Timeout:   10 * time.Second,
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
-		}
+		})
 		headers := http.Header{}
 		headers.Set("User-Agent", mailruUserAgent)
 		// Some Mail.ru edge nodes still answer 409 to the upgrade when the
