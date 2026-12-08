@@ -56,6 +56,23 @@ type Client struct {
 	// hexdumps. It belongs to the client so that it survives apply and
 	// update, which rewrite node.conf.
 	Debug int `json:"debug,omitempty"`
+	// ConfigEpoch and ConfigSeq are the version of the client's config
+	// offer (offer.go): seq grows with the content and epoch with a restore
+	// of the data directory, so neither a clock set back nor an older
+	// backup can leave a client with a version it will not go above.
+	// Clients added before the pair have both zero.
+	ConfigEpoch uint32 `json:"config_epoch"`
+	ConfigSeq   uint64 `json:"config_seq"`
+	// ChannelID names the channel in its board records (board.go): part of
+	// the AEAD and of the server's signature, so a record cannot be moved to
+	// another client's board, and made once for the client.
+	ChannelID string `json:"channel_id,omitempty"`
+	// Boards are the whiteboards (their hashes) the channel's record is left
+	// on: places the app can read without a Session.
+	Boards []string `json:"boards,omitempty"`
+	// BoardUp is the board the device writes its reports to (a second
+	// whiteboard): the app's help reaches the server without a Session.
+	BoardUp string `json:"board_up,omitempty"`
 }
 
 // TGAccount is a Telegram account a client is linked to.

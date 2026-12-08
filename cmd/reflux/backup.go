@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -274,6 +275,72 @@ func extractBackup(archive, dir string) error {
 	}
 }
 
+// clientEpochs reads the offer epoch of every client.json that parses. It
+// is taken before a restore replaces the files: the restored ones may be
+// older, and a client that saw a newer version would ignore their offers.
+// A client.json that does not parse costs its epoch, not the restore.
+func (s Store) clientEpochs() map[string]uint32 {
+	entries, err := os.ReadDir(filepath.Join(s.Root, "clients"))
+	if err != nil {
+		return nil
+	}
+	out := make(map[string]uint32, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		c, err := s.Get(e.Name())
+		if err != nil {
+			continue
+		}
+		out[c.Name] = c.ConfigEpoch
+	}
+	return out
+}
+
+// nextEpoch puts a restored client's epoch above both what the state before
+// the restore had and what the backup holds, so the offer version keeps
+// growing whatever pair the two carry. The cap keeps the number
+// control.ConfigOffer carries positive: at the top the pair stops moving,
+// which no real server reaches.
+func nextEpoch(have, backup uint32) uint32 {
+	if have < backup {
+		have = backup
+	}
+	if have < math.MaxInt32 {
+		return have + 1
+	}
+	return have
+}
+
+// bumpOfferEpochs raises every restored client's epoch, and starts its seq
+// at 1 again: the offer files the backup brought back hold older versions,
+// and a client must take the pair that follows a restore as newer.
+func (s Store) bumpOfferEpochs(before map[string]uint32) error {
+	entries, err := os.ReadDir(filepath.Join(s.Root, "clients"))
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		// A client.json the backup brought back damaged keeps its epoch and
+		// does not fail the restore: the data is already swapped in, and the
+		// state before it is in the backup restore makes first.
+		c, err := s.Get(e.Name())
+		if err != nil {
+			continue
+		}
+		c.ConfigEpoch = nextEpoch(before[c.Name], c.ConfigEpoch)
+		c.ConfigSeq = 1
+		if err := s.Save(c); err != nil {
+			return fmt.Errorf("%s: %w", c.Name, err)
+		}
+	}
+	return nil
+}
+
 // restoreBackup replaces the data directory's contents with an archive's.
 // What backups leave out (locks, logs, the panel's history and sign-ins)
 // stays; the directory itself stays too, so the lock held by this command
@@ -290,6 +357,7 @@ func (s Store) restoreBackup(archive string) error {
 	if fi, err := os.Stat(filepath.Join(tmp, "clients")); err != nil || !fi.IsDir() {
 		return fmt.Errorf("%s: not a ReFlux backup (no clients directory)", archive)
 	}
+	epochs := s.clientEpochs()
 	old, err := os.ReadDir(s.Root)
 	if err != nil {
 		return err
@@ -315,7 +383,7 @@ func (s Store) restoreBackup(archive string) error {
 			return err
 		}
 	}
-	return nil
+	return s.bumpOfferEpochs(epochs)
 }
 
 // ---- commands ----
