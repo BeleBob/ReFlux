@@ -234,6 +234,8 @@ func (b *bot) button(action, arg string) (screen, string) {
 	case "qr":
 		b.show(arg)
 		return screen{}, b.tr("ui.sent")
+	case "binv":
+		return b.sendInvite(arg)
 	case "lg":
 		if _, err := b.t.Send(b.chat, b.logs(arg)); err != nil {
 			log.Printf("bot: logs: %v", err)
@@ -491,6 +493,36 @@ func (b *bot) home() screen {
 	return screen{t.String(), kb}
 }
 
+// sendInvite sends the channel's invite to the owner's chat: the link (which
+// a person can forward) and the same link as a QR the app reads from the
+// screen. Nothing touches the disk.
+func (b *bot) sendInvite(name string) (screen, string) {
+	c, err := b.s.Get(name)
+	if err != nil {
+		return b.failed(err, b.btn("b.clients", "cls")), ""
+	}
+	if len(c.Boards) == 0 {
+		return screen{
+			b.tr("ui.invite.noboard", html.EscapeString(c.Name)),
+			keyboard{{b.btn("b.clients", "cls"), b.btn("b.qr", "qr:"+c.Name)}},
+		}, ""
+	}
+	link, err := inviteLink(b.s, c)
+	if err != nil {
+		return b.failed(err, b.btn("b.clients", "cls")), ""
+	}
+	if _, err := b.t.Send(b.chat, b.tr("ui.invite.text", html.EscapeString(c.Name), html.EscapeString(link))); err != nil {
+		log.Printf("bot: invite: %v", err)
+		return b.failed(err, b.btn("b.clients", "cls")), ""
+	}
+	if png, err := share.PNG(link, 512); err == nil {
+		if _, err := b.t.SendPhoto(b.chat, png, b.tr("ui.invite.qr", html.EscapeString(c.Name))); err != nil {
+			log.Printf("bot: invite qr: %v", err)
+		}
+	}
+	return screen{}, b.tr("ui.sent")
+}
+
 func (b *bot) clientScreen(name string) screen {
 	c, err := b.s.Get(name)
 	if err != nil {
@@ -531,6 +563,9 @@ func (b *bot) clientScreen(name string) screen {
 		tg = html.EscapeString(c.Telegram.String())
 	}
 	t.WriteString(b.tr("ui.client.telegram", tg) + "\n")
+	if len(c.Boards) > 0 {
+		t.WriteString(b.tr("ui.client.board", html.EscapeString(shortHash(c.Boards[0]))) + "\n")
+	}
 	t.WriteString(b.tr("ui.client.created", c.Created.Local().Format(time.DateOnly)))
 	toggle := b.btn("b.pause", "pa:"+c.Name)
 	if c.Paused {
@@ -539,6 +574,7 @@ func (b *bot) clientScreen(name string) screen {
 	return screen{t.String(), keyboard{
 		{b.btn("b.qr", "qr:"+c.Name), toggle},
 		{b.btn("b.access", "acc:"+c.Name), b.btn("b.telegram", "tg:"+c.Name)},
+		{b.btn("b.board.invite", "binv:"+c.Name, len(c.Boards))},
 		{b.btn("b.docs", "dc:"+c.Name, len(c.Docs()))},
 		{b.btn("b.rename", "ren:"+c.Name), b.btn("b.logs", "lg:"+c.Name)},
 		{b.btn("b.restartnode", "rsn:"+c.Name), b.btn("b.revoke", "rv:"+c.Name)},

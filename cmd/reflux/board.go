@@ -237,6 +237,36 @@ func printBoardReport(s Store, c Client, stdout io.Writer) error {
 	return nil
 }
 
+// inviteLink is the channel's invite: the CLI prints it, the bot sends it.
+// It carries the board, the channel, the server's key and the channel secret,
+// which is what makes a new device able to read the record at all.
+func inviteLink(s Store, c Client) (string, error) {
+	if len(c.Boards) == 0 {
+		return "", fmt.Errorf("%s has no board: add one with reflux board add %s <hash>", c.Name, c.Name)
+	}
+	pub, err := s.SigningPublicKey()
+	if err != nil {
+		return "", err
+	}
+	c, _, err = ensureChannelID(s, c)
+	if err != nil {
+		return "", err
+	}
+	secret, err := s.Key(c.Name)
+	if err != nil {
+		return "", err
+	}
+	return share.MakeInviteLink(share.Invite{
+		V:       1,
+		Board:   c.Boards[0],
+		Channel: c.ChannelID,
+		Public:  base64.StdEncoding.EncodeToString(pub),
+		Name:    c.Name,
+		Secret:  secret,
+		Up:      c.BoardUp,
+	})
+}
+
 func shortHash(hash string) string {
 	if len(hash) <= 8 {
 		return hash
@@ -413,27 +443,7 @@ func cmdBoard(s Store, args []string, stdout io.Writer) error {
 		if len(c.Boards) == 0 {
 			return fmt.Errorf("%s has no board: add one with reflux board add %s <hash>", c.Name, c.Name)
 		}
-		pub, err := s.SigningPublicKey()
-		if err != nil {
-			return err
-		}
-		c, _, err = ensureChannelID(s, c)
-		if err != nil {
-			return err
-		}
-		secret, err := s.Key(c.Name)
-		if err != nil {
-			return err
-		}
-		link, err := share.MakeInviteLink(share.Invite{
-			V:       1,
-			Board:   c.Boards[0],
-			Channel: c.ChannelID,
-			Public:  base64.StdEncoding.EncodeToString(pub),
-			Name:    c.Name,
-			Secret:  secret,
-			Up:      c.BoardUp,
-		})
+		link, err := inviteLink(s, c)
 		if err != nil {
 			return err
 		}
