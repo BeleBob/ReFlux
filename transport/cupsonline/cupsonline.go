@@ -22,6 +22,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/p1neappleXpress/OpenFlux/netbind"
+	"github.com/p1neappleXpress/OpenFlux/outbound"
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
@@ -847,12 +848,12 @@ func (w *cupsWS) connectAndServe() error {
 	if w.framed {
 		dial = dialLane(dial)
 	}
-	dialer := websocket.Dialer{
+	dialer := outbound.TuneWS(&websocket.Dialer{
 		NetDialContext:   dial,
 		HandshakeTimeout: w.config.WSHandshakeTimeout,
 		ReadBufferSize:   w.config.ReadBufferSize,
 		WriteBufferSize:  w.config.WriteBufferSize,
-	}
+	})
 	conn, _, err := dialer.DialContext(w.ctx, wsURL, header)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)

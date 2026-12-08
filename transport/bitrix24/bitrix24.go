@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/p1neappleXpress/OpenFlux/netbind"
+	"github.com/p1neappleXpress/OpenFlux/outbound"
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
@@ -81,11 +82,11 @@ func (t *Bitrix24Transport) Start() error {
 
 	t.client = &http.Client{
 		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
+		Transport: outbound.TuneHTTP(&http.Transport{
 			DialContext:         netbind.DialerFor(t.BaseTransport.GetConfig().Network, 30*time.Second).DialContext,
 			MaxIdleConnsPerHost: numWriters + 2,
 			IdleConnTimeout:    90 * time.Second,
-		},
+		}),
 	}
 
 	t.recvCh = make(chan []byte, recvQueue)

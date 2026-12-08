@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/p1neappleXpress/OpenFlux/netbind"
+	"github.com/p1neappleXpress/OpenFlux/outbound"
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
 
@@ -300,7 +300,7 @@ func (t *DirectTransport) dialLoop() {
 		attempt++
 		utils.Debugf("[DIRECT] dialLoop: attempt #%d dialing %s (timeout=%v)",
 			attempt, t.config.DialAddr, t.config.HandshakeTimeout)
-		d := netbind.DialerFor(t.GetConfig().Network, t.config.HandshakeTimeout)
+		d := outbound.NewDialer(t.GetConfig().Network, t.config.HandshakeTimeout)
 		start := time.Now()
 		conn, err := d.Dial("tcp", t.config.DialAddr)
 		elapsed := time.Since(start)

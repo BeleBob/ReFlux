@@ -21,6 +21,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/p1neappleXpress/OpenFlux/outbound"
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
@@ -181,15 +182,16 @@ func authorizeWithJar(docURL string, jar http.CookieJar) (*volgaAuth, error) {
 	if jar == nil {
 		jar, _ = cookiejar.New(nil)
 	}
+	tr := outbound.TuneHTTP(&http.Transport{
+		DialContext:         dialIPv4First,
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 100,
+		IdleConnTimeout:     90 * time.Second,
+	})
 	session := &http.Client{
-		Jar: jar,
-		Transport: &http.Transport{
-			DialContext:         dialIPv4First,
-			MaxIdleConns:        100,
-			MaxIdleConnsPerHost: 100,
-			IdleConnTimeout:     90 * time.Second,
-		},
-		Timeout: 30 * time.Second,
+		Jar:       jar,
+		Transport: tr,
+		Timeout:   30 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -556,14 +558,14 @@ type relayClient struct {
 var errAuthRejected = errors.New("relay: authorization rejected")
 
 func newRelayClient(auth *atomic.Pointer[volgaAuth], cfg VolgaConfig, stats *VolgaStats) *relayClient {
-	tr := &http.Transport{
+	tr := outbound.TuneHTTP(&http.Transport{
 		DialContext:         dialIPv4FirstOn(cfg.Network),
 		MaxIdleConns:        cfg.MaxIdleConns,
 		MaxIdleConnsPerHost: cfg.MaxIdleConnsPerHost,
 		IdleConnTimeout:     cfg.IdleConnTimeout,
 		DisableCompression:  true,
 		ForceAttemptHTTP2:   true,
-	}
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -1025,12 +1027,12 @@ func (w *wsListener) connect() error {
 	}
 	header.Set("Cookie", strings.Join(cookieParts, "; "))
 
-	dialer := websocket.Dialer{
+	dialer := outbound.TuneWS(&websocket.Dialer{
 		NetDialContext:   dialIPv4FirstOn(w.config.Network),
 		HandshakeTimeout: w.config.WSHandshakeTimeout,
 		ReadBufferSize:   w.config.WSReadBufferSize,
 		WriteBufferSize:  w.config.WSWriteBufferSize,
-	}
+	})
 
 	conn, _, err := dialer.Dial(wsURL, header)
 	if err != nil {

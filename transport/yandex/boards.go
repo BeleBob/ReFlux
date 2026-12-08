@@ -19,6 +19,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/p1neappleXpress/OpenFlux/outbound"
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
@@ -503,10 +504,10 @@ func (t *BoardsTransport) connectAndServe(info boardsInfo) error {
 	}
 	header.Set("Cookie", strings.Join(cookieParts, "; "))
 
-	dialer := websocket.Dialer{
+	dialer := outbound.TuneWS(&websocket.Dialer{
 		HandshakeTimeout: 15 * time.Second,
 		NetDialContext: dialIPv4FirstOn(t.network()),
-	}
+	})
 	utils.Debugf("[BOARDS] dial %s", wsURL)
 	conn, resp, err := dialer.Dial(wsURL, header)
 	if err != nil {
