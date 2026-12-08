@@ -56,6 +56,13 @@ type Client struct {
 	// hexdumps. It belongs to the client so that it survives apply and
 	// update, which rewrite node.conf.
 	Debug int `json:"debug,omitempty"`
+	// ConfigEpoch and ConfigSeq are the version of the client's config
+	// offer (offer.go): seq grows with the content and epoch with a restore
+	// of the data directory, so neither a clock set back nor an older
+	// backup can leave a client with a version it will not go above.
+	// Clients added before the pair have both zero.
+	ConfigEpoch uint32 `json:"config_epoch"`
+	ConfigSeq   uint64 `json:"config_seq"`
 }
 
 // TGAccount is a Telegram account a client is linked to.
