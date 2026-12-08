@@ -36,6 +36,12 @@ func (b Whiteboard) Write(raw []byte) error {
 	return err
 }
 
+// ReadObjects is the raw snapshot: every object on the board, for a reader
+// that sorts them itself (reports carry no version of the channel's config).
+func (b Whiteboard) ReadObjects() ([][]byte, error) {
+	return yandex.ReadBoardObjects(b.Hash, b.timeout())
+}
+
 // Read returns the newest record on the board that opens with keys and is
 // above (minEpoch, minSeq). ok is false when the board holds no record for
 // this channel - which is not an error: a board that was never written to

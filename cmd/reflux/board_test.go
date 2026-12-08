@@ -240,6 +240,10 @@ func TestBoardInviteLink(t *testing.T) {
 	if err != nil || !bytes.Equal(decoded, pub) {
 		t.Fatalf("invite key: %v", err)
 	}
+	if inv.Up != "" {
+		t.Fatalf("the invite carries an up board the client has not set: %q", inv.Up)
+	}
+
 	// A client without a board cannot make one.
 	other, err := s.Get(c.Name)
 	if err != nil {
@@ -251,6 +255,29 @@ func TestBoardInviteLink(t *testing.T) {
 	}
 	if err := cmdBoard(s, []string{"invite", c.Name}, &out); err == nil {
 		t.Fatal("an invite was made with no board")
+	}
+}
+
+// The payload tells the app where to write its reports, so a device learns
+// the up board with its config, without a second link.
+func TestBoardPayloadCarriesTheUpBoard(t *testing.T) {
+	s, c := testChannel(t)
+	c.BoardUp = "14997450f17b3e7d646b296a0c8e8963"
+	if err := s.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	c, _ = s.Get(c.Name)
+	secret, _ := s.Key(c.Name)
+	payload, err := boardPayload(c, secret, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg boardConfig
+	if err := json.Unmarshal(payload, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BoardUp != c.BoardUp {
+		t.Fatalf("board_up %q", cfg.BoardUp)
 	}
 }
 
