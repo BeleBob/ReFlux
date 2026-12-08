@@ -21,6 +21,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 # check-docs opens mail.ru documents with the core's transport.
+COPY outbound ./outbound
 COPY transport ./transport
 COPY utils ./utils
 COPY netbind ./netbind
