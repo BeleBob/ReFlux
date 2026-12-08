@@ -1,17 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/p1neappleXpress/OpenFlux/share"
 	"github.com/p1neappleXpress/OpenFlux/transport/bulletin"
+	"github.com/p1neappleXpress/OpenFlux/transport/yandex"
 )
 
 // The board: a place outside the Session where the app can read its channel
@@ -106,7 +109,41 @@ func ensureChannelID(s Store, c Client) (Client, [16]byte, error) {
 // ConfigOffer keeps working without it.
 func publishBoard(s Store, c Client, now time.Time) (int, error) {
 	return publishBoardWith(s, c, now, func(hash string, raw []byte) error {
-		return bulletin.Whiteboard{Hash: hash, Timeout: 30 * time.Second}.Write(raw)
+		secret, err := s.Key(c.Name)
+		if err != nil {
+			return err
+		}
+		pub, err := s.SigningPublicKey()
+		if err != nil {
+			return err
+		}
+		rawID, err := hex.DecodeString(c.ChannelID)
+		if err != nil || len(rawID) != 16 {
+			return fmt.Errorf("%s: no channel id", c.Name)
+		}
+		var id [16]byte
+		copy(id[:], rawID)
+		w, err := yandex.OpenBoardWriter(hash, 30*time.Second)
+		if err != nil {
+			return err
+		}
+		defer w.Close()
+		// An older config record of this channel goes first: one record per
+		// channel keeps the board small and the reader unambiguous.
+		if _, err := w.Prune(func(value []byte) bool {
+			if !bytes.HasPrefix(value, []byte(bulletin.Magic)) {
+				return false
+			}
+			rec, err := bulletin.Open(value, bulletin.Keys{ChannelID: id, Secrets: []string{secret}, ServerPub: pub}, 0, 0, time.Now())
+			if err != nil || rec.Kind != bulletin.KindConfig {
+				return false
+			}
+			return rec.Epoch < c.ConfigEpoch || (rec.Epoch == c.ConfigEpoch && rec.Seq < c.ConfigSeq)
+		}); err != nil {
+			return err
+		}
+		_, err = w.Write(raw, 30*time.Second)
+		return err
 	})
 }
 
@@ -343,6 +380,17 @@ func cmdBoard(s Store, args []string, stdout io.Writer) error {
 		})
 		if err != nil {
 			return err
+		}
+		if len(args) > 3 && args[2] == "--png" {
+			png, err := share.PNG(link, 640)
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(args[3], png, 0o600); err != nil {
+				return err
+			}
+			fmt.Fprintf(stdout, "%s: the invite is in %s (scan it or pick it as a photo)\n", c.Name, args[3])
+			return nil
 		}
 		fmt.Fprintln(stdout, link)
 		return nil
