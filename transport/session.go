@@ -219,6 +219,23 @@ func (s *Session) SetAlternateContexts(contexts []string) {
 	}
 }
 
+// SetAlternateSecrets gives every carrier the secret a rotation replaced:
+// packets under it still open, while answers keep the current secret once the
+// peer has been heard on it (see EncryptedTransport.SetAlternateSecrets).
+func (s *Session) SetAlternateSecrets(secrets []string) {
+	s.mu.Lock()
+	links := make([]*transportLink, 0, len(s.links))
+	for _, l := range s.links {
+		links = append(links, l)
+	}
+	s.mu.Unlock()
+	for _, l := range links {
+		if err := l.encrypted.SetAlternateSecrets(secrets); err != nil {
+			utils.Debugf("[CRYPTO] previous secret for %q: %v", l.name, err)
+		}
+	}
+}
+
 // newLink builds a carrier's pipelines: the Session's
 // batched(encrypted(session side)) and, with classic mode on, the classic
 // encrypted(codec(classic side)) sharing its keys.
