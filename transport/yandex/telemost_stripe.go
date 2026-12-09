@@ -251,6 +251,9 @@ type stripeLane struct {
 	shutdown bool // shutdownAllVideo last requested
 	lastReq  int
 	lastAt   time.Time
+	// lastRevive is when the lane was last joined again because its target
+	// streamed but its media did not arrive (telemost_stall.go).
+	lastRevive time.Time
 }
 
 type slotsView struct {
@@ -369,6 +372,10 @@ func (g *TelemostGroup) recompute() {
 	for i, l := range lanes {
 		l.setStripeTarget(targets[i])
 	}
+	// A lane whose watched peer streams but whose media does not arrive:
+	// the SFU stopped forwarding to its subscription; a fresh participant
+	// gets a fresh place in the peer's slots.
+	g.reviveStalled(lanes, seen)
 	// A lane that has watched its peer for a while and got nothing: the peer
 	// is most likely the ghost of a participant that left without a word
 	// (the SFU keeps those listed for a minute). Put it aside and let the
