@@ -45,19 +45,28 @@ func (g *TelemostGroup) reviveStalled(lanes []*TelemostTransport, seen map[strin
 		if target == "" || l.receiving() {
 			continue
 		}
+		// Only our own transports publish filler many times a second; a
+		// real participant's camera can be quiet for seconds without the
+		// SFU being at fault.
 		p, ok := seen[target]
-		if !ok || !p.streaming || p.gone {
+		if !ok || !p.streaming || p.gone || !p.tagged {
 			continue
 		}
 		if time.Since(at) < laneStallAfter {
 			continue
 		}
-		ln.mu.Lock()
-		recent := time.Since(ln.lastRevive) < laneStallCooldown
+		// The cooldown is per lane index, not per lane object: a rejoin
+		// replaces the lane with a fresh one (a new participant), and the
+		// fresh lane must not revive again right after its own 9 s.
+		g.stallMu.Lock()
+		recent := time.Since(g.revived[l.lane.index]) < laneStallCooldown
 		if !recent {
-			ln.lastRevive = time.Now()
+			if g.revived == nil {
+				g.revived = map[int]time.Time{}
+			}
+			g.revived[l.lane.index] = time.Now()
 		}
-		ln.mu.Unlock()
+		g.stallMu.Unlock()
 		if recent {
 			continue
 		}

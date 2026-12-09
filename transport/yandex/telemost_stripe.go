@@ -59,6 +59,8 @@ type TelemostGroup struct {
 	growing  atomic.Bool
 	silent   map[string]time.Time // peers a lane watched and got nothing from
 	idlePark time.Duration        // SetIdlePark; 0 falls back to TELEMOST_IDLE_PARK_SEC
+	stallMu  sync.Mutex
+	revived  map[int]time.Time // per lane index: when it last joined again (telemost_stall.go)
 
 	id    string // this run of the group, in every lane's tag
 	start int64  // when it started (unix ms), to tell the newest run
@@ -251,9 +253,6 @@ type stripeLane struct {
 	shutdown bool // shutdownAllVideo last requested
 	lastReq  int
 	lastAt   time.Time
-	// lastRevive is when the lane was last joined again because its target
-	// streamed but its media did not arrive (telemost_stall.go).
-	lastRevive time.Time
 }
 
 type slotsView struct {
