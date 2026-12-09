@@ -102,6 +102,27 @@ func (f *fakeTelemost) drop(p string) {
 	}
 }
 
+// describe sends the fake SFU's description of one peer to every connected
+// participant: a lane of the other role, tagged the way the transport tags
+// its own participants, publishing video.
+func (f *fakeTelemost) describe(name string, sendVideo bool) {
+	msg := map[string]interface{}{"updateDescription": map[string]interface{}{
+		"id":        "peer-1",
+		"meta":      map[string]interface{}{"name": name, "description": ""},
+		"sendVideo": sendVideo,
+	}}
+	b, _ := json.Marshal(msg)
+	f.mu.Lock()
+	conns := make([]*websocket.Conn, 0, len(f.conns))
+	for _, c := range f.conns {
+		conns = append(conns, c)
+	}
+	f.mu.Unlock()
+	for _, c := range conns {
+		_ = c.WriteMessage(websocket.TextMessage, b)
+	}
+}
+
 func (f *fakeTelemost) helloList() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
