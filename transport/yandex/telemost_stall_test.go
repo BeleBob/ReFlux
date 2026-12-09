@@ -14,11 +14,9 @@ import (
 // VPS: the subscription was set, the peer published, nothing arrived).
 func TestTelemostStalledLaneRejoins(t *testing.T) {
 	f := newFakeTelemost(t)
-	oldAfter, oldCooldown := laneStallAfter, laneStallCooldown
-	laneStallAfter, laneStallCooldown = 100*time.Millisecond, time.Hour
-	t.Cleanup(func() { laneStallAfter, laneStallCooldown = oldAfter, oldCooldown })
 
 	g := NewTelemostGroup("", "https://telemost.yandex.ru/j/1", 2, false, transport.DefaultConfig())
+	g.SetStall(100*time.Millisecond, time.Hour)
 	swaps := make(chan transport.Transport, 4)
 	g.SetSwapHook(func(idx int, l transport.Transport) { swaps <- l })
 	for _, l := range g.Lanes() {

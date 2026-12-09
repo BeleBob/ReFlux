@@ -31,7 +31,8 @@ import (
 // is also a transport.LaneSource, so the stripe can grow it later.
 func NewTelemostGroup(cookies, conferenceURL string, n int, isExitNode bool, config transport.TransportConfig) *TelemostGroup {
 	g := &TelemostGroup{cookies: cookies, url: conferenceURL, isExit: isExitNode, config: config,
-		id: uuid.New().String()[:8], start: time.Now().UnixMilli()}
+		id: uuid.New().String()[:8], start: time.Now().UnixMilli(),
+		stallAfter: laneStallAfter, stallCooldown: laneStallCooldown}
 	for i := 0; i < n; i++ {
 		g.newLane()
 	}
@@ -52,13 +53,17 @@ type TelemostGroup struct {
 	isExit       bool
 	config       transport.TransportConfig
 
-	mu       sync.Mutex
-	lanes    []*TelemostTransport
-	grow     func()
-	swap     func(int, transport.Transport) // SetSwapHook
-	growing  atomic.Bool
-	silent   map[string]time.Time // peers a lane watched and got nothing from
-	idlePark time.Duration        // SetIdlePark; 0 falls back to TELEMOST_IDLE_PARK_SEC
+	mu            sync.Mutex
+	lanes         []*TelemostTransport
+	grow          func()
+	swap          func(int, transport.Transport) // SetSwapHook
+	growing       atomic.Bool
+	silent        map[string]time.Time // peers a lane watched and got nothing from
+	idlePark      time.Duration        // SetIdlePark; 0 falls back to TELEMOST_IDLE_PARK_SEC
+	stallMu       sync.Mutex
+	revived       map[int]time.Time // per lane index: when it last joined again (telemost_stall.go)
+	stallAfter    time.Duration     // SetStall; 0 when the watchdog is off
+	stallCooldown time.Duration
 
 	id    string // this run of the group, in every lane's tag
 	start int64  // when it started (unix ms), to tell the newest run
@@ -251,9 +256,6 @@ type stripeLane struct {
 	shutdown bool // shutdownAllVideo last requested
 	lastReq  int
 	lastAt   time.Time
-	// lastRevive is when the lane was last joined again because its target
-	// streamed but its media did not arrive (telemost_stall.go).
-	lastRevive time.Time
 }
 
 type slotsView struct {
