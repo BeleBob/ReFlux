@@ -3,12 +3,10 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"html"
 	"io"
 	"log"
-	"os"
 	"strings"
 	"time"
 
@@ -16,8 +14,10 @@ import (
 )
 
 // The bot's side of the document checks (doccheck.go): the automatic check
-// in its minute loop, the owner's news about it, the client's new link, and
-// the documents screen with the dead list and its "check again" buttons.
+// in its minute loop, the owner's news about it, and the documents screen
+// with the dead list and its "check again" buttons. The client bot stays out
+// of it: an app takes a new link over the channel by itself (ConfigOffer), and
+// its person is not told that the link changed.
 
 // docsTick runs the automatic document check when it is due, and checks
 // at once the documents their nodes have lost (docwatch.go). It takes the
@@ -93,31 +93,8 @@ func (b *bot) docsTick(now time.Time) {
 	if err := b.s.logEvents(evs); err != nil {
 		log.Printf("bot: event log: %v", err)
 	}
-	cb := b.clientBot
 	b.mu.Unlock()
 	b.deliver(news)
-	if cb == nil {
-		return
-	}
-	for _, ch := range changes {
-		if ch.New == nil || ch.Err != nil {
-			continue
-		}
-		msg := "cb.doc.replaced"
-		switch {
-		case ch.Cups && ch.Doc.URL != "":
-			// New rooms reach the app over mail.ru (the ConfigOffer), and
-			// the old link still works there.
-			continue
-		case ch.Cups:
-			msg = "cb.doc.cups"
-		case ch.Backup:
-			msg = "cb.doc.backup"
-		}
-		if c, err := b.s.Get(ch.Client); err == nil {
-			cb.docReplaced(c, msg)
-		}
-	}
 }
 
 // docChangeMessage tells the owner what happened to one dead document.
@@ -273,24 +250,4 @@ func (b *bot) poolPress(action, arg string) screen {
 	sc := b.poolScreen()
 	sc.text = note + "\n\n" + sc.text
 	return sc
-}
-
-// docReplaced tells a client its document was replaced and sends the new
-// link. Like broadcast, it does not take cb.mu (the owner bot calls it).
-func (cb *clientBot) docReplaced(c Client, msg string) {
-	if c.Telegram == nil || !c.Active(time.Now()) {
-		return
-	}
-	var st clientBotState
-	if b, err := os.ReadFile(cb.s.clientBotStatePath()); err == nil {
-		json.Unmarshal(b, &st)
-	}
-	l := langOf(st.Lang[c.Telegram.ID])
-	if _, err := cb.t.Send(c.Telegram.ID, tr(l, msg, html.EscapeString(c.Name))); err != nil {
-		log.Printf("client bot: new document for %s: %v", c.Name, err)
-		return
-	}
-	if err := cb.sendAccess(c.Telegram.ID, c, l); err != nil {
-		log.Printf("client bot: new link for %s: %v", c.Name, err)
-	}
 }

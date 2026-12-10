@@ -135,7 +135,9 @@ Android (OpenFluxAndroid, отдельный репозиторий, форк п
   documents (`reflux-egress check-docs`, links on stdin, mail.ru only via
   `mailru.CheckDocument`); `docDeadAfter` dead answers in a row put one in
   the dead list of `docs-state.json` and give its client a free pool
-  document (the client bot sends the new link). Documents leaving a client
+  document; the client bot sends nothing then — an app takes the new link
+  over the channel (ConfigOffer) by itself, and a person who needs it asks
+  for their link. Documents leaving a client
   (`TakeDoc`, revoke) sit in quarantine for `docQuarantine` (1 day), then
   are free; `reflux pool recheck` / the bot's 🔄 bring dead ones back.
   The same check gives every active client with one document a backup
