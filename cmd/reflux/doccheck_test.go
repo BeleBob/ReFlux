@@ -228,8 +228,8 @@ func TestBotPoolScreen(t *testing.T) {
 	for _, m := range f.to(101) {
 		toClient = append(toClient, m.Text)
 	}
-	if all := strings.Join(toClient, "\n"); !strings.Contains(all, "с ещё одним документом") || !strings.Contains(all, "старая больше не работает") || f.photoCount() < 2 {
-		t.Errorf("client not given the new links: %q", toClient)
+	if len(toClient) != 0 || f.photoCount() != 0 {
+		t.Errorf("the client bot told the person about the changed link: %q", toClient)
 	}
 	sc := owner.poolScreen()
 	kb, _ := json.Marshal(sc.kb)

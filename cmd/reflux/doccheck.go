@@ -16,7 +16,9 @@ import (
 // the pool's free ones (reflux-egress check-docs). A document that fails
 // docDeadAfter checks in a row goes to the dead list (docstate.go); its
 // client gets a free pool document in its place, the node restarts, and
-// the client bot sends the new link. Only an answer that the document or
+// the owner hears about it (the client bot sends nothing: an app takes a
+// new link over the channel by itself, and a person is only told when they
+// ask for their link). Only an answer that the document or
 // its owner's account is gone or blocked counts (mailru.CheckDocument): a
 // timeout or a refusal without a reason says nothing about the document.
 // A dead document is checked again every deadRecheckEvery and whenever the
