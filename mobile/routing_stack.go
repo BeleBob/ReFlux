@@ -131,7 +131,7 @@ func (l *localStack) handleTCP(r *tcp.ForwarderRequest) {
 			l.pr.router.MarkFailed(host)
 			l.pr.moveToTunnel(client, server, id.RemotePort, id.LocalPort, protoTCP)
 			utils.Debugf("[ROUTING] %s (%s) does not connect direct, now through the tunnel: %v", host, dest, err)
-		} else {
+		} else if utils.Throttled("routing.direct."+dest, time.Minute) {
 			utils.Debugf("[ROUTING] direct %s (%s): %v", host, dest, err)
 		}
 		r.Complete(true)

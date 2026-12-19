@@ -700,14 +700,43 @@ func (s *StripedTransport) watchLoop() {
 	}
 }
 
+// stripeFigures remembers the periodic figure lines a stripe printed last.
+// While the figures do not change nothing is repeated every 5 seconds: after
+// stripeIdleEvery the summary line alone is printed as a heartbeat. The
+// heartbeat also gives the doctor its live signal: a stripe that stops
+// printing altogether is dead even when its lanes still look connected.
+const stripeIdleEvery = time.Minute
+
+type stripeFigures struct {
+	per, sum string
+	at       time.Time
+}
+
+// next returns the lines to print for one sample: both on the first sample
+// or when either line changed, the summary alone as a heartbeat after
+// stripeIdleEvery, and nothing otherwise.
+func (s *stripeFigures) next(per, sum string, now time.Time) []string {
+	if s.at.IsZero() || per != s.per || sum != s.sum {
+		s.per, s.sum, s.at = per, sum, now
+		return []string{per, sum}
+	}
+	if now.Sub(s.at) >= stripeIdleEvery {
+		s.at = now
+		return []string{sum}
+	}
+	return nil
+}
+
 func (s *StripedTransport) statsLoop() {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
+	var shown stripeFigures
 	for {
+		var now time.Time
 		select {
 		case <-s.done:
 			return
-		case <-t.C:
+		case now = <-t.C:
 		}
 		up := 0
 		lanes, _ := s.snapshotLanes()
@@ -729,6 +758,11 @@ func (s *StripedTransport) statsLoop() {
 				s.allDeadSince = time.Time{}
 			}
 		}
+		ss := s.snd.snapshot()
+		s.noteDeliveryLoss(ss)
+		if utils.Level() < utils.LevelPackets {
+			continue
+		}
 		d, sk, late, buffered, gaps := s.ro.snapshot()
 		loss, _ := s.uplinkLoss()
 		s.watchMu.Lock()
@@ -737,8 +771,6 @@ func (s *StripedTransport) statsLoop() {
 			nw = -1
 		}
 		s.watchMu.Unlock()
-		ss := s.snd.snapshot()
-		s.noteDeliveryLoss(ss)
 		var per []string
 		for i := range lanes {
 			if i >= maxStripeLanes {
@@ -758,12 +790,15 @@ func (s *StripedTransport) statsLoop() {
 			}
 			per = append(per, fmt.Sprintf("%d:%s s%d/r%d loss%.0f%% pace%.0f%s%s", i, id, s.laneSent[i].Load(), s.laneRecv[i].Load(), ss.laneLoss[i]*100, ss.laneRate[i], win, dead))
 		}
-		utils.Packetf("[STRIPE] per-lane %s | arrival gaps 1:%d 2-3:%d 4-7:%d 8-15:%d 16-31:%d 32-63:%d 64-127:%d 128+:%d",
+		perLine := fmt.Sprintf("[STRIPE] per-lane %s | arrival gaps 1:%d 2-3:%d 4-7:%d 8-15:%d 16-31:%d 32-63:%d 64-127:%d 128+:%d",
 			strings.Join(per, " "), gaps[0], gaps[1], gaps[2], gaps[3], gaps[4], gaps[5], gaps[6], gaps[7])
-		utils.Packetf("[STRIPE] farWatches=%d lanes up=%d/%d | rx delivered=%d skipped=%d late=%d buffered=%d acks=%d | tx pieces=%d rtx=%d (rto %d) dups=%d gaveUp=%d inflight=%d queue=%dKB/%dms codelDrop=%d sendDropped=%d acks=%d srtt=%s rto=%s | uplinkLoss=%.1f%%",
+		sumLine := fmt.Sprintf("[STRIPE] farWatches=%d lanes up=%d/%d | rx delivered=%d skipped=%d late=%d buffered=%d acks=%d | tx pieces=%d rtx=%d (rto %d) dups=%d gaveUp=%d inflight=%d queue=%dKB/%dms codelDrop=%d sendDropped=%d acks=%d srtt=%s rto=%s | uplinkLoss=%.1f%%",
 			nw, up, len(lanes), d, sk, late, buffered, s.ackSent.Load(),
 			ss.pieces, ss.rtx, ss.rtxTimeout, ss.dups, ss.gaveUp, ss.inflight, ss.queueBytes/1024, ss.queueDelay.Milliseconds(), ss.codelDrops, s.dropped.Load(), s.ackRecv.Load(),
 			ss.srtt.Round(time.Millisecond), ss.rto.Round(time.Millisecond), loss*100)
+		for _, line := range shown.next(perLine, sumLine, now) {
+			utils.Packetf("%s", line)
+		}
 	}
 }
 

@@ -9,8 +9,9 @@ import (
 // A node logs nothing but its status lines unless its client is given a
 // log level (`reflux debug <name> 1`). Level 1 adds what the carriers
 // carry: the per-lane figures of a striped carrier (cups.online rooms),
-// every 5 seconds, which is what tells a channel that works one way from
-// one that works both. 2 adds every session, crypto and control step, 3
+// every 5 seconds while they change and a heartbeat once a minute when
+// they do not, which is what tells a channel that works one way from one
+// that works both. 2 adds every session, crypto and control step, 3
 // hexdumps. The level lives in client.json, so apply, update and restart
 // keep it; the node is recreated to pick it up.
 //
@@ -20,7 +21,7 @@ import (
 // debugLevels is what each level says, for the CLI.
 var debugLevels = map[int]string{
 	0: "off: status lines only",
-	1: "the carriers' per-lane figures every 5 s (cheap; leave it on while a problem is being looked into)",
+	1: "the carriers' per-lane figures every 5 s while they change, a heartbeat a minute when idle (cheap; leave it on while a problem is being looked into)",
 	2: "every session, carrier and crypto step, a line per packet (slows the node down)",
 	3: "the same with hexdumps (slower still)",
 }

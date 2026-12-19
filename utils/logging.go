@@ -19,7 +19,7 @@ import (
 //	               tunnel, "-> 52 bytes - UDP 10.10.10.2:53000 -> 8.8.8.8:53 ..."
 //	2  -dd         operational logs: sessions, carriers, handshakes, crypto,
 //	               control messages, errors
-//	3  -ddd        hexdumps of packets and frames
+//	3  -ddd        per-batch traces and hexdumps of packets and frames
 //
 // --sensitive is separate from the level: it adds key material and cookie
 // jars to whatever the level prints.

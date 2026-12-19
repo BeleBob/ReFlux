@@ -843,7 +843,7 @@ func (t *TelemostTransport) handleTextMessage(data []byte) {
 	// nobody handled never appeared in a single log line. Counting messages by
 	// their recognised types is what made the SFU look like it never sends
 	// candidates - a conclusion drawn from a dispatcher, not from the wire.
-	if utils.Level() >= utils.LevelDebug {
+	if utils.Level() >= utils.LevelDebug && !isPlainAck(msg) {
 		utils.Debugf("[Telemost] WS <- keys: %s [%s]",
 			strings.Join(sortedMapKeys(msg), ","), roleStr(t.isExitNode))
 	}
@@ -990,6 +990,22 @@ func (t *TelemostTransport) handleTextMessage(data []byte) {
 	}
 }
 
+// isPlainAck reports a server ack carrying nothing but the acknowledgement
+// and the uid it refers to. The server answers periodic messages with one,
+// so printing the message-key inventory for each of them filled the log
+// with identical lines; anything else is still inventoried.
+func isPlainAck(msg map[string]interface{}) bool {
+	if _, ok := msg["ack"]; !ok {
+		return false
+	}
+	for k := range msg {
+		if k != "ack" && k != "uid" {
+			return false
+		}
+	}
+	return true
+}
+
 // sortedMapKeys lists an inbound message's top-level fields in a stable order,
 // so a diff between two runs shows a new field rather than a reshuffled log.
 func sortedMapKeys(m map[string]interface{}) []string {
@@ -1045,13 +1061,18 @@ func (t *TelemostTransport) applyServerHello(sh map[string]interface{}) {
 	// who owns the layout, dataChannelVideoCodec and setActiveCodecs decide
 	// which codec the publisher must negotiate. None of it is obvious from
 	// the SDP, and guessing wrong is why the share slot never activated.
-	if b, err := json.Marshal(sh); err == nil {
-		utils.Debugf("[Telemost] serverHello raw: %s [%s]", string(b), roleStr(t.isExitNode))
-	}
-	for _, k := range []string{"capabilitiesAnswer", "capabilities", "configurations",
-		"activeCodecs", "setActiveCodecs", "codecsConfiguration", "slotsMeta", "dataChannelSharing"} {
-		if v, ok := sh[k]; ok {
-			utils.Debugf("[Telemost] serverHello.%s = %v [%s]", k, v, roleStr(t.isExitNode))
+	// The full reply carries large maps and the session's TURN credentials;
+	// it is only useful raw while tracing the protocol at -ddd. The compact
+	// summary below stays at -dd.
+	if utils.IsVerbose() {
+		if b, err := json.Marshal(sh); err == nil {
+			utils.Verbosef("[Telemost] serverHello raw: %s [%s]", string(b), roleStr(t.isExitNode))
+		}
+		for _, k := range []string{"capabilitiesAnswer", "capabilities", "configurations",
+			"activeCodecs", "setActiveCodecs", "codecsConfiguration", "slotsMeta", "dataChannelSharing"} {
+			if v, ok := sh[k]; ok {
+				utils.Verbosef("[Telemost] serverHello.%s = %v [%s]", k, v, roleStr(t.isExitNode))
+			}
 		}
 	}
 	if v, ok := sh["sessionSecret"].(string); ok {
@@ -1466,19 +1487,26 @@ func (t *TelemostTransport) initPublisherPC() error {
 	// to decode them.
 	go func() {
 		rtcpBuf := make([]byte, 1500)
-		var lastSummary string
+		var lastReports time.Time
 		for {
 			n, _, err := videoTransceiver.Sender().Read(rtcpBuf)
 			if err != nil {
 				return
 			}
 			t.answerNACKs(rtcpBuf[:n])
-			summary := t.summarizeRTCP(rtcpBuf[:n])
-			if summary == "" || summary == lastSummary {
+			reports, events := t.summarizeRTCP(rtcpBuf[:n])
+			if events != "" {
+				utils.Debugf("[Telemost] publisher RTCP <- %s [%s]", events, roleStr(t.isExitNode))
+			}
+			// The SFU's Receiver Reports arrive every second per track and
+			// always carry a new sequence number and jitter. Their presence
+			// is what proves ingestion, so print one every 15 s instead of a
+			// line a second.
+			if reports == "" || time.Since(lastReports) < 15*time.Second {
 				continue
 			}
-			lastSummary = summary
-			utils.Debugf("[Telemost] publisher RTCP <- %s [%s]", summary, roleStr(t.isExitNode))
+			lastReports = time.Now()
+			utils.Debugf("[Telemost] publisher RTCP <- %s [%s]", reports, roleStr(t.isExitNode))
 		}
 	}()
 
@@ -1776,6 +1804,7 @@ func (t *TelemostTransport) runPublisherKeepalive() {
 	// fillerEvery ticks (see telemost_idle.go).
 	idleEvery := fillerEvery()
 	sent, tick := 0, 0
+	lastLog := time.Now()
 	for range ticker.C {
 		if !t.IsRunning() || !t.trackReady.Load() {
 			continue
@@ -1836,7 +1865,8 @@ func (t *TelemostTransport) runPublisherKeepalive() {
 			}
 		}
 		sent++
-		if sent%90 == 0 {
+		if time.Since(lastLog) >= 30*time.Second {
+			lastLog = time.Now()
 			utils.Debugf("[Telemost] publisher keepalive: %d frames, %d queued [%s]",
 				sent, t.queuedFrames(), roleStr(t.isExitNode))
 		}
@@ -1962,10 +1992,11 @@ func (t *TelemostTransport) runPublisherRTCP() {
 			utils.Debugf("[Telemost] RTCP SR: %v", err)
 			continue
 		}
-		if utils.Level() >= utils.LevelDebug {
-			utils.Debugf("[Telemost] RTCP SR -> ssrc=%08x pkts=%d octets=%d [%s]",
-				ssrc, sr.PacketCount, sr.OctetCount, roleStr(t.isExitNode))
-		}
+		// The SR goes out every second per track; repeating its counters at
+		// -dd just filled the log. Errors stay at -dd, the success line is
+		// kept for -ddd.
+		utils.Verbosef("[Telemost] RTCP SR -> ssrc=%08x pkts=%d octets=%d [%s]",
+			ssrc, sr.PacketCount, sr.OctetCount, roleStr(t.isExitNode))
 	}
 }
 
@@ -1990,6 +2021,16 @@ func (t *TelemostTransport) rtxRemember(hdr rtp.Header, payload []byte) {
 	t.rtxMu.Lock()
 	t.rtxRing[hdr.SequenceNumber%rtxRingSize] = rtxEntry{hdr: hdr, payload: payload, ok: true}
 	t.rtxMu.Unlock()
+}
+
+// shortSeqs renders at most 16 sequence numbers: a lossy SFU NACK can list
+// hundreds of them and one such line (6 copies a second) crowded the phone log.
+func shortSeqs(seqs []uint16) string {
+	const limit = 16
+	if len(seqs) <= limit {
+		return fmt.Sprint(seqs)
+	}
+	return fmt.Sprintf("%v...(+%d)", seqs[:limit], len(seqs)-limit)
 }
 
 func (t *TelemostTransport) answerNACKs(b []byte) {
@@ -2025,40 +2066,52 @@ func (t *TelemostTransport) answerNACKs(b []byte) {
 				t.rtxStats.resent.Add(1)
 			}
 		}
-		utils.Debugf("[Telemost] NACK seqs=%v -> rtx asked=%d resent=%d missed=%d [%s]", seqs,
-			t.rtxStats.asked.Load(), t.rtxStats.resent.Load(), t.rtxStats.missed.Load(), roleStr(t.isExitNode))
+		// A lossy link makes the SFU repeat NACKs many times a second; the
+		// cumulative counters make one line every few seconds enough.
+		if utils.Throttled("telemost.nack."+t.peerID, 5*time.Second) {
+			utils.Debugf("[Telemost] NACK seqs=%s -> rtx asked=%d resent=%d missed=%d [%s]", shortSeqs(seqs),
+				t.rtxStats.asked.Load(), t.rtxStats.resent.Load(), t.rtxStats.missed.Load(), roleStr(t.isExitNode))
+		}
 	}
 }
 
-func (t *TelemostTransport) summarizeRTCP(b []byte) string {
+// summarizeRTCP renders the interesting parts of an RTCP compound packet:
+// reports holds the per-SSRC receiver reports (proof the remote actually
+// ingests our stream), events holds feedback messages that mean the remote is
+// unhappy with what we sent.
+func (t *TelemostTransport) summarizeRTCP(b []byte) (reports, events string) {
 	pkts, err := rtcp.Unmarshal(b)
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	var parts []string
+	var rr, ev []string
 	for _, p := range pkts {
 		switch v := p.(type) {
 		case *rtcp.ReceiverReport:
 			for _, r := range v.Reports {
 				// LastSequenceNumber is the extended highest sequence number the
 				// receiver saw, so it is the direct evidence of ingestion.
-				parts = append(parts, fmt.Sprintf("RR ssrc=%08x fracLost=%d lost=%d lastSeq=%d jitter=%.1f",
+				rr = append(rr, fmt.Sprintf("RR ssrc=%08x fracLost=%d lost=%d lastSeq=%d jitter=%.1f",
 					r.SSRC, r.FractionLost, r.TotalLost, r.LastSequenceNumber, float64(r.Jitter)/64))
 			}
 			if len(v.Reports) == 0 {
-				parts = append(parts, "RR (no reports)")
+				rr = append(rr, "RR (no reports)")
 			}
 		case *rtcp.PictureLossIndication:
-			parts = append(parts, fmt.Sprintf("PLI ssrc=%08x", uint32(v.MediaSSRC)))
+			ev = append(ev, fmt.Sprintf("PLI ssrc=%08x", uint32(v.MediaSSRC)))
 		case *rtcp.FullIntraRequest:
-			parts = append(parts, fmt.Sprintf("FIR ssrc=%08x", uint32(v.MediaSSRC)))
+			ev = append(ev, fmt.Sprintf("FIR ssrc=%08x", uint32(v.MediaSSRC)))
 		case *rtcp.TransportLayerNack:
-			parts = append(parts, fmt.Sprintf("NACK ssrc=%08x lost=%d", uint32(v.MediaSSRC), len(v.Nacks)))
+			// answerNACKs already logs each NACK it handles; only the
+			// disabled-RTX case needs the summary to mention it.
+			if !nackRTX {
+				ev = append(ev, fmt.Sprintf("NACK ssrc=%08x lost=%d", uint32(v.MediaSSRC), len(v.Nacks)))
+			}
 		case *rtcp.SliceLossIndication:
-			parts = append(parts, fmt.Sprintf("SLI ssrc=%08x", uint32(v.MediaSSRC)))
+			ev = append(ev, fmt.Sprintf("SLI ssrc=%08x", uint32(v.MediaSSRC)))
 		}
 	}
-	return strings.Join(parts, " ")
+	return strings.Join(rr, " "), strings.Join(ev, " ")
 }
 
 // logPublisherStats dumps the publisher PC's RTP/RTCP counters once a second.
@@ -2839,6 +2892,7 @@ func (t *TelemostTransport) runAudioPublisherKeepalive() {
 	ticker := time.NewTicker(audioFrameInterval)
 	defer ticker.Stop()
 	sent := 0
+	lastLog := time.Now()
 	for range ticker.C {
 		if !t.IsRunning() || !t.trackReady.Load() {
 			continue
@@ -2857,7 +2911,8 @@ func (t *TelemostTransport) runAudioPublisherKeepalive() {
 			}
 		}
 		sent++
-		if sent%150 == 0 {
+		if time.Since(lastLog) >= 30*time.Second {
+			lastLog = time.Now()
 			utils.Debugf("[Telemost] audio publisher keepalive: %d frames, %d queued [%s]",
 				sent, len(t.audioFrameQueue), roleStr(t.isExitNode))
 		}
@@ -2969,12 +3024,17 @@ func (t *TelemostTransport) readSharingVideoTrack(track *webrtc.TrackRemote) {
 	go func() {
 		tick := time.NewTicker(5 * time.Second)
 		defer tick.Stop()
+		var lastLog time.Time
 		for {
 			select {
 			case <-stop:
 				return
 			case <-tick.C:
 			}
+			if utils.Level() < utils.LevelPackets || (!lastLog.IsZero() && time.Since(lastLog) < 30*time.Second) {
+				continue
+			}
+			lastLog = time.Now()
 			got, gaps := rx.pkts.Load(), rx.gaps.Load()
 			utils.Packetf("[Telemost] lane %d rx: rtp=%d seqGaps=%d (%.1f%%) late=%d undecodable=%d | tx: rtp=%d sfuNack=%d resent=%d rrLoss=%.1f%% [%s]",
 				t.laneIndex(), got, gaps, 100*float64(gaps)/float64(max(got+gaps, 1)), rx.late.Load(), rx.bad.Load(),
