@@ -22,6 +22,19 @@ All notable changes to the OpenFlux core. Format loosely follows
 
 ### Changed
 
+- **Logs keep quiet when nothing changes.** The periodic stripe figures and
+  Telemost per-lane/RTCP counters used to print on every tick even when idle,
+  and RTCP sender reports printed every second per track. Unchanged stripe
+  figures are now held back, with the summary line alone as a one-minute
+  heartbeat (a live stripe still proves itself to the doctor); RTCP reports
+  and NACKs are rate-limited, publisher keepalive counters print every 30 s,
+  the pure `uid`+`ack` server messages are left out of the websocket
+  inventory, and per-batch `[BATCH]` traces moved from `-dd` to `-ddd`. On the
+  phone the verbose log is lighter too: crypto success lines keep one compact
+  line per record at `-dd` (nonces and key contexts at `-ddd`), Telemost lane
+  figures print every 30 s, long NACK sequence lists are shortened, the
+  serverHello dump moved to `-ddd`, and repeated direct-dial failures are
+  throttled to one a minute per destination.
 - **Telemost lanes keep their slot interest.** A subscriber now re-sends
   `setSlots` every 20 s by default: the SFU stops forwarding a subscribed stream
   after ~28-30 s without a refresh, which used to freeze a long tunnel. On a

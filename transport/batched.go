@@ -184,7 +184,7 @@ func (b *BatchedTransport) Send(data []byte) error {
 	if !b.running.Load() {
 		return fmt.Errorf("batched transport is stopped")
 	}
-	utils.Debugf("[BATCH] Send: enqueued %d bytes (queue %d/%d)",
+	utils.Verbosef("[BATCH] Send: enqueued %d bytes (queue %d/%d)",
 		len(p), len(b.queue), cap(b.queue))
 	return nil
 }
@@ -205,7 +205,7 @@ func (b *BatchedTransport) Receive(callback func([]byte)) {
 	// Frames here are plaintext and can carry control messages with cookie
 	// jars, so their hexdumps need --sensitive as well as -ddd.
 	b.Transport.Receive(func(data []byte) {
-		utils.Debugf("[BATCH] Recv: %d wire bytes", len(data))
+		utils.Verbosef("[BATCH] Recv: %d wire bytes", len(data))
 		if utils.IsVerbose() && utils.Sensitive() {
 			utils.Debugf("[BATCH] Recv wire hexdump:\n%s", hex.Dump(data))
 		}
@@ -218,7 +218,7 @@ func (b *BatchedTransport) Receive(callback func([]byte)) {
 			}
 			return
 		}
-		utils.Debugf("[BATCH] Recv: decoded %d packets", len(pkts))
+		utils.Verbosef("[BATCH] Recv: decoded %d packets", len(pkts))
 		b.mu.RLock()
 		cb := b.userCb
 		b.mu.RUnlock()
@@ -227,7 +227,7 @@ func (b *BatchedTransport) Receive(callback func([]byte)) {
 			return
 		}
 		for i, p := range pkts {
-			utils.Debugf("[BATCH] Recv: delivering packet %d/%d size=%d", i+1, len(pkts), len(p))
+			utils.Verbosef("[BATCH] Recv: delivering packet %d/%d size=%d", i+1, len(pkts), len(p))
 			if utils.IsVerbose() && utils.Sensitive() {
 				utils.Debugf("[BATCH] packet %d hexdump:\n%s", i+1, hex.Dump(p))
 			}
@@ -258,7 +258,7 @@ func (b *BatchedTransport) flushLoop() {
 				utils.Debugf("[BATCH] flushLoop: stop signal, exiting")
 				return
 			}
-			utils.Debugf("[BATCH] flushLoop: dequeued first packet size=%d (queue %d/%d)",
+			utils.Verbosef("[BATCH] flushLoop: dequeued first packet size=%d (queue %d/%d)",
 				len(first), len(b.queue), cap(b.queue))
 		}
 
@@ -279,17 +279,17 @@ func (b *BatchedTransport) flushLoop() {
 		}
 		b.pacing.done(batch...)
 		carry = next
-		utils.Debugf("[BATCH] flushLoop: collected %d packets, %d bytes", len(batch), size)
+		utils.Verbosef("[BATCH] flushLoop: collected %d packets, %d bytes", len(batch), size)
 
 		encoded := encodeBatch(batch)
-		utils.Debugf("[BATCH] flushLoop: sending batch of %d packets (%d raw -> %d wire bytes)",
+		utils.Verbosef("[BATCH] flushLoop: sending batch of %d packets (%d raw -> %d wire bytes)",
 			len(batch), size, len(encoded))
 		if utils.IsVerbose() && utils.Sensitive() {
 			utils.Debugf("[BATCH] flushLoop: batch hexdump:\n%s", hex.Dump(encoded))
 		}
 		for b.running.Load() {
 			if err := b.Transport.Send(encoded); err == nil {
-				utils.Debugf("[BATCH] flushLoop: batch sent OK")
+				utils.Verbosef("[BATCH] flushLoop: batch sent OK")
 				break
 			} else {
 				b.recordSendError(err)

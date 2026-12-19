@@ -453,9 +453,14 @@ func (e *EncryptedTransport) Send(data []byte) error {
 	packet = append(packet, nonce...)
 	packet = keys.send.Seal(packet, nonce, data, header)
 
-	if utils.DebugEnabled() {
-		utils.Debugf("[CRYPTO] Send #%d dir=%d plaintext=%d ciphertext=%d nonce=%s ctx=%s",
+	// -dd keeps one compact line per record; the nonce and key context are
+	// repeated every frame and stay at -ddd.
+	if utils.IsVerbose() {
+		utils.Verbosef("[CRYPTO] Send #%d dir=%d plaintext=%d ciphertext=%d nonce=%s ctx=%s",
 			e.sendOK.Load()+1, r.sendDir, len(data), len(packet), hex.EncodeToString(nonce), utils.Sha256Short([]byte(keys.context)))
+	} else if utils.DebugEnabled() {
+		utils.Debugf("[CRYPTO] Send #%d dir=%d plaintext=%d ciphertext=%d",
+			e.sendOK.Load()+1, r.sendDir, len(data), len(packet))
 	}
 	// Plaintext frames can carry control messages with cookie jars, so
 	// they are dumped only with --sensitive; ciphertext is what the
@@ -480,8 +485,8 @@ func (e *EncryptedTransport) Send(data []byte) error {
 func (e *EncryptedTransport) Receive(callback func([]byte)) {
 	r := e.ring
 	e.Transport.Receive(func(packet []byte) {
-		utils.Debugf("[CRYPTO] Recv raw %d ciphertext bytes", len(packet))
 		if utils.IsVerbose() {
+			utils.Verbosef("[CRYPTO] Recv raw %d ciphertext bytes", len(packet))
 			utils.Debugf("[CRYPTO] Recv raw hexdump:\n%s", hex.Dump(packet))
 		}
 
@@ -514,8 +519,8 @@ func (e *EncryptedTransport) Receive(callback func([]byte)) {
 		}
 		nonceEnd := encryptedHeader + nonceSize
 		nonce := packet[encryptedHeader:nonceEnd]
-		if utils.DebugEnabled() {
-			utils.Debugf("[CRYPTO] Recv #%d dir=%d nonce=%s cipherLen=%d -> decrypting",
+		if utils.IsVerbose() {
+			utils.Verbosef("[CRYPTO] Recv #%d dir=%d nonce=%s cipherLen=%d -> decrypting",
 				e.recvOK.Load()+e.recvFail.Load()+1, header[4], hex.EncodeToString(nonce), len(packet)-nonceEnd)
 		}
 		plaintext, idx, err := r.open(nonce, packet[nonceEnd:], header)
@@ -537,9 +542,12 @@ func (e *EncryptedTransport) Receive(callback func([]byte)) {
 		}
 		r.accepted(idx)
 		e.recvOK.Add(1)
-		if utils.DebugEnabled() {
-			utils.Debugf("[CRYPTO] Recv DECRYPT OK #%d dir=%d plaintext=%d bytes nonce=%s ctx#%d",
+		if utils.IsVerbose() {
+			utils.Verbosef("[CRYPTO] Recv DECRYPT OK #%d dir=%d plaintext=%d bytes nonce=%s ctx#%d",
 				e.recvOK.Load(), header[4], len(plaintext), hex.EncodeToString(nonce), idx)
+		} else if utils.DebugEnabled() {
+			utils.Debugf("[CRYPTO] Recv OK #%d dir=%d plaintext=%d bytes",
+				e.recvOK.Load(), header[4], len(plaintext))
 		}
 		if utils.IsVerbose() && utils.Sensitive() {
 			utils.Debugf("[CRYPTO] Recv plaintext hexdump:\n%s", hex.Dump(plaintext))

@@ -7,18 +7,19 @@ import (
 )
 
 // A node's striped carrier (the cups.online rooms) prints its per-lane
-// figures every 5 seconds at debug level 1 and up, and that is the only
-// sign that the rooms still carry anything: their WebSockets stay open
-// when the stripe's own loops stop, IsConnected stays true on both ends,
-// and a client keeps sending into it while nothing answers.
+// figures at debug level 1 and up: every 5 seconds while they change, and
+// the summary alone as a heartbeat once a minute when they do not. That is
+// the only sign that the rooms still carry anything: their WebSockets stay
+// open when the stripe's own loops stop, IsConnected stays true on both
+// ends, and a client keeps sending into it while nothing answers.
 //
 // On 2026-11-26 an exit's cups stripe printed its last figures and never
 // printed another one; the phone spent hours sending into it, the app called
 // that connected, and nothing said a word until the owner sent a log two
-// days later. The absence of the figures is the check.
+// days later. The absence of even the heartbeat is the check.
 
 // stripeQuiet is how long a striped carrier may stay out of the log before
-// the doctor calls it broken. The figures come every 5 s.
+// the doctor calls it broken. The heartbeat comes every minute.
 const stripeQuiet = 2 * time.Minute
 
 // hasCups reports whether c has cups.online rooms among its documents.

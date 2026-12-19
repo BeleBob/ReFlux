@@ -4,7 +4,7 @@
 |------|-------|
 | `-d` (`--debug=1`) | One line per IPv4 packet: `-> 52 bytes - UDP 10.10.10.2:53000 -> 8.8.8.8:53 ...` |
 | `-dd` (`--debug=2`) | Plus operational logs: sessions, carriers, handshakes, crypto, control, errors. |
-| `-ddd` (`--debug=3`) | Plus hexdumps of packets and ciphertext. |
+| `-ddd` (`--debug=3`) | Plus per-batch traces and hexdumps of packets and ciphertext. |
 | `--sensitive` (alias `--sensetive`) | Also logs key material and, with `-ddd`, plaintext frames - cookie jars, tokens. Off by default. |
 
 `-d`/`-dd`/`-ddd` are shorthand for `--debug=1|2|3`; `-dddd` and beyond
