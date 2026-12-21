@@ -75,6 +75,8 @@ func (g *TelemostGroup) rejoin(old *TelemostTransport) bool {
 			case <-time.After(reconnectBackoff(attempt)):
 			case <-old.Done():
 				return
+			case <-g.done:
+				return
 			}
 			nl := g.laneAt(idx)
 			if err := nl.Start(); err != nil {
@@ -83,7 +85,7 @@ func (g *TelemostGroup) rejoin(old *TelemostTransport) bool {
 				continue
 			}
 			g.mu.Lock()
-			current := idx < len(g.lanes) && g.lanes[idx] == old
+			current := idx < len(g.lanes) && g.lanes[idx] == old && !g.isStopped()
 			if current {
 				g.lanes[idx] = nl
 			}

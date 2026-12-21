@@ -179,6 +179,13 @@ type TelemostTransport struct {
 	// tick after frameQueue: what goes out is decided at the moment it goes.
 	frameSource atomic.Pointer[func(max int) [][]byte]
 
+	// pubStop ends the publish clocks of one publisher generation (a WS
+	// reconnect starts a new one, Stop ends it). Without it every stopped
+	// lane kept a 120 fps ticker running for the life of the process, which
+	// on a phone is the CPU never going idle.
+	pubStopMu sync.Mutex
+	pubStop   chan struct{}
+
 	lastSigPayload atomic.Value
 	lastSigAt      atomic.Int64
 
@@ -294,7 +301,29 @@ func (t *TelemostTransport) Start() error {
 	return nil
 }
 
+// newPublisherClocks stops the publish clocks of the previous publisher
+// generation, if any, and returns the channel the new ones watch.
+func (t *TelemostTransport) newPublisherClocks() <-chan struct{} {
+	t.pubStopMu.Lock()
+	defer t.pubStopMu.Unlock()
+	if t.pubStop != nil {
+		close(t.pubStop)
+	}
+	t.pubStop = make(chan struct{})
+	return t.pubStop
+}
+
+func (t *TelemostTransport) stopPublisherClocks() {
+	t.pubStopMu.Lock()
+	if t.pubStop != nil {
+		close(t.pubStop)
+		t.pubStop = nil
+	}
+	t.pubStopMu.Unlock()
+}
+
 func (t *TelemostTransport) Stop() error {
+	t.stopPublisherClocks()
 	t.connMu.Lock()
 	if t.conn != nil {
 		_ = t.conn.Close()
@@ -672,8 +701,16 @@ func (t *TelemostTransport) slotsKeepaliveLoop(sec int) {
 	ticker := time.NewTicker(time.Duration(sec) * time.Second)
 	defer ticker.Stop()
 	utils.Debugf("[Telemost] slots keepalive every %ds [%s]", sec, roleStr(t.isExitNode))
-	for t.IsRunning() {
-		<-ticker.C
+	done := t.Done()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+		}
+		if !t.IsRunning() {
+			return
+		}
 		if err := t.sendSetSlots(); err != nil {
 			utils.Debugf("[Telemost] slots keepalive stopped: %v [%s]", err, roleStr(t.isExitNode))
 			return
@@ -688,8 +725,16 @@ func (t *TelemostTransport) pubDescKeepaliveLoop(sec int) {
 	ticker := time.NewTicker(time.Duration(sec) * time.Second)
 	defer ticker.Stop()
 	utils.Debugf("[Telemost] pubdesc keepalive every %ds [%s]", sec, roleStr(t.isExitNode))
-	for t.IsRunning() {
-		<-ticker.C
+	done := t.Done()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+		}
+		if !t.IsRunning() {
+			return
+		}
 		if err := t.sendUpdatePublisherTrackDescription(); err != nil {
 			utils.Debugf("[Telemost] pubdesc keepalive stopped: %v [%s]", err, roleStr(t.isExitNode))
 			return
@@ -1303,6 +1348,12 @@ func (t *TelemostTransport) logSelectedPair(pc *webrtc.PeerConnection, role stri
 }
 
 func (t *TelemostTransport) initPublisherPC() error {
+	// A serverHello on a reconnected WebSocket builds a new publisher PC:
+	// end the previous one and its publish clocks instead of leaking both.
+	stop := t.newPublisherClocks()
+	if old := t.publisherPC; old != nil {
+		_ = old.Close()
+	}
 	iceServers := t.serverConfig.iceServers
 	if len(iceServers) == 0 {
 		iceServers = []webrtc.ICEServer{{URLs: []string{"stun:stun.rtc.yandex.net:3478"}}}
@@ -1401,7 +1452,7 @@ func (t *TelemostTransport) initPublisherPC() error {
 			return fmt.Errorf("replace audio track: %w", err)
 		}
 		t.audioTrack = audioTrack
-		utils.SafeGo("telemost.audio-keepalive", t.runAudioPublisherKeepalive)
+		utils.SafeGo("telemost.audio-keepalive", func() { t.runAudioPublisherKeepalive(stop) })
 	}
 
 	// Video transceiver created sendonly, so Pion emits "a=sendonly" instead of
@@ -1516,7 +1567,7 @@ func (t *TelemostTransport) initPublisherPC() error {
 	// keep the track warm at a fixed frame rate. Real tunnel bytes ride on top
 	// of this via sendBatch; the filler frames are what make the stream look
 	// alive between packets.
-	go t.runPublisherKeepalive()
+	go t.runPublisherKeepalive(stop)
 
 	// TELEMOST_DC_PROBE=1 answers a question the logs could not: does the SFU
 	// forward DataChannel messages between participants, or only open the
@@ -1779,7 +1830,7 @@ func (t *TelemostTransport) nextShareTS() uint32 {
 	}
 }
 
-func (t *TelemostTransport) runPublisherKeepalive() {
+func (t *TelemostTransport) runPublisherKeepalive(stop <-chan struct{}) {
 	if !t.sharingTrack.WaitBound(10 * time.Second) {
 		return
 	}
@@ -1805,7 +1856,15 @@ func (t *TelemostTransport) runPublisherKeepalive() {
 	idleEvery := fillerEvery()
 	sent, tick := 0, 0
 	lastLog := time.Now()
-	for range ticker.C {
+	done := t.Done()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-done:
+			return
+		case <-ticker.C:
+		}
 		if !t.IsRunning() || !t.trackReady.Load() {
 			continue
 		}
@@ -2150,6 +2209,11 @@ func (t *TelemostTransport) logPublisherStats() {
 }
 
 func (t *TelemostTransport) initWebRTC() error {
+	// A serverHello on a reconnected WebSocket builds a new subscriber PC;
+	// close the old one so its tracks and readers end with it.
+	if old := t.subscriberPC; old != nil {
+		_ = old.Close()
+	}
 	iceServers := t.serverConfig.iceServers
 	if len(iceServers) == 0 {
 		iceServers = []webrtc.ICEServer{{URLs: []string{"stun:stun.rtc.yandex.net:3478"}}}
@@ -2884,7 +2948,7 @@ func audioFillerPayload(seq int) []byte {
 // across it rather than bursting them, filler when the queue is empty), at
 // Opus's own native 20ms packetization interval instead of a video frame
 // interval.
-func (t *TelemostTransport) runAudioPublisherKeepalive() {
+func (t *TelemostTransport) runAudioPublisherKeepalive(stop <-chan struct{}) {
 	if !t.audioTrack.WaitBound(10 * time.Second) {
 		return
 	}
@@ -2893,7 +2957,15 @@ func (t *TelemostTransport) runAudioPublisherKeepalive() {
 	defer ticker.Stop()
 	sent := 0
 	lastLog := time.Now()
-	for range ticker.C {
+	done := t.Done()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-done:
+			return
+		case <-ticker.C:
+		}
 		if !t.IsRunning() || !t.trackReady.Load() {
 			continue
 		}
