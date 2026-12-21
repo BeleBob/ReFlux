@@ -76,7 +76,7 @@ All notable changes to the OpenFlux core. Format loosely follows
   packets/s on the wire even in an idle tunnel; the phone app's profile could
   not carry transport params, so a phone ran up to six lanes. `mobile` now
   defaults a client's telemost params to `stripes: 1`, `stripes_max: 3` and
-  `idle_park: 300` (an explicit profile param still wins), as the operator
+  `idle_park: 300` (an explicitly passed param still wins), as the operator
   guide already recommended for phones.
 
 ## [0.13.0] / node-v1.6.0 - 2026-10-16
