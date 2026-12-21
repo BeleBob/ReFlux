@@ -45,6 +45,9 @@ func (g *TelemostGroup) SetStall(after, cooldown time.Duration) {
 // streams but whose media does not arrive. Called from recompute, which
 // already holds no locks.
 func (g *TelemostGroup) reviveStalled(lanes []*TelemostTransport, seen map[string]tmPart) {
+	if g.isStopped() {
+		return
+	}
 	g.mu.Lock()
 	after, cooldown := g.stallAfter, g.stallCooldown
 	g.mu.Unlock()
@@ -57,6 +60,11 @@ func (g *TelemostGroup) reviveStalled(lanes []*TelemostTransport, seen map[strin
 	}
 	var due []dueLane
 	for _, l := range lanes {
+		// A stopped lane is out of the room (parked or replaced): there is
+		// nothing to revive, and logging a rejoin for it is noise at best.
+		if !l.IsRunning() {
+			continue
+		}
 		ln := l.lane
 		ln.mu.Lock()
 		target, at := ln.target, ln.targetAt

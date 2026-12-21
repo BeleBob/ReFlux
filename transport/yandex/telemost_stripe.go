@@ -32,19 +32,44 @@ import (
 func NewTelemostGroup(cookies, conferenceURL string, n int, isExitNode bool, config transport.TransportConfig) *TelemostGroup {
 	g := &TelemostGroup{cookies: cookies, url: conferenceURL, isExit: isExitNode, config: config,
 		id: uuid.New().String()[:8], start: time.Now().UnixMilli(),
-		stallAfter: laneStallAfter, stallCooldown: laneStallCooldown}
+		stallAfter: laneStallAfter, stallCooldown: laneStallCooldown,
+		done: make(chan struct{})}
 	for i := 0; i < n; i++ {
 		g.newLane()
 	}
 	// Peers become eligible for growth only after peerSettle, which no
 	// description event announces - re-evaluate on a clock as well.
 	go func() {
-		for range time.Tick(2 * time.Second) {
-			g.recompute()
+		tick := time.NewTicker(2 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-g.done:
+				return
+			case <-tick.C:
+				g.recompute()
+			}
 		}
 	}()
 	go g.watchIdlePark()
 	return g
+}
+
+// StopGroup ends the group's background work (the peer clock and the idle
+// park). The stripe calls it when it stops. Nothing used to stop them, so
+// every tunnel restart on a phone left a group behind that kept ticking
+// forever and logging rejoin attempts for lanes that had already stopped.
+func (g *TelemostGroup) StopGroup() {
+	g.stopOnce.Do(func() { close(g.done) })
+}
+
+func (g *TelemostGroup) isStopped() bool {
+	select {
+	case <-g.done:
+		return true
+	default:
+		return false
+	}
 }
 
 // TelemostGroup is the set of lanes (participants) one node runs in a room.
@@ -65,8 +90,10 @@ type TelemostGroup struct {
 	stallAfter    time.Duration     // SetStall; 0 when the watchdog is off
 	stallCooldown time.Duration
 
-	id    string // this run of the group, in every lane's tag
-	start int64  // when it started (unix ms), to tell the newest run
+	id       string // this run of the group, in every lane's tag
+	start    int64  // when it started (unix ms), to tell the newest run
+	done     chan struct{}
+	stopOnce sync.Once
 }
 
 // laneTag names a lane in its participant description: role, the group (one
@@ -266,6 +293,9 @@ type slotsView struct {
 // recompute hands each lane a distinct peer to watch: every streaming
 // participant of the room that is not one of our own lanes, in a stable order.
 func (g *TelemostGroup) recompute() {
+	if g.isStopped() {
+		return
+	}
 	g.mu.Lock()
 	own := map[string]bool{}
 	for _, l := range g.lanes {
@@ -275,6 +305,11 @@ func (g *TelemostGroup) recompute() {
 	}
 	seen := map[string]tmPart{}
 	for _, l := range g.lanes {
+		// A stopped lane (parked, replaced, or a dead group) is not in the
+		// room: its descriptions are stale and it must not be given a peer.
+		if !l.IsRunning() {
+			continue
+		}
 		l.lane.mu.Lock()
 		for id, p := range l.lane.parts {
 			q := seen[id]
@@ -352,6 +387,9 @@ func (g *TelemostGroup) recompute() {
 	taken := map[string]bool{}
 	targets := make([]string, len(lanes))
 	for i, l := range lanes {
+		if !l.IsRunning() {
+			continue
+		}
 		l.lane.mu.Lock()
 		cur := l.lane.target
 		l.lane.mu.Unlock()
@@ -366,12 +404,18 @@ func (g *TelemostGroup) recompute() {
 			free = append(free, p)
 		}
 	}
-	for i := range lanes {
+	for i, l := range lanes {
+		if !l.IsRunning() {
+			continue
+		}
 		if targets[i] == "" && len(free) > 0 {
 			targets[i], free = free[0], free[1:]
 		}
 	}
 	for i, l := range lanes {
+		if !l.IsRunning() {
+			continue
+		}
 		l.setStripeTarget(targets[i])
 	}
 	// A lane whose watched peer streams but whose media does not arrive:
@@ -384,6 +428,9 @@ func (g *TelemostGroup) recompute() {
 	// lane take another one.
 	var silent []string
 	for _, l := range lanes {
+		if !l.IsRunning() {
+			continue
+		}
 		l.lane.mu.Lock()
 		if !tagged && l.lane.target != "" && !l.receiving() && time.Since(l.lane.targetAt) > silentAfter {
 			silent = append(silent, l.lane.target)
@@ -416,6 +463,9 @@ const (
 )
 
 func (t *TelemostTransport) setStripeTarget(target string) {
+	if !t.IsRunning() {
+		return
+	}
 	ln := t.lane
 	ln.mu.Lock()
 	changed := ln.target != target
@@ -617,6 +667,9 @@ func (g *TelemostGroup) Watching() []string {
 	g.mu.Unlock()
 	var out []string
 	for _, l := range lanes {
+		if !l.IsRunning() {
+			continue
+		}
 		l.lane.mu.Lock()
 		// Only a peer whose video really arrives: a subscription the SFU
 		// does not serve would make the peer send into nowhere.

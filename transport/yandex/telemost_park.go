@@ -74,7 +74,12 @@ func (g *TelemostGroup) watchIdlePark() {
 	var prev uint64
 	lastBusy := time.Now()
 	parked := false
-	for range tick.C {
+	for {
+		select {
+		case <-g.done:
+			return
+		case <-tick.C:
+		}
 		// The transport parameter reaches the group after the goroutine
 		// starts, so both it and the lane list are read under the lock on
 		// every tick; the env is the slow-changing fallback.
@@ -124,7 +129,7 @@ func (g *TelemostGroup) watchIdlePark() {
 			utils.Infof("[Telemost] idle for %s: parking %d of %d lanes", after, len(lanes)-1, len(lanes))
 			parked = true
 			for i, l := range lanes {
-				if i == 0 {
+				if i == 0 || !l.IsRunning() {
 					continue
 				}
 				go l.Stop()
@@ -141,7 +146,11 @@ func (g *TelemostGroup) watchIdlePark() {
 func (g *TelemostGroup) wakeLane(idx int, old *TelemostTransport) {
 	go func() {
 		for attempt := 1; attempt <= 5; attempt++ {
-			time.Sleep(reconnectBackoff(attempt))
+			select {
+			case <-time.After(reconnectBackoff(attempt)):
+			case <-g.done:
+				return
+			}
 			nl := g.laneAt(idx)
 			if err := nl.Start(); err != nil {
 				utils.Debugf("[Telemost] lane %d wake #%d: %v", idx, attempt, err)
@@ -149,7 +158,7 @@ func (g *TelemostGroup) wakeLane(idx int, old *TelemostTransport) {
 				continue
 			}
 			g.mu.Lock()
-			current := idx < len(g.lanes) && g.lanes[idx] == old
+			current := idx < len(g.lanes) && g.lanes[idx] == old && !g.isStopped()
 			swap := g.swap
 			if current {
 				g.lanes[idx] = nl

@@ -89,9 +89,11 @@ type TelemostTransport struct {
 	connMu   sync.RWMutex
 	wsSendMu sync.Mutex
 
-	// Two PeerConnections: Telemost uses SEPARATE offer/answer.
-	publisherPC  *webrtc.PeerConnection
-	subscriberPC *webrtc.PeerConnection
+	// Two PeerConnections: Telemost uses SEPARATE offer/answer. Atomic so a
+	// reconnected serverHello can replace them while the telemetry loop and
+	// the readers still hold the previous value.
+	publisherPC  atomic.Pointer[webrtc.PeerConnection]
+	subscriberPC atomic.Pointer[webrtc.PeerConnection]
 	sharingTrack *TelemostTrack
 	rtxMu        sync.Mutex
 	uplinkLoss   atomic.Uint32 // last RR fraction lost, /256
@@ -178,6 +180,14 @@ type TelemostTransport struct {
 	// frameSource, when set (StripedTransport), is asked for frames on every
 	// tick after frameQueue: what goes out is decided at the moment it goes.
 	frameSource atomic.Pointer[func(max int) [][]byte]
+
+	// genStop ends the per-connection goroutines of one serverHello
+	// generation: the publish clocks, telemetry, slot keepalives and the
+	// probe. A stopped lane used to keep its 120 fps clock ticking for the
+	// life of the process, and a repeated serverHello started a second copy
+	// of every keepalive; on a phone that is the CPU never going idle.
+	genMu   sync.Mutex
+	genStop chan struct{}
 
 	lastSigPayload atomic.Value
 	lastSigAt      atomic.Int64
@@ -294,19 +304,48 @@ func (t *TelemostTransport) Start() error {
 	return nil
 }
 
+// newConnectionClocks stops the per-connection goroutines of the previous
+// serverHello generation, if any, and returns the channel the new ones watch.
+func (t *TelemostTransport) newConnectionClocks() <-chan struct{} {
+	t.genMu.Lock()
+	defer t.genMu.Unlock()
+	if t.genStop != nil {
+		close(t.genStop)
+	}
+	t.genStop = make(chan struct{})
+	return t.genStop
+}
+
+func (t *TelemostTransport) stopConnectionClocks() {
+	t.genMu.Lock()
+	if t.genStop != nil {
+		close(t.genStop)
+		t.genStop = nil
+	}
+	t.genMu.Unlock()
+}
+
+// pubPC and subPC read the PeerConnections atomically: a reconnected
+// serverHello replaces them while the telemetry loop may still read them.
+func (t *TelemostTransport) pubPC() *webrtc.PeerConnection { return t.publisherPC.Load() }
+func (t *TelemostTransport) subPC() *webrtc.PeerConnection { return t.subscriberPC.Load() }
+
 func (t *TelemostTransport) Stop() error {
+	t.stopConnectionClocks()
 	t.connMu.Lock()
 	if t.conn != nil {
 		_ = t.conn.Close()
 		t.conn = nil
 	}
 	t.connMu.Unlock()
-	if t.publisherPC != nil {
-		_ = t.publisherPC.Close()
+	if pc := t.pubPC(); pc != nil {
+		_ = pc.Close()
 	}
-	if t.subscriberPC != nil {
-		_ = t.subscriberPC.Close()
+	if pc := t.subPC(); pc != nil {
+		_ = pc.Close()
 	}
+	t.publisherPC.Store(nil)
+	t.subscriberPC.Store(nil)
 	t.SetConnected(false)
 	return t.BaseTransport.Stop()
 }
@@ -668,12 +707,22 @@ func slotsKeepaliveSec() int {
 // unless the subscriber refreshes its slot interest; without this a high-rate
 // tunnel stream freezes mid-run (delivery hard-stops, PC stays connected, no
 // RTCP error). On by default since 2026-12-05 (TELEMOST_SLOTS_KEEPALIVE_SEC, 0 = off); see slotsKeepaliveSec.
-func (t *TelemostTransport) slotsKeepaliveLoop(sec int) {
+func (t *TelemostTransport) slotsKeepaliveLoop(sec int, stop <-chan struct{}) {
 	ticker := time.NewTicker(time.Duration(sec) * time.Second)
 	defer ticker.Stop()
 	utils.Debugf("[Telemost] slots keepalive every %ds [%s]", sec, roleStr(t.isExitNode))
-	for t.IsRunning() {
-		<-ticker.C
+	done := t.Done()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-done:
+			return
+		case <-ticker.C:
+		}
+		if !t.IsRunning() {
+			return
+		}
 		if err := t.sendSetSlots(); err != nil {
 			utils.Debugf("[Telemost] slots keepalive stopped: %v [%s]", err, roleStr(t.isExitNode))
 			return
@@ -684,12 +733,22 @@ func (t *TelemostTransport) slotsKeepaliveLoop(sec int) {
 // pubDescKeepaliveLoop re-sends the publisher track description every `sec`
 // seconds, in case the SFU reclaims the share from the publisher side rather
 // than the subscriber side. Gated by TELEMOST_PUBDESC_KEEPALIVE_SEC (0 = off).
-func (t *TelemostTransport) pubDescKeepaliveLoop(sec int) {
+func (t *TelemostTransport) pubDescKeepaliveLoop(sec int, stop <-chan struct{}) {
 	ticker := time.NewTicker(time.Duration(sec) * time.Second)
 	defer ticker.Stop()
 	utils.Debugf("[Telemost] pubdesc keepalive every %ds [%s]", sec, roleStr(t.isExitNode))
-	for t.IsRunning() {
-		<-ticker.C
+	done := t.Done()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-done:
+			return
+		case <-ticker.C:
+		}
+		if !t.IsRunning() {
+			return
+		}
 		if err := t.sendUpdatePublisherTrackDescription(); err != nil {
 			utils.Debugf("[Telemost] pubdesc keepalive stopped: %v [%s]", err, roleStr(t.isExitNode))
 			return
@@ -866,13 +925,17 @@ func (t *TelemostTransport) handleTextMessage(data []byte) {
 	}
 
 	if sh, ok := msg["serverHello"].(map[string]interface{}); ok {
+		// Everything started from one serverHello (the publisher and
+		// subscriber PCs, the publish clocks and the keepalives) belongs to
+		// one generation; a second serverHello ends the first one first.
+		stop := t.newConnectionClocks()
 		t.applyServerHello(sh)
 		if hasUID {
 			t.sendAck(uid)
 		}
 		t.sendUpdateMe()
 		if t.publishKind.publishes() {
-			if err := t.initPublisherPC(); err != nil {
+			if err := t.initPublisherPC(stop); err != nil {
 				utils.Debugf("[Telemost] initPublisherPC: %v", err)
 			}
 		} else {
@@ -881,11 +944,17 @@ func (t *TelemostTransport) handleTextMessage(data []byte) {
 		}
 		// Автоматически отправляем начальные пакеты, не дожидаясь ответов.
 		go func() {
-			time.Sleep(100 * time.Millisecond)
+			if !waitOrStop(stop, 100*time.Millisecond) {
+				return
+			}
 			_ = t.sendUpdatePublisherTrackDescription()
-			time.Sleep(50 * time.Millisecond)
+			if !waitOrStop(stop, 50*time.Millisecond) {
+				return
+			}
 			_ = t.sendSetSlots()
-			time.Sleep(50 * time.Millisecond)
+			if !waitOrStop(stop, 50*time.Millisecond) {
+				return
+			}
 			_ = t.sendSDKCodecsInfo()
 		}()
 		// Keepalives to defeat the SFU's ~28-30s share-forward reclaim on
@@ -897,14 +966,14 @@ func (t *TelemostTransport) handleTextMessage(data []byte) {
 					iv = time.Duration(ms) * time.Millisecond
 				}
 			}
-			utils.SafeGo("telemost.telemetry", func() { t.telemetryLoop(iv) })
+			utils.SafeGo("telemost.telemetry", func() { t.telemetryLoop(iv, stop) })
 		}
 		if sec := slotsKeepaliveSec(); sec > 0 {
-			utils.SafeGo("telemost.slots-keepalive", func() { t.slotsKeepaliveLoop(sec) })
+			utils.SafeGo("telemost.slots-keepalive", func() { t.slotsKeepaliveLoop(sec, stop) })
 		}
 		if v := os.Getenv("TELEMOST_PUBDESC_KEEPALIVE_SEC"); v != "" {
 			if sec, _ := strconv.Atoi(v); sec > 0 {
-				utils.SafeGo("telemost.pubdesc-keepalive", func() { t.pubDescKeepaliveLoop(sec) })
+				utils.SafeGo("telemost.pubdesc-keepalive", func() { t.pubDescKeepaliveLoop(sec, stop) })
 			}
 		}
 		if err := t.initWebRTC(); err != nil {
@@ -1302,7 +1371,12 @@ func (t *TelemostTransport) logSelectedPair(pc *webrtc.PeerConnection, role stri
 	it.OnSelectedCandidatePairChange(show)
 }
 
-func (t *TelemostTransport) initPublisherPC() error {
+func (t *TelemostTransport) initPublisherPC(stop <-chan struct{}) error {
+	// A serverHello on a reconnected WebSocket builds a new publisher PC:
+	// end the previous one and its publish clocks instead of leaking both.
+	if old := t.pubPC(); old != nil {
+		_ = old.Close()
+	}
 	iceServers := t.serverConfig.iceServers
 	if len(iceServers) == 0 {
 		iceServers = []webrtc.ICEServer{{URLs: []string{"stun:stun.rtc.yandex.net:3478"}}}
@@ -1331,7 +1405,7 @@ func (t *TelemostTransport) initPublisherPC() error {
 	if err != nil {
 		return fmt.Errorf("create publisher PC: %w", err)
 	}
-	t.publisherPC = pc
+	t.publisherPC.Store(pc)
 	t.pubSeq.Store(1)
 	t.trackReady.Store(false)
 	t.publishMode = parsePublishMode(os.Getenv("TELEMOST_PUBLISH"))
@@ -1401,7 +1475,7 @@ func (t *TelemostTransport) initPublisherPC() error {
 			return fmt.Errorf("replace audio track: %w", err)
 		}
 		t.audioTrack = audioTrack
-		utils.SafeGo("telemost.audio-keepalive", t.runAudioPublisherKeepalive)
+		utils.SafeGo("telemost.audio-keepalive", func() { t.runAudioPublisherKeepalive(stop) })
 	}
 
 	// Video transceiver created sendonly, so Pion emits "a=sendonly" instead of
@@ -1516,14 +1590,14 @@ func (t *TelemostTransport) initPublisherPC() error {
 	// keep the track warm at a fixed frame rate. Real tunnel bytes ride on top
 	// of this via sendBatch; the filler frames are what make the stream look
 	// alive between packets.
-	go t.runPublisherKeepalive()
+	go t.runPublisherKeepalive(stop)
 
 	// TELEMOST_DC_PROBE=1 answers a question the logs could not: does the SFU
 	// forward DataChannel messages between participants, or only open the
 	// channel and leave it one-way? Nothing ever wrote to the channel, so a
 	// forwarded message and a silently dropped one were indistinguishable.
 	if envOrDefault("TELEMOST_DC_PROBE", "") != "" {
-		go t.runDataChannelProbe()
+		go t.runDataChannelProbe(stop)
 	}
 
 	offer, err := pc.CreateOffer(nil)
@@ -1635,7 +1709,8 @@ func (t *TelemostTransport) layerDesc() string {
 }
 
 func (t *TelemostTransport) handlePublisherAnswer(ans map[string]interface{}) {
-	if t.publisherPC == nil {
+	pc := t.pubPC()
+	if pc == nil {
 		return
 	}
 	sdpStr, ok := ans["sdp"].(string)
@@ -1650,7 +1725,7 @@ func (t *TelemostTransport) handlePublisherAnswer(ans map[string]interface{}) {
 	}
 	// SetRemoteDescription с ОРИГИНАЛЬНЫМ answer от SFU.
 	// Pion сверяет с локальным SDP (без a=content), m-line-структура совпадает.
-	if err := t.publisherPC.SetRemoteDescription(webrtc.SessionDescription{
+	if err := pc.SetRemoteDescription(webrtc.SessionDescription{
 		Type: webrtc.SDPTypeAnswer, SDP: sdpStr,
 	}); err != nil {
 		utils.Debugf("[Telemost] publisher SetRemote: %v", err)
@@ -1779,7 +1854,7 @@ func (t *TelemostTransport) nextShareTS() uint32 {
 	}
 }
 
-func (t *TelemostTransport) runPublisherKeepalive() {
+func (t *TelemostTransport) runPublisherKeepalive(stop <-chan struct{}) {
 	if !t.sharingTrack.WaitBound(10 * time.Second) {
 		return
 	}
@@ -1805,7 +1880,15 @@ func (t *TelemostTransport) runPublisherKeepalive() {
 	idleEvery := fillerEvery()
 	sent, tick := 0, 0
 	lastLog := time.Now()
-	for range ticker.C {
+	done := t.Done()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-done:
+			return
+		case <-ticker.C:
+		}
 		if !t.IsRunning() || !t.trackReady.Load() {
 			continue
 		}
@@ -1952,7 +2035,7 @@ func summarizeMediaDirections(sdpStr string) string {
 // live rather than a one-off burst.
 func (t *TelemostTransport) runPublisherRTCP() {
 	track := t.sharingTrack
-	pc := t.publisherPC
+	pc := t.pubPC()
 	if track == nil || pc == nil {
 		return
 	}
@@ -2121,7 +2204,7 @@ func (t *TelemostTransport) summarizeRTCP(b []byte) (reports, events string) {
 func (t *TelemostTransport) logPublisherStats() {
 	for i := 0; i < 8; i++ {
 		time.Sleep(time.Second)
-		pc := t.publisherPC
+		pc := t.pubPC()
 		if pc == nil {
 			return
 		}
@@ -2150,6 +2233,11 @@ func (t *TelemostTransport) logPublisherStats() {
 }
 
 func (t *TelemostTransport) initWebRTC() error {
+	// A serverHello on a reconnected WebSocket builds a new subscriber PC;
+	// close the old one so its tracks and readers end with it.
+	if old := t.subPC(); old != nil {
+		_ = old.Close()
+	}
 	iceServers := t.serverConfig.iceServers
 	if len(iceServers) == 0 {
 		iceServers = []webrtc.ICEServer{{URLs: []string{"stun:stun.rtc.yandex.net:3478"}}}
@@ -2228,7 +2316,7 @@ func (t *TelemostTransport) initWebRTC() error {
 		}
 	}
 
-	t.subscriberPC = pc
+	t.subscriberPC.Store(pc)
 	t.subSeq.Store(1)
 	t.sdpSemantics = webrtc.SDPSemanticsUnifiedPlan
 
@@ -2345,7 +2433,7 @@ func removeSSRCGroups(sdpStr string) string {
 }
 
 func (t *TelemostTransport) handleSubscriberOffer(offer map[string]interface{}) {
-	if t.subscriberPC == nil {
+	if t.subPC() == nil {
 		if err := t.initWebRTC(); err != nil {
 			utils.Debugf("[Telemost] initWebRTC: %v", err)
 			return
@@ -2382,9 +2470,9 @@ func (t *TelemostTransport) handleSubscriberOffer(offer map[string]interface{}) 
 	if detected == webrtc.SDPSemanticsUnifiedPlan {
 		sdpStr = removeSSRCGroups(sdpStr)
 	}
-	if t.sdpSemantics != detected && t.subscriberPC != nil {
+	if t.sdpSemantics != detected && t.subPC() != nil {
 		utils.Debugf("[Telemost] recreating subscriber PC with %v", detected)
-		t.subscriberPC.Close()
+		_ = t.subPC().Close()
 		iceServers := t.serverConfig.iceServers
 		if len(iceServers) == 0 {
 			iceServers = []webrtc.ICEServer{{URLs: []string{"stun:stun.rtc.yandex.net:3478"}}}
@@ -2403,7 +2491,7 @@ func (t *TelemostTransport) handleSubscriberOffer(offer map[string]interface{}) 
 			utils.Debugf("[Telemost] recreate subscriber PC: %v", err)
 			return
 		}
-		t.subscriberPC = pc
+		t.subscriberPC.Store(pc)
 		t.sdpSemantics = detected
 		pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 			utils.Debugf("[Telemost] 🎥 remote track: kind=%s id=%s codec=%s [%s]",
@@ -2425,20 +2513,24 @@ func (t *TelemostTransport) handleSubscriberOffer(offer map[string]interface{}) 
 		})
 	}
 
-	if err := t.subscriberPC.SetRemoteDescription(webrtc.SessionDescription{
+	sub := t.subPC()
+	if sub == nil {
+		return
+	}
+	if err := sub.SetRemoteDescription(webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer, SDP: sdpStr,
 	}); err != nil {
 		utils.Debugf("[Telemost] subscriber SetRemote: %v", err)
 		return
 	}
-	answer, err := t.subscriberPC.CreateAnswer(nil)
+	answer, err := sub.CreateAnswer(nil)
 	if err != nil {
 		utils.Debugf("[Telemost] subscriber CreateAnswer: %v", err)
 		return
 	}
 	// Форсируем recvonly для video, чтобы SFU создал subscriber video-track.
 	answer.SDP = forceRecvonlyVideo(answer.SDP)
-	if err := t.subscriberPC.SetLocalDescription(answer); err != nil {
+	if err := sub.SetLocalDescription(answer); err != nil {
 		utils.Debugf("[Telemost] subscriber SetLocal: %v", err)
 		return
 	}
@@ -2492,9 +2584,9 @@ func (t *TelemostTransport) sendICECandidate(candidate *webrtc.ICECandidate, tar
 
 func (t *TelemostTransport) handleICECandidate(m map[string]interface{}) {
 	target, _ := m["target"].(string)
-	pc := t.subscriberPC
+	pc := t.subPC()
 	if target == "PUBLISHER" {
-		pc = t.publisherPC
+		pc = t.pubPC()
 	}
 	if pc == nil {
 		return
@@ -2884,7 +2976,7 @@ func audioFillerPayload(seq int) []byte {
 // across it rather than bursting them, filler when the queue is empty), at
 // Opus's own native 20ms packetization interval instead of a video frame
 // interval.
-func (t *TelemostTransport) runAudioPublisherKeepalive() {
+func (t *TelemostTransport) runAudioPublisherKeepalive(stop <-chan struct{}) {
 	if !t.audioTrack.WaitBound(10 * time.Second) {
 		return
 	}
@@ -2893,7 +2985,15 @@ func (t *TelemostTransport) runAudioPublisherKeepalive() {
 	defer ticker.Stop()
 	sent := 0
 	lastLog := time.Now()
-	for range ticker.C {
+	done := t.Done()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-done:
+			return
+		case <-ticker.C:
+		}
 		if !t.IsRunning() || !t.trackReady.Load() {
 			continue
 		}
@@ -2964,7 +3064,7 @@ func (t *TelemostTransport) sendAudioFrame(wire []byte) error {
 // SFUs gate the forwarded bitrate on REMB rather than (or in addition to) TWCC;
 // this opens that valve. Our datacenter downlink genuinely handles the value.
 func (t *TelemostTransport) sendREMBLoop(mediaSSRC webrtc.SSRC, bps uint64) {
-	pc := t.subscriberPC
+	pc := t.subPC()
 	if pc == nil {
 		return
 	}
@@ -3173,7 +3273,7 @@ const defaultPingIntervalMs = 5000
 // telemetryConfiguration.sendingInterval it sends a "telemetry" signaling
 // message carrying getStats() of both PeerConnections as JSON strings.
 // TELEMOST_TELEMETRY=0 disables it.
-func (t *TelemostTransport) telemetryLoop(interval time.Duration) {
+func (t *TelemostTransport) telemetryLoop(interval time.Duration, stop <-chan struct{}) {
 	if interval < 2*time.Second {
 		interval = 10 * time.Second
 	}
@@ -3208,15 +3308,18 @@ func (t *TelemostTransport) telemetryLoop(interval time.Duration) {
 	}
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
+	done := t.Done()
 	for {
 		select {
-		case <-t.Done():
+		case <-stop:
+			return
+		case <-done:
 			return
 		case <-tick.C:
 		}
 		body := map[string]interface{}{
-			"publisherRawStatsReport":  collect(t.publisherPC, false),
-			"subscriberRawStatsReport": collect(t.subscriberPC, true),
+			"publisherRawStatsReport":  collect(t.pubPC(), false),
+			"subscriberRawStatsReport": collect(t.subPC(), true),
 			"roomAgentRawStatsReport":  []string{},
 			"eventsReport":             []interface{}{},
 			"customStats": map[string]interface{}{
@@ -3358,7 +3461,7 @@ func (t *TelemostTransport) observeInboundDataChannel(pc *webrtc.PeerConnection)
 // to carry a sharing payload over this channel. But the only evidence available
 // before this probe was that the channel opened, and opening proves nothing
 // about whether the other participant ever receives what we write.
-func (t *TelemostTransport) runDataChannelProbe() {
+func (t *TelemostTransport) runDataChannelProbe(stop <-chan struct{}) {
 	dc := t.sharingDC
 	if dc == nil {
 		utils.Debugf("[Telemost] DC probe: no sharing DataChannel [%s]", roleStr(t.isExitNode))
@@ -3366,7 +3469,9 @@ func (t *TelemostTransport) runDataChannelProbe() {
 	}
 	for seq := 0; ; seq++ {
 		if dc.ReadyState() != webrtc.DataChannelStateOpen {
-			time.Sleep(200 * time.Millisecond)
+			if !waitOrStop(stop, 200*time.Millisecond) {
+				return
+			}
 			continue
 		}
 		payload := []byte(fmt.Sprintf("dc-probe-%s-%d", roleStr(t.isExitNode), seq))
@@ -3376,6 +3481,18 @@ func (t *TelemostTransport) runDataChannelProbe() {
 			utils.Debugf("[Telemost] DC probe -> %d bytes: %q [%s]",
 				len(payload), truncHex(payload, 24), roleStr(t.isExitNode))
 		}
-		time.Sleep(time.Second)
+		if !waitOrStop(stop, time.Second) {
+			return
+		}
+	}
+}
+
+// waitOrStop sleeps d and reports false when stop closed first.
+func waitOrStop(stop <-chan struct{}, d time.Duration) bool {
+	select {
+	case <-stop:
+		return false
+	case <-time.After(d):
+		return true
 	}
 }

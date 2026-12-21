@@ -458,6 +458,12 @@ func (s *StripedTransport) Start() error {
 
 func (s *StripedTransport) Stop() error {
 	s.stopOnce.Do(func() { close(s.done) })
+	// A group that lends lanes (Telemost) runs background goroutines of its
+	// own; it has to stop them with the stripe, or every tunnel restart
+	// leaves another group ticking and logging forever.
+	if g, ok := s.src.(interface{ StopGroup() }); ok {
+		g.StopGroup()
+	}
 	var wg sync.WaitGroup
 	lanes, _ := s.snapshotLanes()
 	for _, l := range lanes {

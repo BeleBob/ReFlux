@@ -52,6 +52,7 @@ func TestLaneTagRoundTrip(t *testing.T) {
 // watches only the newest client group, lane i on lane i.
 func TestGroupWatchesTheNewestPeerGroup(t *testing.T) {
 	g := NewTelemostGroup("", "https://telemost.yandex.ru/j/1", 3, true, transport.DefaultConfig())
+	t.Cleanup(g.StopGroup)
 	now := time.Now()
 	parts := map[string]tmPart{}
 	add := func(id string, tag laneTag) {
@@ -68,6 +69,12 @@ func TestGroupWatchesTheNewestPeerGroup(t *testing.T) {
 		l.lane.parts = parts
 	}
 	g.mu.Unlock()
+	// The peer clock only considers lanes that are in the room.
+	for _, l := range g.lanes {
+		if err := l.BaseTransport.Start(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	g.recompute()
 	for i, l := range g.lanes {
 		l.lane.mu.Lock()
