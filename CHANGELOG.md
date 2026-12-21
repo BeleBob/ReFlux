@@ -58,6 +58,27 @@ All notable changes to the OpenFlux core. Format loosely follows
   first 20 s) and reaches the usual rate once the lanes are back, so the park is
   off by default.
 
+### Fixed
+
+- **A stopped Telemost lane no longer leaves goroutines behind.** The publish
+  clock ran a 120 fps ticker that ignored `Stop`, so every lane ever created
+  (a tunnel restart, a rejoin, an idle park) kept ticking for the life of the
+  process — on a phone that is the CPU never going idle and the phone heating
+  with the screen off. The 50 fps audio publish clock had the same loop. The
+  group's peer clock and idle park also never stopped with the stripe; they
+  now end through `TelemostGroup.StopGroup` (called by `StripedTransport.Stop`)
+  and stopped lanes are skipped by the peer clock and the stall watchdog, so
+  a stopped group no longer logs "joining the room again" every 45 s for lanes
+  that are gone. A reconnected WebSocket closes the previous publisher and
+  subscriber PeerConnections instead of leaking them.
+- **Phone clients default Telemost to fewer lanes and park the extras.** Each
+  Telemost lane is a separate SFU subscription costing ~93 KB/s and ~975
+  packets/s on the wire even in an idle tunnel; the phone app's profile could
+  not carry transport params, so a phone ran up to six lanes. `mobile` now
+  defaults a client's telemost params to `stripes: 1`, `stripes_max: 3` and
+  `idle_park: 300` (an explicit profile param still wins), as the operator
+  guide already recommended for phones.
+
 ## [0.13.0] / node-v1.6.0 - 2026-10-16
 
 node-install.sh installs **node-v1.6.0** from **p1neappleXpress/OpenFlux**.
