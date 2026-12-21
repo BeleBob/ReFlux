@@ -237,7 +237,7 @@ func TestPublisherClocksStopWithLane(t *testing.T) {
 			if err := c.setup(tr); err != nil {
 				t.Fatal(err)
 			}
-			stop := tr.newPublisherClocks()
+			stop := tr.newConnectionClocks()
 			finished := make(chan struct{})
 			go func() {
 				c.start(tr, stop)()
@@ -253,6 +253,35 @@ func TestPublisherClocksStopWithLane(t *testing.T) {
 				t.Fatal("the publish clock kept ticking after the lane stopped")
 			}
 		})
+	}
+}
+
+// Every serverHello starts its own generation of per-connection goroutines
+// and ends the previous one; Stop ends the last one too.
+func TestConnectionGenerationStop(t *testing.T) {
+	tr := NewTelemostTransport("", "https://telemost.yandex.ru/j/1", false, transport.DefaultConfig())
+	first := tr.newConnectionClocks()
+	second := tr.newConnectionClocks()
+	select {
+	case <-first:
+	default:
+		t.Fatal("a new serverHello generation did not stop the previous one")
+	}
+	select {
+	case <-second:
+		t.Fatal("the new generation was stopped before it ran")
+	default:
+	}
+	if err := tr.BaseTransport.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-second:
+	default:
+		t.Fatal("Stop did not end the connection generation")
 	}
 }
 
