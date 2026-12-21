@@ -296,11 +296,43 @@ func classicParams(transportType, documentURL, maxToken, maxUid string) map[stri
 	return params
 }
 
+// phoneParams tunes a client carrier for the phone, which runs on battery.
+// Telemost is the one carrier that costs the phone for every lane it keeps:
+// each lane is a separate SFU subscription with ~975 packets/s and ~93 KB/s
+// on the wire even when the tunnel is idle, its own WebRTC peer connections
+// and publish clock, and the SFU pads every stream many times over. On a
+// phone that is heat and radio time with the screen off, so a phone client
+// defaults to one lane at start, at most three under load, and parks the
+// extra lanes after five minutes without data (they come back on the first
+// real traffic, 2-5 s). An explicit param in the profile always wins.
+func phoneParams(typ string, params map[string]interface{}) map[string]interface{} {
+	if typ != "telemost" {
+		return params
+	}
+	out := make(map[string]interface{}, len(params)+3)
+	for k, v := range params {
+		out[k] = v
+	}
+	if _, ok := out["stripes"]; !ok {
+		out["stripes"] = "1"
+	}
+	if _, ok := out["stripes_max"]; !ok {
+		out["stripes_max"] = "3"
+	}
+	if _, ok := out["idle_park"]; !ok {
+		out["idle_park"] = "300"
+	}
+	return out
+}
+
 // newRawTransport builds one carrier, like the CLI's transportFactory.
 // params: "token"/"uid" for oneme, "dial" (host:port) for direct; on the
 // exit side (exit) direct listens on "listen", or on "dial" when only that
 // is set, since a profile keeps one address per transport.
 func newRawTransport(typ, url string, params map[string]interface{}, config transport.TransportConfig, exit bool) (transport.Transport, error) {
+	if !exit {
+		params = phoneParams(typ, params)
+	}
 	return registry.New(typ, url, params, registry.Options{
 		Base:         config,
 		IsExit:       exit,
