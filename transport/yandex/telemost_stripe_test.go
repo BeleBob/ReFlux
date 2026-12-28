@@ -85,3 +85,89 @@ func TestGroupWatchesTheNewestPeerGroup(t *testing.T) {
 		}
 	}
 }
+
+// A lane that joined the room again (a rejoin, an idle wake) keeps its tag
+// and gets a new participant id, while the SFU keeps listing the old
+// participant as a streaming ghost. The peer clock must count the lane once,
+// watch the fresh participant, and ask the stripe for a lane only when a
+// genuinely new peer lane appears (the node grew from three to six lanes
+// after phone rejoins).
+func TestGroupCountsRejoinedPeerLanesOnce(t *testing.T) {
+	g := NewTelemostGroup("", "https://telemost.yandex.ru/j/1", 3, true, transport.DefaultConfig())
+	t.Cleanup(g.StopGroup)
+	lanes := g.Lanes()
+	for _, l := range lanes {
+		if err := l.(*TelemostTransport).BaseTransport.Start(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	grew := make(chan struct{}, 4)
+	now := time.Now()
+	parts := map[string]tmPart{}
+	for i := 0; i < 3; i++ {
+		id := string(rune('a' + i))
+		parts["old-"+id] = tmPart{
+			streaming: true, since: now.Add(-2 * time.Minute),
+			tag: laneTag{role: "client", group: "cafe0001", start: 500, index: i}, tagged: true,
+		}
+	}
+	g.mu.Lock()
+	g.grow = func() { grew <- struct{}{} }
+	for _, l := range g.lanes {
+		l.lane.mu.Lock()
+		l.lane.parts = parts
+		l.lane.mu.Unlock()
+	}
+	g.mu.Unlock()
+
+	g.recompute()
+	for i, l := range g.lanes {
+		l.lane.mu.Lock()
+		got := l.lane.target
+		l.lane.mu.Unlock()
+		if want := "old-" + string(rune('a'+i)); got != want {
+			t.Errorf("lane %d watches %q, want %q", i, got, want)
+		}
+	}
+
+	// The phone lanes joined again under the same tags; the old participants
+	// stay listed as streaming ghosts.
+	g.mu.Lock()
+	for i := 0; i < 3; i++ {
+		id := string(rune('a' + i))
+		parts["new-"+id] = tmPart{
+			streaming: true, since: now.Add(-10 * time.Second),
+			tag: laneTag{role: "client", group: "cafe0001", start: 500, index: i}, tagged: true,
+		}
+	}
+	g.mu.Unlock()
+
+	g.recompute()
+	for i, l := range g.lanes {
+		l.lane.mu.Lock()
+		got := l.lane.target
+		l.lane.mu.Unlock()
+		if want := "new-" + string(rune('a'+i)); got != want {
+			t.Errorf("lane %d watches %q, want the fresh participant %q", i, got, want)
+		}
+	}
+	select {
+	case <-grew:
+		t.Fatal("the stripe grew for peer lanes that are already covered")
+	default:
+	}
+
+	// A fourth, genuinely distinct peer lane still asks for a new lane.
+	g.mu.Lock()
+	parts["new-d"] = tmPart{
+		streaming: true, since: now.Add(-5 * time.Second),
+		tag: laneTag{role: "client", group: "cafe0001", start: 500, index: 3}, tagged: true,
+	}
+	g.mu.Unlock()
+	g.recompute()
+	select {
+	case <-grew:
+	default:
+		t.Fatal("a fourth distinct peer lane did not ask for another lane")
+	}
+}

@@ -75,6 +75,35 @@ func TestTelemostLaneCount(t *testing.T) {
 	}
 }
 
+// A Telemost stripe defaults to three lanes at most (the phone's ceiling
+// under load); stripes_max or TELEMOST_STRIPES_MAX raises the limit, never
+// below the starting lane count.
+func TestTelemostLaneLimit(t *testing.T) {
+	t.Setenv("TELEMOST_STRIPES_MAX", "")
+	cases := []struct {
+		param string
+		n     int
+		want  int
+	}{
+		{"", 3, 3},
+		{"", 1, 3},
+		{"5", 3, 5},
+		{"2", 2, 2},
+		{"2", 3, 3},
+		{"junk", 3, 3},
+		{"0", 3, 3},
+	}
+	for _, c := range cases {
+		if got := telemostLaneLimit(c.param, c.n); got != c.want {
+			t.Errorf("telemostLaneLimit(%q, %d) = %d, want %d", c.param, c.n, got, c.want)
+		}
+	}
+	t.Setenv("TELEMOST_STRIPES_MAX", "7")
+	if got := telemostLaneLimit("5", 3); got != 7 {
+		t.Errorf("TELEMOST_STRIPES_MAX override = %d, want 7", got)
+	}
+}
+
 func TestEveryListedTypeIsKnown(t *testing.T) {
 	for _, typ := range Types {
 		_, err := New(typ, "x", map[string]interface{}{"dial": "127.0.0.1:1", "path": "/nope", "pubkey": strings.Repeat("00", 32)}, opts())
