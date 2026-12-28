@@ -67,6 +67,10 @@ All notable changes to the OpenFlux core. Format loosely follows
 
 ### Fixed
 
+- **Telemost filler frames no longer look like a classic-mode peer.** The
+  carrier sends a 30 fps empty batch-v2 frame to keep its track alive; a
+  Session-only peer took it for a classic frame and warned about updating the
+  other side. The empty filler is dropped silently by the frame demux.
 - **A Telemost lane that joined the room again is counted once.** A rejoin or
   idle wake keeps the lane's tag but gets a new participant id, and the SFU
   keeps listing the old participant as a streaming ghost for a while. The peer
