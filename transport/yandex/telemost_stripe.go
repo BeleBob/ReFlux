@@ -33,7 +33,8 @@ func NewTelemostGroup(cookies, conferenceURL string, n int, isExitNode bool, con
 	g := &TelemostGroup{cookies: cookies, url: conferenceURL, isExit: isExitNode, config: config,
 		id: uuid.New().String()[:8], start: time.Now().UnixMilli(),
 		stallAfter: laneStallAfter, stallCooldown: laneStallCooldown,
-		done: make(chan struct{})}
+		idlePark: defaultIdlePark(isExitNode),
+		done:     make(chan struct{})}
 	for i := 0; i < n; i++ {
 		g.newLane()
 	}
@@ -84,7 +85,7 @@ type TelemostGroup struct {
 	swap          func(int, transport.Transport) // SetSwapHook
 	growing       atomic.Bool
 	silent        map[string]time.Time // peers a lane watched and got nothing from
-	idlePark      time.Duration        // SetIdlePark; 0 falls back to TELEMOST_IDLE_PARK_SEC
+	idlePark      time.Duration        // SetIdlePark; default for an exit, 0 falls back to TELEMOST_IDLE_PARK_SEC
 	stallMu       sync.Mutex
 	revived       map[int]time.Time // per lane index: when it last joined again (telemost_stall.go)
 	stallAfter    time.Duration     // SetStall; 0 when the watchdog is off
@@ -343,29 +344,51 @@ func (g *TelemostGroup) recompute() {
 	}
 	var peers, quiet []string
 	settled := 0
-	for id, p := range seen {
-		if !p.streaming || p.gone || own[id] {
-			continue
+	if tagged {
+		// A lane that joined again (a rejoin, a wake from the idle park)
+		// keeps its tag but gets a new participant id, while the SFU keeps
+		// listing the old participant as a streaming ghost. Count each lane
+		// tag once and watch its freshest participant, or the ghosts both
+		// inflate the peer count and keep a lane subscribed to a dead stream.
+		chosen := map[laneTag]string{}
+		for id, p := range seen {
+			if !p.streaming || p.gone || own[id] || !p.tagged ||
+				p.tag.role != best.role || p.tag.group != best.group || p.tag.start != best.start {
+				continue
+			}
+			if prev, ok := chosen[p.tag]; !ok || newerParticipant(id, p, prev, seen[prev]) {
+				chosen[p.tag] = id
+			}
 		}
-		if tagged && (!p.tagged || p.tag.group != best.group) {
-			continue // a lane of an earlier run, someone else, or our own role
-		}
-		if _, silent := g.silent[id]; silent && !tagged {
-			quiet = append(quiet, id)
-			continue
-		}
-		peers = append(peers, id)
-		if time.Since(p.since) >= peerSettle || tagged {
+		for _, id := range chosen {
+			peers = append(peers, id)
 			settled++
 		}
-	}
-	if tagged {
 		// Lane i of ours to lane i of theirs where it can: a stable order.
-		sort.Slice(peers, func(i, j int) bool { return seen[peers[i]].tag.index < seen[peers[j]].tag.index })
+		sort.Slice(peers, func(i, j int) bool {
+			a, b := seen[peers[i]].tag, seen[peers[j]].tag
+			if a.index != b.index {
+				return a.index < b.index
+			}
+			return peers[i] < peers[j]
+		})
 	} else {
+		for id, p := range seen {
+			if !p.streaming || p.gone || own[id] {
+				continue
+			}
+			if _, silent := g.silent[id]; silent {
+				quiet = append(quiet, id)
+				continue
+			}
+			peers = append(peers, id)
+			if time.Since(p.since) >= peerSettle {
+				settled++
+			}
+		}
 		sort.Strings(peers)
+		sort.Strings(quiet)
 	}
-	sort.Strings(quiet)
 	peers = append(peers, quiet...) // the silent ones only if nothing else is left
 	lanes := append([]*TelemostTransport(nil), g.lanes...)
 	grow := g.grow
@@ -453,6 +476,17 @@ func (g *TelemostGroup) recompute() {
 	if marked {
 		g.recompute()
 	}
+}
+
+// newerParticipant reports whether participant a is fresher than b for the
+// same lane tag. A lane that joined the room again keeps its tag but gets a
+// new participant id; since is when each participant was first seen
+// streaming, so the earlier one is the ghost left from its previous place.
+func newerParticipant(aID string, a tmPart, bID string, b tmPart) bool {
+	if !a.since.Equal(b.since) {
+		return a.since.After(b.since)
+	}
+	return aID < bID
 }
 
 // silentAfter is how long a lane may watch a peer and receive nothing before
