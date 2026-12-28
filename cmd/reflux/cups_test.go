@@ -11,7 +11,40 @@ import (
 
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/transport/cupsonline"
+	"github.com/p1neappleXpress/OpenFlux/transport/ipc"
 )
+
+// resetCupsUsed forgets which clients used cups.online rooms in this
+// process, before and after a test.
+func resetCupsUsed(t *testing.T) {
+	t.Helper()
+	clear := func() {
+		cupsUsedCache.Lock()
+		cupsUsedCache.m, cupsUsedCache.savedAt = map[string]time.Time{}, time.Time{}
+		cupsUsedCache.Unlock()
+	}
+	clear()
+	t.Cleanup(clear)
+}
+
+// phoneStatus feeds a node status for phone: online over mail.ru, and
+// either in its cups.online rooms too or attached to them without a peer.
+func phoneStatus(t *testing.T, s Store, now time.Time, inCups bool) {
+	t.Helper()
+	c, err := s.Get("phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cupsLink := ipc.LinkStatus{Name: "cupsonline", Attached: true, Live: inCups}
+	if inCups {
+		cupsLink.HeardMs = now.UnixMilli()
+	}
+	s.markSeen([]string{"phone"}, now)
+	s.observeCups(c, ipc.StatusPayload{Connected: true, Links: []ipc.LinkStatus{
+		{Name: "mailru", Attached: true, Live: true, HeardMs: now.UnixMilli()},
+		cupsLink,
+	}}, now)
+}
 
 // roomsMaker makes room lists for fakeEgressCheck, numbered, until fail.
 func roomsMaker(t *testing.T) (made *int, fail *error) {
@@ -88,6 +121,7 @@ func TestClientGetsRooms(t *testing.T) {
 // never a pool document, and goes to no dead list.
 func TestGoneRoomsAreReplaced(t *testing.T) {
 	resetSeen(t)
+	resetCupsUsed(t)
 	s := Store{Root: t.TempDir()}
 	writeFile(t, s.poolPath(), "mailru "+docC+"\n")
 	if _, err := s.Add("phone", "mailru", testURL); err != nil {
@@ -103,7 +137,7 @@ func TestGoneRoomsAreReplaced(t *testing.T) {
 	c, _ := s.Get("phone")
 	old := c.Docs()[c.cupsIndex()]
 
-	s.markSeen([]string{"phone"}, now)
+	phoneStatus(t, s, now, true)
 	fakeEgressCheck(t, old.URL)
 	changes, changed, err := s.checkDocs(now)
 	if err != nil || !changed || len(changes) != 1 {
@@ -134,6 +168,7 @@ func TestGoneRoomsAreReplaced(t *testing.T) {
 // stays on mail.ru; the next tries wait cupsRetry, the doctor says why.
 func TestNoRoomsFromCups(t *testing.T) {
 	resetSeen(t)
+	resetCupsUsed(t)
 	s := Store{Root: t.TempDir()}
 	if _, err := s.Add("phone", "mailru", testURL); err != nil {
 		t.Fatal(err)
@@ -146,7 +181,7 @@ func TestNoRoomsFromCups(t *testing.T) {
 	old := c.Docs()[c.cupsIndex()]
 
 	*fail = errors.New("could not create any room: GET room status 429")
-	s.markSeen([]string{"phone"}, now)
+	phoneStatus(t, s, now, true)
 	fakeEgressCheck(t, old.URL)
 	changes, changed, err := s.checkDocs(now)
 	if err != nil || !changed || len(changes) != 1 || changes[0].New != nil || changes[0].Err == nil {
@@ -191,6 +226,7 @@ func TestNoRoomsFromCups(t *testing.T) {
 // why, and rooms the owner asks for by hand still go.
 func TestFreshCupDeathsPauseRooms(t *testing.T) {
 	resetSeen(t)
+	resetCupsUsed(t)
 	s := Store{Root: t.TempDir()}
 	if _, err := s.Add("phone", "mailru", testURL); err != nil {
 		t.Fatal(err)
@@ -203,7 +239,7 @@ func TestFreshCupDeathsPauseRooms(t *testing.T) {
 	}
 	c, _ := s.Get("phone")
 	dead := c.Docs()[c.cupsIndex()]
-	s.markSeen([]string{"phone"}, now)
+	phoneStatus(t, s, now, true)
 
 	// The set is gone two minutes after it was made: the first quick death
 	// still gets new rooms.
@@ -213,7 +249,7 @@ func TestFreshCupDeathsPauseRooms(t *testing.T) {
 	}
 	c, _ = s.Get("phone")
 	dead = c.Docs()[c.cupsIndex()]
-	s.markSeen([]string{"phone"}, now.Add(2*time.Minute))
+	phoneStatus(t, s, now.Add(2*time.Minute), true)
 
 	// The next one too: the pause, no new rooms, the client keeps its
 	// documents.
@@ -271,6 +307,7 @@ func TestFreshCupDeathsPauseRooms(t *testing.T) {
 // and the next check after it connects gives it rooms.
 func TestUnusedRoomDeathsDoNotPause(t *testing.T) {
 	resetSeen(t)
+	resetCupsUsed(t)
 	s := Store{Root: t.TempDir()}
 	if _, err := s.Add("phone", "mailru", testURL); err != nil {
 		t.Fatal(err)
@@ -343,6 +380,133 @@ func TestUnusedRoomDeathsDoNotPause(t *testing.T) {
 	}
 	if c, _ := s.Get("phone"); c.cupsIndex() < 0 || len(c.Docs()) != 2 {
 		t.Errorf("client after: %+v", c)
+	}
+}
+
+// A client online over other carriers without ever entering its cups
+// rooms is not using them: rooms gone after that are idle, not a quick
+// death and no pause; new rooms wait cupsIdleRetry after the death.
+func TestOnlineOutsideCupsIsIdle(t *testing.T) {
+	resetSeen(t)
+	resetCupsUsed(t)
+	s := Store{Root: t.TempDir()}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	made, _ := roomsMaker(t)
+	fakeEgressCheck(t)
+	now := time.Now().Truncate(time.Second)
+	if changes, _, err := s.checkDocs(now); err != nil || len(changes) != 1 || changes[0].New == nil {
+		t.Fatalf("rooms: %+v %v", changes, err)
+	}
+	// The client is online over mail.ru the whole time, never in the rooms.
+	phoneStatus(t, s, now, false)
+	phoneStatus(t, s, now.Add(15*time.Minute), false)
+	c, _ := s.Get("phone")
+	dead := c.Docs()[c.cupsIndex()]
+
+	calls := fakeEgressCheck(t, dead.URL)
+	changes, changed, err := s.checkDocs(now.Add(15 * time.Minute))
+	if err != nil || !changed || len(changes) != 1 || changes[0].New != nil || changes[0].Err == nil {
+		t.Fatalf("idle death: %+v %v %v", changes, changed, err)
+	}
+	if id, _ := docChangeMessage(changes[0]); id != "docs.cups.idle" {
+		t.Errorf("message %s", id)
+	}
+	for _, call := range *calls {
+		if strings.Contains(call, "create-rooms") {
+			t.Errorf("rooms asked for on an idle death: %v", *calls)
+		}
+	}
+	if c, _ := s.Get("phone"); c.cupsIndex() >= 0 {
+		t.Errorf("the client kept dead rooms: %+v", c)
+	}
+	st, _ := s.loadDocsState()
+	if st.Cups.Quick != 0 || !st.Cups.Paused.IsZero() || st.Cups.Unused.IsZero() || st.Cups.IdleUntil.IsZero() {
+		t.Errorf("cups state %+v", st.Cups)
+	}
+	d := &doctor{}
+	d.cups(s)
+	if len(d.findings) != 0 {
+		t.Errorf("doctor %+v", d.findings)
+	}
+
+	// Online on other carriers within the idle retry: no new rooms asked.
+	calls = fakeEgressCheck(t)
+	for _, at := range []time.Time{now.Add(30 * time.Minute), now.Add(60 * time.Minute)} {
+		phoneStatus(t, s, at, false)
+		if changes, _, err := s.checkDocs(at); err != nil || len(changes) != 0 {
+			t.Errorf("check at %v: %+v %v", at, changes, err)
+		}
+	}
+	for _, call := range *calls {
+		if strings.Contains(call, "create-rooms") {
+			t.Errorf("rooms asked for within the idle retry: %v", *calls)
+		}
+	}
+	if *made != 1 {
+		t.Errorf("sets made within the idle retry: %d", *made)
+	}
+
+	// After the retry the rooms are made again and the state is cleared.
+	at := now.Add(15*time.Minute + cupsIdleRetry + time.Minute)
+	fakeEgressCheck(t)
+	phoneStatus(t, s, at, false)
+	changes, changed, err = s.checkDocs(at)
+	if err != nil || !changed || len(changes) != 1 || !changes[0].Cups || changes[0].New == nil {
+		t.Fatalf("rooms after the idle retry: %+v %v %v", changes, changed, err)
+	}
+	st, _ = s.loadDocsState()
+	if st.Cups.Quick != 0 || !st.Cups.Paused.IsZero() || !st.Cups.IdleUntil.IsZero() || *made != 2 {
+		t.Errorf("cups state after retry %+v (%d made)", st.Cups, *made)
+	}
+}
+
+// Node status separates the carriers: a peer attached to the cups rooms
+// without being heard in them is not using them; a heard one is.
+func TestCupsUsedFromNodeStatus(t *testing.T) {
+	resetCupsUsed(t)
+	s := Store{Root: t.TempDir()}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.addCups("phone", Doc{cupsType, cupsonline.PackRoomList(testRooms, "s", time.Now().Add(24*time.Hour))}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.Get("phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 28, 14, 0, 0, 0, time.UTC)
+	s.observeCups(c, ipc.StatusPayload{Connected: true, Links: []ipc.LinkStatus{
+		{Name: "mailru", Attached: true, Live: true, HeardMs: now.UnixMilli()},
+		{Name: "cupsonline", Attached: true},
+	}}, now)
+	if got := s.lastCupsUsed()["phone"]; !got.IsZero() {
+		t.Errorf("cups used without a heard peer: %v", got)
+	}
+
+	s.observeCups(c, ipc.StatusPayload{Connected: true, Links: []ipc.LinkStatus{
+		{Name: "mailru", Attached: true, Live: true, HeardMs: now.UnixMilli()},
+		{Name: "cupsonline", Attached: true, Live: true, HeardMs: now.Add(-time.Minute).UnixMilli()},
+	}}, now)
+	if got := s.lastCupsUsed()["phone"]; !got.Equal(now.Add(-time.Minute)) {
+		t.Errorf("cups used at %v, want %v", got, now.Add(-time.Minute))
+	}
+	if !s.cupsUsedSince("phone", now.Add(-2*time.Minute)) {
+		t.Errorf("cupsUsedSince before the heard time is false")
+	}
+	if s.cupsUsedSince("phone", now) {
+		t.Errorf("cupsUsedSince after the heard time is true")
+	}
+	cupsUsedCache.Lock()
+	cupsUsedCache.m, cupsUsedCache.savedAt = map[string]time.Time{}, time.Time{}
+	cupsUsedCache.Unlock()
+	if got := s.readCupsUsed()["phone"]; !got.Equal(now.Add(-time.Minute)) {
+		t.Errorf("cups-used.json has %v, want %v", got, now.Add(-time.Minute))
+	}
+	if got := s.lastCupsUsed()["phone"]; !got.Equal(now.Add(-time.Minute)) {
+		t.Errorf("lastCupsUsed after the cache was cleared has %v, want %v", got, now.Add(-time.Minute))
 	}
 }
 

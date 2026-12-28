@@ -84,33 +84,34 @@ func clientThere(st ipc.StatusPayload, now time.Time) bool {
 // predates the socket) is missing from the result.
 func nodeStatuses(s Store, clients []Client) map[string]ipc.StatusPayload {
 	type result struct {
-		name string
-		st   ipc.StatusPayload
-		err  error
+		c   Client
+		st  ipc.StatusPayload
+		err error
 	}
 	ch := make(chan result, len(clients))
 	for _, c := range clients {
-		go func(name string) {
-			st, err := readNodeStatus(s.ipcPath(name), 3*time.Second)
+		go func(c Client) {
+			st, err := readNodeStatus(s.ipcPath(c.Name), 3*time.Second)
 			if errors.Is(err, errStatusCut) {
 				// The core serves one IPC client at a time, and a new one
 				// cuts the last: the panel and the bot reading at once (both
 				// restart together on a deploy) lose a reading. Once more,
 				// a moment later.
 				time.Sleep(statusRetry + time.Duration(rand.Int64N(int64(statusRetry))))
-				st, err = readNodeStatus(s.ipcPath(name), 3*time.Second)
+				st, err = readNodeStatus(s.ipcPath(c.Name), 3*time.Second)
 			}
-			ch <- result{name, st, err}
-		}(c.Name)
+			ch <- result{c, st, err}
+		}(c)
 	}
 	out := map[string]ipc.StatusPayload{}
 	var online []string
 	for range clients {
 		r := <-ch
 		if r.err == nil {
-			out[r.name] = r.st
+			out[r.c.Name] = r.st
+			s.observeCups(r.c, r.st, time.Now())
 			if r.st.Connected {
-				online = append(online, r.name)
+				online = append(online, r.c.Name)
 			}
 		}
 	}
