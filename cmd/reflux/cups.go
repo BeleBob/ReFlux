@@ -56,11 +56,17 @@ const (
 	// using it (2026-12-08: a fresh set was gone in two minutes, with
 	// nobody in it).
 	cupsQuickDeath = 20 * time.Minute
-	// cupsQuickLimit: this many such sets in a row stop the making for
-	// cupsPause: cups.online deletes the fresh rooms anyway, and asking
-	// again right away is what it takes for spam.
+	// cupsQuickLimit: this many such sets in a row, each lost while a
+	// client was online and could use it, stop the making for cupsPause:
+	// cups.online deletes the fresh rooms anyway, and asking again right
+	// away is what it takes for spam.
 	cupsQuickLimit = 2
 	cupsPause      = 6 * time.Hour
+	// cupsOnlineFor: how recently a client must have been seen to count
+	// as online. The bot reads its node's status every minute, and
+	// seen.json is written at most once a minute, so other readers of the
+	// file may be a little behind.
+	cupsOnlineFor = 3 * time.Minute
 )
 
 func isCups(d Doc) bool { return d.Transport == cupsType }
@@ -122,17 +128,37 @@ func (s Store) setCupsOff(off bool) error {
 	return writeJSON(s.cupsSettingsPath(), cupsSettings{Off: off})
 }
 
+// seenSince reports whether the client was connected at or after t, as
+// seen.json (and this process) last recorded it.
+func (s Store) seenSince(name string, t time.Time) bool {
+	seen := s.lastSeen()[name]
+	return !seen.IsZero() && !seen.Before(t)
+}
+
+// clientOnline reports whether the client was connected within cupsOnlineFor
+// of now.
+func (s Store) clientOnline(name string, now time.Time) bool {
+	seen := s.lastSeen()[name]
+	return !seen.IsZero() && now.Sub(seen) <= cupsOnlineFor
+}
+
 // cupsState is how making rooms went (docs-state.json).
 type cupsState struct {
 	Error  string    `json:"error,omitempty"` // the last failure; "" once rooms were made
 	Since  time.Time `json:"since,omitzero"`  // failing since
 	Failed time.Time `json:"failed,omitzero"` // the last failure
 	Made   time.Time `json:"made,omitzero"`   // the last rooms made
-	// Quick counts the sets gone within cupsQuickDeath of being made;
-	// Paused keeps the making off until it (cupsQuickLimit of them in a
-	// row means cups.online deletes the rooms, not the client).
+	// Quick counts the sets gone within cupsQuickDeath of being made
+	// while a client was online; Paused keeps the making off until it
+	// (cupsQuickLimit of them in a row means cups.online deletes the
+	// rooms, not the client).
 	Quick  int       `json:"quick,omitempty"`
 	Paused time.Time `json:"paused,omitzero"`
+	// Unused is when rooms were found gone while no client was online:
+	// cups.online clears rooms nobody is in (every morning around 05:00
+	// UTC). Such a death is not a quick one, and the automatic making
+	// waits until a client is seen online after it.
+	Unused time.Time `json:"unused,omitzero"`
 }
 
 var (
@@ -140,6 +166,10 @@ var (
 	// errCupsPaused: fresh sets kept dying, so no rooms are made for a
 	// while; the channel goes on over the documents.
 	errCupsPaused = errors.New("cups.online deletes fresh rooms; no new ones for a while")
+	// errCupsIdle: the rooms went while no client was online, so no new
+	// ones are made until a client connects; the channel goes on over the
+	// documents.
+	errCupsIdle = errors.New("the rooms went while no client was online; new ones when a client connects")
 	// errCupsNoSession: an egress image from before session lists made
 	// rooms that nobody but it can enter.
 	errCupsNoSession = errors.New("the egress made rooms without their session; update the images (reflux update)")
@@ -234,6 +264,12 @@ func (s Store) ensureCups(st *docsState, now time.Time) ([]docChange, error) {
 		if !c.Active(now) || c.NoCups || c.cupsIndex() >= 0 || len(c.Docs()) >= maxDocs {
 			continue
 		}
+		// A fresh set went unused and the client has not been seen online
+		// since: new rooms would only be cleared unused again (cups.online
+		// does that with rooms nobody is in), so wait for the client.
+		if !st.Cups.Unused.IsZero() && !s.clientOnline(c.Name, now) {
+			continue
+		}
 		d, err := s.makeRooms(st, now, false)
 		if err != nil {
 			return nil, nil
@@ -261,16 +297,34 @@ func (s Store) replaceCups(name string, dead Doc, st *docsState, now time.Time) 
 	if i < 0 {
 		return nil, false, errors.New("the rooms are no longer the client's")
 	}
-	// A set that is gone right after it was made is not the client's doing:
-	// count it, and when sets keep dying at once stop asking cups.online for
-	// more for a while instead of churning them.
+	// A set that is gone right after it was made died for a reason of its
+	// own. When a client was online while it lived, the rooms were in use:
+	// count the death, and when such sets keep dying stop asking cups.online
+	// for more for a while instead of churning them. A set gone while no
+	// client was online died unused (cups.online clears rooms nobody is in,
+	// every morning around 05:00 UTC): it is not a quick death and no pause.
 	if !st.Cups.Made.IsZero() && now.Sub(st.Cups.Made) < cupsQuickDeath {
-		st.Cups.Quick++
+		if s.seenSince(name, st.Cups.Made) {
+			st.Cups.Quick++
+			if st.Cups.Quick >= cupsQuickLimit {
+				st.Cups.Paused = now.Add(cupsPause)
+			}
+		}
 	} else {
 		st.Cups.Quick = 0
 	}
-	if st.Cups.Quick >= cupsQuickLimit {
-		st.Cups.Paused = now.Add(cupsPause)
+	// Rooms for an offline client are of no use to anyone and would only go
+	// the same way: drop the dead list and wait until the client is online
+	// (an active pause still runs its course through makeRooms below).
+	if !st.Cups.Paused.After(now) && !s.clientOnline(name, now) {
+		st.Cups.Unused = now
+		if len(c.Docs()) == 1 {
+			return nil, false, errCupsIdle
+		}
+		if _, rerr := s.RemoveDoc(name, i); rerr != nil {
+			return nil, false, rerr
+		}
+		return nil, true, errCupsIdle
 	}
 	d, err := s.makeRooms(st, now, false)
 	if err != nil {
@@ -311,6 +365,11 @@ func (s Store) renewCups(st *docsState, now time.Time) ([]docChange, error) {
 		if i < 0 || !c.Active(now) {
 			continue
 		}
+		// Same as ensureCups: after rooms died unused, wait for the client
+		// instead of making fresh ones nobody is in.
+		if !st.Cups.Unused.IsZero() && !s.clientOnline(c.Name, now) {
+			continue
+		}
 		old := c.Docs()[i]
 		why := cupsRenewal(old, now)
 		if why == "" {
@@ -336,6 +395,8 @@ func cupsChangeMessage(ch docChange) (string, []any) {
 		return "docs.cups.failed", []any{e(ch.Client), e(ch.Err.Error())}
 	case ch.Doc.URL == "":
 		return "docs.cups.added", []any{e(ch.Client), roomCount(ch.New.URL)}
+	case ch.New == nil && errors.Is(ch.Err, errCupsIdle):
+		return "docs.cups.idle", []any{e(ch.Client), e(ch.Reason)}
 	case ch.New == nil && ch.Err != nil:
 		return "docs.cups.dropped", []any{e(ch.Client), e(ch.Reason), e(ch.Err.Error())}
 	}

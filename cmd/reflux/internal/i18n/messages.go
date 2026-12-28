@@ -730,6 +730,7 @@ var Messages = map[string][2]string{
 	"docs.telemost.failed":  {"%s: could not replace the Telemost meeting: %s", "%s: не удалось заменить встречу Телемоста: %s"},
 	"docs.cups.replaced":    {"⚡ cups.online rooms of <b>%s</b> closed (%s): new rooms given, the app gets them over mail.ru by itself", "⚡ Комнаты cups.online клиента <b>%s</b> закрылись (%s): выданы новые, приложение получит их через mail.ru само"},
 	"docs.cups.dropped":     {"⚡ cups.online rooms of <b>%s</b> closed (%s), and cups.online made no new ones (%s): the channel goes on over mail.ru, new rooms come with a later check", "⚡ Комнаты cups.online клиента <b>%s</b> закрылись (%s), а новые cups.online не дал (%s): канал работает через mail.ru, новые комнаты будут при следующей проверке"},
+	"docs.cups.idle":        {"⚡ cups.online rooms of <b>%s</b> closed (%s) while no client was online: the channel goes on over mail.ru, new rooms come when the client connects", "⚡ Комнаты cups.online клиента <b>%s</b> закрылись (%s), пока клиент был не в сети: канал работает через mail.ru, новые комнаты появятся, когда он подключится"},
 
 	// bot: server screen
 	"b.server":           {"📊 Server", "📊 Сервер"},
