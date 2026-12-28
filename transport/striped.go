@@ -145,6 +145,14 @@ const (
 	ackMaxRuns     = 100
 )
 
+// AckHeaderBytes and AckRunBytes give the size of an ack frame: its fixed
+// header plus six bytes for every missing run it lists. A carrier that
+// limits bytes per call sizes its AckMaxRuns from them.
+const (
+	AckHeaderBytes = ackHeader
+	AckRunBytes    = 6
+)
+
 // Piece flags: the first byte of every data payload.
 const (
 	pieceCont = 1 // continues the previous piece
@@ -241,6 +249,9 @@ type StripeOptions struct {
 	// default, STRIPE_ACK_MS). A carrier limited by messages per second wants
 	// few, big ones: every ack is a message.
 	AckInterval time.Duration
+	// AckMaxRuns is the most missing runs an ack lists (0: ackMaxRuns). A
+	// carrier that limits bytes per call sets it so an ack fits one call.
+	AckMaxRuns int
 	// LaneWindow gives each lane a delay-based window of pieces in flight, for
 	// lanes that lose nothing but queue (rooms, documents, chats); needed to
 	// stripe lanes of very different speed. STRIPE_LANEWIN=0/1 overrides.
@@ -283,6 +294,9 @@ func (s *StripedTransport) SetOptions(o StripeOptions) {
 	if o.AckInterval > 0 && os.Getenv("STRIPE_ACK_MS") == "" {
 		s.ackEvery = o.AckInterval
 	}
+	s.ro.mu.Lock()
+	s.ro.ackMaxRuns = o.AckMaxRuns
+	s.ro.mu.Unlock()
 	if o.HoleDeadline > 0 {
 		s.snd.giveUp = o.HoleDeadline + 3*time.Second
 		s.ro.mu.Lock()
@@ -1673,16 +1687,17 @@ func (q *sender) snapshot() senderStats {
 // seq; a hole is given up on once the frame right after it has waited longer
 // than holeDeadline. It also keeps what the ack reports.
 type reorderBuffer struct {
-	mu      sync.Mutex
-	started bool
-	next    uint32
-	hi      uint32 // highest seq seen
-	gen     uint64 // bumped by every new piece
-	ring    []reorderSlot
-	count   int
-	hole    time.Duration // 0: holeDeadline
-	out     chan reorderOut
-	gapNext bool
+	mu         sync.Mutex
+	started    bool
+	next       uint32
+	hi         uint32 // highest seq seen
+	gen        uint64 // bumped by every new piece
+	ring       []reorderSlot
+	count      int
+	hole       time.Duration // 0: holeDeadline
+	ackMaxRuns int           // 0: ackMaxRuns
+	out        chan reorderOut
+	gapNext    bool
 
 	delivered, skipped, late uint64
 	gaps                     [8]uint64 // runs of seqs jumped over on arrival: 1, 2-3, 4-7, ... 128+
@@ -1901,11 +1916,18 @@ func (r *reorderBuffer) ackState() (gen uint64, holes, ok bool) {
 func (r *reorderBuffer) ackFrame() []byte {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	maxRuns := r.ackMaxRuns
+	if maxRuns <= 0 {
+		maxRuns = ackMaxRuns
+	}
+	if maxRuns > 255 {
+		maxRuns = 255
+	}
 	hi := r.hi
 	if seqBefore(hi, r.next) {
 		hi = r.next - 1
 	}
-	b := make([]byte, ackHeader, ackHeader+6*8)
+	b := make([]byte, ackHeader, ackHeader+AckRunBytes*8)
 	b[0] = stripeAckMagic
 	binary.BigEndian.PutUint32(b[1:5], r.next)
 	n := 0
@@ -1914,7 +1936,7 @@ func (r *reorderBuffer) ackFrame() []byte {
 			s++
 			continue
 		}
-		if n == ackMaxRuns {
+		if n == maxRuns {
 			hi = s - 1 // report no further than the runs listed
 			break
 		}

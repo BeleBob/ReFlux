@@ -148,6 +148,31 @@ func TestStripedARQRecoversLoss(t *testing.T) {
 	t.Logf("delivered %d/%d, rtx=%d (by timeout %d), duplicates at the receiver=%d, acks sent=%d", len(got), frames, st.rtx, st.rtxTimeout, late, B.ackSent.Load())
 }
 
+// A carrier that limits bytes per call sizes an ack with AckMaxRuns: the
+// frame lists no more runs than that and reports no further than them.
+func TestAckStaysWithinAckMaxRuns(t *testing.T) {
+	r := newReorderBuffer(func([]byte, bool) {})
+	r.ackMaxRuns = 80
+	r.mu.Lock()
+	r.started = true
+	r.next = 1
+	r.hi = 1000
+	for i := 1; i < 1000; i += 2 {
+		r.ring[i%reorderWindow] = reorderSlot{seq: uint32(i), ok: true}
+	}
+	r.mu.Unlock()
+	b := r.ackFrame()
+	if n := int(b[9]); n != 80 {
+		t.Fatalf("ack lists %d runs, want 80", n)
+	}
+	if want := AckHeaderBytes + AckRunBytes*80; len(b) != want {
+		t.Fatalf("ack frame is %d bytes, want %d", len(b), want)
+	}
+	if hi := binary.BigEndian.Uint32(b[5:9]); hi >= 1000 {
+		t.Fatalf("ack reports hi=%d beyond the 80 runs it listed", hi)
+	}
+}
+
 // The sender reads an ack right: what it lists as missing is resent once a
 // later piece of the same lane is acked, the rest is done with.
 func TestStripedAckMarksLossByLaneOrder(t *testing.T) {
