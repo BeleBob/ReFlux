@@ -71,6 +71,15 @@ All notable changes to the OpenFlux core. Format loosely follows
   carrier sends a 30 fps empty batch-v2 frame to keep its track alive; a
   Session-only peer took it for a classic frame and warned about updating the
   other side. The empty filler is dropped silently by the frame demux.
+- **Telemost can publish VP8 inter-frames.** One publish tick's fragments are
+  now one VP8 video frame (a keyframe about once a second, inter-frames after
+  it, the remaining packets as continuation packets sharing the tick's RTP
+  timestamp and picture id, marker on the last one) instead of a separate
+  keyframe per fragment — up to 120*12 = 1440 keyframes/s per lane before. The receiver
+  reads both layouts, and a peer's own self-view filler echo is dropped before
+  it can make a stalled lane look alive. `TELEMOST_VP8_MODE=frame|kf` chooses
+  the send layout: clients default to `frame`, exit nodes default to `kf` so an
+  old app (which cannot decode inter-frames) keeps working until it is updated.
 - **A Telemost lane that joined the room again is counted once.** A rejoin or
   idle wake keeps the lane's tag but gets a new participant id, and the SFU
   keeps listing the old participant as a streaming ghost for a while. The peer

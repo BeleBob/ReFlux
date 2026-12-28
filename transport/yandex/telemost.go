@@ -137,6 +137,13 @@ type TelemostTransport struct {
 	// sends real data; the other track just keeps emitting its own filler.
 	shareCarrier string
 
+	// vp8SendMode is the publisher's VP8 framing (TELEMOST_VP8_MODE): the old
+	// one-keyframe-per-fragment layout, or one video frame per publish tick
+	// with inter-frames and continuation packets. Exit nodes default to the
+	// old layout until their clients decode inter-frames; clients default to
+	// the new one (see vp8SendModeFor).
+	vp8SendMode vp8SendMode
+
 	trackReady    atomic.Bool
 	shareSSRC     uint32
 	sharePayloadT uint8
@@ -272,6 +279,7 @@ func NewTelemostTransport(cookies, conferenceURL string, isExitNode bool, config
 		publishKind:      parsePublishKind(os.Getenv("TELEMOST_PUBLISH_KIND")),
 		shareCodecMime:   parseShareCodec(os.Getenv("TELEMOST_CODEC")),
 		shareCarrier:     parseShareCarrier(os.Getenv("TELEMOST_CARRIER")),
+		vp8SendMode:      vp8SendModeFor(isExitNode),
 		writeQueue:       make(chan []byte, config.MaxQueueSize),
 		clientInstanceID: uuid.New().String(),
 		idempotencyKey:   uuid.New().String(),
@@ -1769,6 +1777,68 @@ func (t *TelemostTransport) handlePublisherAnswer(ans map[string]interface{}) {
 	}()
 }
 
+// vp8SendMode is how the publisher packs the fragments of a tick into VP8.
+type vp8SendMode int
+
+const (
+	// vp8KeyframesOnly is the original wire format: every fragment is a
+	// complete VP8 keyframe of its own. Old peers (app <= 2.1.6, nodes before
+	// the VP8 inter-frame change) decode only this layout.
+	vp8KeyframesOnly vp8SendMode = iota
+	// vp8InterFrames groups all fragments of one publish tick into one VP8
+	// video frame: a keyframe about once a second, inter-frames otherwise,
+	// the remaining packets of the tick as continuation packets sharing the
+	// tick's picture id and RTP timestamp, with the marker on the last one.
+	// A browser-like video stream at publishFPS frames/s instead of up to
+	// publishFPS*maxFramesPerTick keyframes/s.
+	vp8InterFrames
+)
+
+func (m vp8SendMode) String() string {
+	if m == vp8InterFrames {
+		return "frame"
+	}
+	return "kf"
+}
+
+// parseVP8SendMode reads TELEMOST_VP8_MODE ("kf" keeps the old layout,
+// "frame" turns inter-frames on). An unknown value is not a mode.
+func parseVP8SendMode(v string) (vp8SendMode, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "kf", "key", "keyframe", "keyframes", "0":
+		return vp8KeyframesOnly, true
+	case "frame", "frames", "inter", "interframe", "1":
+		return vp8InterFrames, true
+	}
+	return 0, false
+}
+
+// vp8SendModeFor is the publisher's framing when TELEMOST_VP8_MODE does not
+// decide it. Exit nodes keep sending keyframes (which every app decodes)
+// until the new decoder is deployed in the app: the safe rollout is node
+// image first (decodes both, still sends keyframes), then an app release
+// (decodes both, sends inter-frames by default), then TELEMOST_VP8_MODE=frame
+// on the node. A client may default to inter-frames because it is only
+// released after the node that can decode them; an old node paired with a
+// new client would drop the client's inter-frames.
+func vp8SendModeFor(isExitNode bool) vp8SendMode {
+	if m, ok := parseVP8SendMode(os.Getenv("TELEMOST_VP8_MODE")); ok {
+		return m
+	}
+	if isExitNode {
+		return vp8KeyframesOnly
+	}
+	return vp8InterFrames
+}
+
+// vp8KeyframeInterval is how often the inter-frame mode emits a keyframe so
+// a late subscriber or a restarted decoder can join the stream.
+const vp8KeyframeInterval = time.Second
+
+func vp8KeyframeDue(lastKeyframe, now time.Time) bool {
+	return lastKeyframe.IsZero() || now.Sub(lastKeyframe) >= vp8KeyframeInterval
+}
+
 // runPublisherKeepalive emits one frame per tick so the published track is a
 // continuous stream.
 //
@@ -1880,6 +1950,7 @@ func (t *TelemostTransport) runPublisherKeepalive(stop <-chan struct{}) {
 	idleEvery := fillerEvery()
 	sent, tick := 0, 0
 	lastLog := time.Now()
+	var lastKeyframe time.Time
 	done := t.Done()
 	for {
 		select {
@@ -1932,19 +2003,39 @@ func (t *TelemostTransport) runPublisherKeepalive(stop <-chan struct{}) {
 		// well below its clock's rate.
 		gap := frameInterval / time.Duration(len(frames))
 		tickStart := time.Now()
-		for i, payload := range frames {
+		pace := func(i int) {
 			if i > 0 && publishPace {
 				if d := time.Until(tickStart.Add(time.Duration(i) * gap)); d > 0 {
 					time.Sleep(d)
 				}
 			}
-			// Hand over the raw wire frame, not a VP8 frame: sendFrame does
-			// the wrapping. Passing an already-wrapped frame in here wrapped
-			// it twice, so the receiver saw an outer VP8 descriptor followed
-			// by a whole second VP8 frame, and decodeBatch read that inner
-			// frame's 0x90 payload descriptor as a batch version byte.
-			if err := t.sendFrame(payload); err != nil {
-				utils.Debugf("[Telemost] sendFrame: %v", err)
+		}
+		if t.shareCodecMime == webrtc.MimeTypeVP8 && t.vp8SendMode == vp8InterFrames && t.shareCarrier != "audio" {
+			// One video frame per publish tick: the fragments of the tick
+			// are the packets of that frame (first one keyframe or
+			// inter-frame, the rest continuation), sharing one RTP
+			// timestamp and one picture id. The SFU gets a normal video
+			// stream at publishFPS frames/s with a keyframe every
+			// vp8KeyframeInterval, instead of a keyframe per fragment (up
+			// to publishFPS*maxFramesPerTick keyframes/s), which it lost
+			// nearly all of (97.8% uplink loss in the client log).
+			keyframe := vp8KeyframeDue(lastKeyframe, tickStart)
+			ts := t.nextShareTS()
+			t.writeVP8Tick(frames, ts, keyframe, pace)
+			if keyframe {
+				lastKeyframe = tickStart
+			}
+		} else {
+			for i, payload := range frames {
+				pace(i)
+				// Hand over the raw wire frame, not a VP8 frame: sendFrame does
+				// the wrapping. Passing an already-wrapped frame in here wrapped
+				// it twice, so the receiver saw an outer VP8 descriptor followed
+				// by a whole second VP8 frame, and decodeBatch read that inner
+				// frame's 0x90 payload descriptor as a batch version byte.
+				if err := t.sendFrame(payload); err != nil {
+					utils.Debugf("[Telemost] sendFrame: %v", err)
+				}
 			}
 		}
 		sent++
@@ -2695,6 +2786,53 @@ func (t *TelemostTransport) sendFrame(wire []byte) error {
 	if len(wire) == 0 {
 		return nil
 	}
+	enc := t.getEncoder()
+	frame := enc.GenerateKeyFrame(wire)
+	return t.writeEncodedRTP(frame, t.nextShareTS(), true)
+}
+
+// writeVP8Tick writes one publish tick's fragments as one VP8 video frame:
+// the first packet carries the keyframe or inter-frame header, the rest are
+// continuation packets (S=0, no frame header) of the same picture; all packets
+// share the tick's RTP timestamp and picture id and only the last has the
+// marker bit. Each packet still carries one FragmentFrame chunk, so the
+// receiver's reassembler rebuilds the wire frames exactly as before.
+func (t *TelemostTransport) writeVP8Tick(frames [][]byte, ts uint32, keyframe bool, pace func(int)) {
+	if len(frames) == 0 {
+		return
+	}
+	gen := t.getEncoder()
+	cv, _ := gen.gen.(*CanvasVideoGenerator)
+	var picID uint16
+	var tloIdx uint8
+	if cv != nil {
+		seqNum := cv.frameSeq.Add(1)
+		picID = uint16(seqNum & 0x7fff)
+		tloIdx = uint8(seqNum & 0xff)
+	}
+	for i, payload := range frames {
+		if pace != nil {
+			pace(i)
+		}
+		var pkt []byte
+		if cv != nil {
+			pkt = cv.GenerateFramePacket(payload, picID, tloIdx, keyframe, i > 0)
+		} else {
+			pkt = gen.GenerateKeyFrame(payload)
+		}
+		if err := t.writeEncodedRTP(pkt, ts, i == len(frames)-1); err != nil {
+			utils.Debugf("[Telemost] writeEncodedRTP: %v", err)
+		}
+	}
+}
+
+// writeEncodedRTP writes one already-wrapped VP8 payload to every negotiated
+// layer. marker is set only on the last packet of a video frame; a packet in
+// the old one-keyframe-per-fragment layout has it always set.
+func (t *TelemostTransport) writeEncodedRTP(frame []byte, ts uint32, marker bool) error {
+	if len(frame) == 0 {
+		return nil
+	}
 	if t.sharingTrack == nil || t.publishPlan == nil {
 		return fmt.Errorf("publisher track not ready")
 	}
@@ -2702,10 +2840,6 @@ func (t *TelemostTransport) sendFrame(wire []byte) error {
 		return fmt.Errorf("publisher PC not connected")
 	}
 
-	enc := t.getEncoder()
-	frame := enc.GenerateKeyFrame(wire)
-
-	ts := t.nextShareTS()
 	pt := t.sharePayloadT
 	if pt == 0 {
 		pt = uint8(t.sharingTrack.PayloadType())
@@ -2722,7 +2856,7 @@ func (t *TelemostTransport) sendFrame(wire []byte) error {
 			PayloadType:    pt,
 			SequenceNumber: uint16(t.shareSeq.Add(1)),
 			Timestamp:      ts,
-			Marker:         true,
+			Marker:         marker,
 			SSRC:           layer.ssrc,
 		}
 		// RID: только там, где offer объявил a=rid:<x> send, и только под тем
@@ -3084,6 +3218,57 @@ func (t *TelemostTransport) sendREMBLoop(mediaSSRC webrtc.SSRC, bps uint64) {
 	}
 }
 
+// Cached filler wire frames, compared on every reassembled video frame
+// (EncodeBatchFrame runs zstd, not something to call 30 times a second).
+var (
+	clientFillerFrame = transport.EncodeBatchFrame(nil)
+	probeFillerFrame  = transport.EncodeBatchFrame([][]byte{{}})
+)
+
+// selfFiller reports whether data is the keepalive filler this role
+// publishes. The SFU can send a participant its own stream back (self-view)
+// on the same subscriber track as the peer's; the two roles use different
+// filler bodies (the exit probes with one empty record, the client sends an
+// empty batch), so seeing our own body means the frame is our echo, not the
+// peer. The other role's filler still counts as a live subscription.
+func (t *TelemostTransport) selfFiller(data []byte) bool {
+	if t.isExitNode {
+		return bytes.Equal(data, probeFillerFrame)
+	}
+	return bytes.Equal(data, clientFillerFrame)
+}
+
+// selfEcho reports whether data is a frame of this side's own published
+// stream looped back by the SFU: the role's own filler, or a Session
+// encrypted record carrying this side's direction byte (client sends 0,
+// exit sends 1). The peer's records carry the other direction.
+func (t *TelemostTransport) selfEcho(data []byte) bool {
+	if t.selfFiller(data) {
+		return true
+	}
+	if len(data) >= 5 && data[0] == 'O' && data[1] == 'F' && data[2] == 'X' {
+		localDir := byte(0)
+		if t.isExitNode {
+			localDir = 1
+		}
+		return data[4] == localDir
+	}
+	return false
+}
+
+// deliverVideoFrame hands one reassembled tunnel frame from the subscriber
+// track to the Session/codec above, dropping our own self-view echo: it
+// carries no tunnel data and must not make a stalled lane look alive.
+func (t *TelemostTransport) deliverVideoFrame(data []byte) bool {
+	if t.selfEcho(data) {
+		return false
+	}
+	t.videoAt.Store(time.Now().UnixNano())
+	t.RecordReceive(len(data))
+	t.CallReceive(data)
+	return true
+}
+
 func (t *TelemostTransport) readSharingVideoTrack(track *webrtc.TrackRemote) {
 	utils.Debugf("[Telemost] readSharingVideoTrack STARTED: id=%s codec=%s [%s]",
 		track.ID(), track.Codec().MimeType, roleStr(t.isExitNode))
@@ -3168,11 +3353,12 @@ func (t *TelemostTransport) readSharingVideoTrack(track *webrtc.TrackRemote) {
 		} else {
 			lastSeq, haveSeq = pkt.SequenceNumber, true
 		}
-		// Always count received RTP payload bytes for throughput stats.
+		// Always count received RTP payload bytes for throughput stats. videoAt
+		// is set only once a frame is reassembled and is not our own filler
+		// echo (deliverVideoFrame), or for a codec we cannot inspect.
 		t.stats.PacketsRecv.Add(1)
 		t.stats.BytesReceived.Add(uint64(len(pkt.Payload)))
 		t.lastRecvTime.Store(time.Now().UnixNano())
-		t.videoAt.Store(time.Now().UnixNano())
 
 		if utils.IsVerbose() {
 			t.dumpRTP("<-", &pkt)
@@ -3181,6 +3367,7 @@ func (t *TelemostTransport) readSharingVideoTrack(track *webrtc.TrackRemote) {
 		if decoder == nil {
 			// Non-VP8 codec: we have no decoder, so just record the raw
 			// payload as a "frame" for tunnel throughput purposes.
+			t.videoAt.Store(time.Now().UnixNano())
 			t.RecordReceive(len(pkt.Payload))
 			continue
 		}
@@ -3192,11 +3379,16 @@ func (t *TelemostTransport) readSharingVideoTrack(track *webrtc.TrackRemote) {
 		}
 		data, ok := reasm.push(body, time.Now().UnixNano())
 		if !ok {
+			// Part of a multi-fragment frame: the subscription is alive even
+			// before the frame completes (filler is always one fragment and
+			// goes through deliverVideoFrame below).
+			t.videoAt.Store(time.Now().UnixNano())
 			t.stats.VideoFramesRecv.Add(1)
 			continue
 		}
-		t.RecordReceive(len(data))
-		t.CallReceive(data)
+		if !t.deliverVideoFrame(data) {
+			continue
+		}
 	}
 }
 
