@@ -160,18 +160,12 @@ func newTelemost(url string, params map[string]interface{}, o Options) transport
 	if v, err := strconv.Atoi(st); err == nil && v >= 1 {
 		n, auto = v, false
 	}
-	maxLanes, _ := strconv.Atoi(str("stripes_max"))
-	if e, err := strconv.Atoi(os.Getenv("TELEMOST_STRIPES_MAX")); err == nil {
-		maxLanes = e
-	}
-	if maxLanes < 1 {
-		maxLanes = telemostMaxLanes
-	}
-	if maxLanes < n {
-		maxLanes = n
-	}
+	maxLanes := telemostLaneLimit(str("stripes_max"), n)
 	g := yandex.NewTelemostGroup(str("cookies"), url, n, o.IsExit, o.Base)
-	if v, err := strconv.Atoi(str("idle_park")); err == nil && v > 0 {
+	if v, err := strconv.Atoi(str("idle_park")); err == nil {
+		if v < 0 {
+			v = 0
+		}
 		g.SetIdlePark(time.Duration(v) * time.Second)
 	}
 	stripe := transport.NewStripedTransportAuto(g.Lanes(), g, maxLanes, auto)
@@ -182,13 +176,33 @@ func newTelemost(url string, params map[string]interface{}, o Options) transport
 	return stripe
 }
 
+// telemostLaneLimit is the auto-growth cap: the stripes_max parameter, the
+// TELEMOST_STRIPES_MAX environment override, or the default telemostMaxLanes;
+// never below the starting lane count n.
+func telemostLaneLimit(param string, n int) int {
+	maxLanes, _ := strconv.Atoi(param)
+	if e, err := strconv.Atoi(os.Getenv("TELEMOST_STRIPES_MAX")); err == nil {
+		maxLanes = e
+	}
+	if maxLanes < 1 {
+		maxLanes = telemostMaxLanes
+	}
+	if maxLanes < n {
+		maxLanes = n
+	}
+	return maxLanes
+}
+
 // A Telemost carrier starts with telemostLanes lanes and adds one whenever
-// they stay saturated, up to telemostMaxLanes; one stream carries up to about
-// 2 MB/s. Whichever side adds a lane, the other mirrors it, so the two sides
-// of a tunnel pair lane for lane.
+// they stay saturated, up to telemostMaxLanes by default (stripes_max or
+// TELEMOST_STRIPES_MAX raise it); one stream carries up to about 2 MB/s.
+// Whichever side adds a lane, the other mirrors it, so the two sides of a
+// tunnel pair lane for lane. Three is what a phone keeps under load and what
+// the single-core exit node can afford: every lane costs it CPU even when
+// idle.
 const (
 	telemostLanes    = 3
-	telemostMaxLanes = 6
+	telemostMaxLanes = 3
 )
 
 // roleParam reads a role flag a profile may carry as a bool or as "true".

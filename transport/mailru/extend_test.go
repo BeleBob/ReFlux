@@ -72,6 +72,7 @@ func extendServer(t *testing.T, warn bool) (*httptest.Server, *atomic.Int32) {
 
 func startExtendTransport(t *testing.T) *MailruDocsTransport {
 	t.Helper()
+	withMessageLimits(t, 0, 0)
 	tr := NewMailruDocsTransport("AbCdEfGh1/IjKlMnOp2", transport.DefaultConfig())
 	if err := tr.Start(); err != nil {
 		t.Fatal(err)

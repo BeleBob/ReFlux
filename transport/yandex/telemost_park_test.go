@@ -44,6 +44,34 @@ func TestParkDecision(t *testing.T) {
 	}
 }
 
+// An exit node parks its extra lanes after five minutes without data by
+// default; a client group stays off, and TELEMOST_IDLE_PARK_SEC still decides
+// when set.
+func TestExitIdleParkDefault(t *testing.T) {
+	t.Setenv("TELEMOST_IDLE_PARK_SEC", "")
+	if got := defaultIdlePark(true); got != exitIdlePark {
+		t.Errorf("exit default idle park = %v, want %v", got, exitIdlePark)
+	}
+	if exitIdlePark != 5*time.Minute {
+		t.Errorf("exitIdlePark = %v, want 5m", exitIdlePark)
+	}
+	if got := defaultIdlePark(false); got != 0 {
+		t.Errorf("client default idle park = %v, want off", got)
+	}
+	g := NewTelemostGroup("", "https://telemost.yandex.ru/j/1", 1, true, transport.DefaultConfig())
+	t.Cleanup(g.StopGroup)
+	g.mu.Lock()
+	got := g.idlePark
+	g.mu.Unlock()
+	if got != exitIdlePark {
+		t.Errorf("exit group idlePark = %v, want %v", got, exitIdlePark)
+	}
+	t.Setenv("TELEMOST_IDLE_PARK_SEC", "120")
+	if got := defaultIdlePark(true); got != 0 {
+		t.Errorf("with TELEMOST_IDLE_PARK_SEC set, default = %v, want the env to decide", got)
+	}
+}
+
 // The idle park stops every lane but the first; wakeLane puts a fresh
 // participant in the stopped lane's place and swaps it into the stripe.
 func TestTelemostWakeLane(t *testing.T) {

@@ -40,6 +40,22 @@ func (g *TelemostGroup) SetIdlePark(d time.Duration) {
 	g.mu.Unlock()
 }
 
+// exitIdlePark is how long an exit node keeps its extra lanes before the idle
+// park stops them. The exit runs on a single core and pays CPU for every
+// lane's peer connections and publish clock even while the tunnel is idle; a
+// phone parks after the same five minutes.
+const exitIdlePark = 5 * time.Minute
+
+// defaultIdlePark is a group's starting idle park: an exit node parks its
+// extra lanes after exitIdlePark unless TELEMOST_IDLE_PARK_SEC is set (that
+// variable still overrides the default, and stays the fallback for zero).
+func defaultIdlePark(isExit bool) time.Duration {
+	if !isExit || os.Getenv("TELEMOST_IDLE_PARK_SEC") != "" {
+		return 0
+	}
+	return exitIdlePark
+}
+
 // parkIdleRate and parkBusyRate bound the hysteresis, in bytes per second
 // over one tick: below the first the tunnel is idle, above the second there is
 // real traffic. The Session's ten-second keepalive pings move a few hundred
