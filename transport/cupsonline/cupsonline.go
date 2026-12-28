@@ -64,23 +64,31 @@ type CupsonlineConfig struct {
 	// по порядку.
 	//
 	// BatchMaxBytes — сколько байт пакетов копится за одну отправку.
-	// MaxMessageData — сколько байт едет в одном сообщении: на проводе число
-	// стоит ~5-6× своих байт, поэтому пачка режется на несколько сообщений,
-	// каждое заведомо под потолком сервера, а приёмная сторона склеивает их
-	// по порядку. Потолок сервера — 64 KiB на кадр (2026-12-01: 65 211 B
-	// приняты, 66 778 B соединение закрыто).
-	// MaxCursors — страховочный потолок массива в одном сообщении.
+	// MaxMessageData — сколько байт едет в одном сообщении: сообщение
+	// несёт не больше 506 байт данных (stripeChunkBytes), потому что вызов
+	// shared_editor_change_cursors принимает не больше 128 курсоров по два
+	// точных байта на координату (512 байт вместе с длиной и тегом отправителя).
+	// MaxCursors — страховочный потолок массива в одном вызове (128).
 	BatchMaxPackets int
 	BatchMaxBytes   int
 	MaxMessageData  int
 	MaxCursors      int
 	BatchTimeout    time.Duration
 
-	// SendInterval is the least time between two messages on one channel: a
-	// floor against micro-bursts, not the main throttle. On the striped wire
-	// the pace is set by SendWindow (ack feedback), so this only keeps two
-	// messages from leaving the same instant.
+	// SendInterval is the least time between two messages on the old
+	// unstriped wire. On the striped wire the pace is RPCInterval (a room's
+	// calls) and SendWindow (ack feedback): cups.online relays at most one
+	// call every 140 ms per room.
 	SendInterval time.Duration
+	// RPCInterval is the least gap between two change_cursors calls of one
+	// room on the striped wire (0: rpcInterval, 140 ms). A call goes out no
+	// faster: the server relays only about eight a second per connection and
+	// drops the rest without a word.
+	RPCInterval time.Duration
+	// AckInterval is how often the receiver acks while data flows (0:
+	// ackInterval, 250 ms). Every ack is a call on one of its rooms, out of
+	// both the room's RPCInterval and the address's message budget.
+	AckInterval time.Duration
 	// StreamResyncAfter gives up a packet whose rest has not come for this
 	// long: a message of the sender's batch was lost, and the stream would
 	// stay out of sync. 0 waits forever.
@@ -126,6 +134,17 @@ type CupsonlineConfig struct {
 	Network string
 }
 
+// rpcInterval is the least gap between two change_cursors calls of one
+// room. The server relays about eight calls a second per connection:
+// measured 08.12.2026, at 7.8 a second every call arrived whole, at 10.8
+// half did and at 14.8 four in ten, each still answered "ok".
+const rpcInterval = 140 * time.Millisecond
+
+// ackInterval is how often a receiver acks while data flows. Every ack is a
+// call on one of the receiver's rooms, out of the room's RPCInterval and the
+// address's message budget (budget.go), which its own data also draws from.
+const ackInterval = 250 * time.Millisecond
+
 func DefaultCupsonlineConfig() CupsonlineConfig {
 	return CupsonlineConfig{
 		WSHandshakeTimeout: 15 * time.Second,
@@ -144,17 +163,19 @@ func DefaultCupsonlineConfig() CupsonlineConfig {
 
 		BatchMaxPackets: 256,
 		BatchMaxBytes:   22000,
-		// 10240 bytes of data → 2560 numbers → 1280 cursors → ~62 KB on the
-		// wire (the four-byte packing of a v4 room: the numbers must keep
-		// their low 16 bits free for the server's drift). Measured
-		// 2026-12-01: 62 876 B taken, 66 778 B closed - the server's cap is
-		// 64 KiB a frame. The far side reassembles by the length prefix, so
-		// a peer that chunks differently interops.
-		MaxMessageData: 10240,
-		// 10240 data bytes pack into exactly 1280 cursor integers.
-		MaxCursors:   1300,
+		// One change_cursors call carries at most 128 cursors of two exact
+		// bytes a coordinate: 512 bytes of payload, less the 2-byte length
+		// and the 4-byte sender tag leaves 506. The old wire uses the same
+		// chunk size (its six-byte numbers keep it far under 128 cursors).
+		// The far side reassembles by the length prefix, so a peer that
+		// chunks differently interops.
+		MaxMessageData: stripeChunkBytes,
+		// 512 payload bytes pack into exactly 128 cursors.
+		MaxCursors:   maxCursorsPerCall,
 		BatchTimeout: 2 * time.Millisecond,
 		SendInterval: 12 * time.Millisecond,
+		RPCInterval:  rpcInterval,
+		AckInterval:  ackInterval,
 		SendWindow:   3,
 		// The old (unstriped) wire: a batch arrives as a burst of messages
 		// SendInterval apart, well under a second even for the largest packet.
@@ -164,12 +185,12 @@ func DefaultCupsonlineConfig() CupsonlineConfig {
 		// — это уже не буфер, а секунды задержки.
 		SendQueueSize: 1024,
 
-		// Under the ~12/s measured to hold for minutes, with room left for the
-		// keepalives. A message carries up to MaxMessageData, so this is
-		// still ~120 KB/s when the queue is full.
+		// Just under the ~12/s the server holds for minutes, a second's worth
+		// saved up at most. A call carries up to 506 bytes, so this is
+		// ~5 KB/s per address.
 		MsgRate:        10,
-		MsgBurst:       20,
-		RateLimitPause: 5 * time.Second,
+		MsgBurst:       10,
+		RateLimitPause: 10 * time.Second,
 
 		ReadBufferSize:  64 << 10,
 		WriteBufferSize: 64 << 10,
@@ -438,8 +459,8 @@ func parseRoomList(rawURL string) []string {
 }
 
 // parseRooms is parseRoomList plus whether the list is in the striped format
-// (transport.PackRooms) and the session of a v3 list (session_rooms.go): a
-// single ?room= (a phpbox exit) has neither.
+// (transport.PackRooms) and the session and format of a session list
+// (session_rooms.go): a single ?room= (a phpbox exit) has neither.
 func parseRooms(rawURL string) roomList {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
@@ -530,7 +551,7 @@ func CreateRoomList(ctx context.Context) (string, error) {
 }
 
 // packCreated packs the list of rooms createRooms made: a striped list
-// carries their session, the current format (v4).
+// carries their session, the current format (v5).
 func packCreated(auths []*cupsAuth, baseURL string, striped bool) string {
 	ids := make([]string, len(auths))
 	for i, a := range auths {
@@ -624,14 +645,15 @@ type cupsWS struct {
 	authPtr atomic.Pointer[cupsAuth]
 	// session keeps the cookies between joins (run's goroutine only).
 	session *http.Client
-	// sid is the session of a v3 list that a fresh session starts from.
+	// sid is the session of a session list (v3 and later) that a fresh
+	// session starts from.
 	sid string
-	// tag marks this end's messages on the v3 wire (session_rooms.go); nil
-	// on the older wires, where the sender's user uuid tells them apart.
+	// tag marks this end's messages on the session wire (session_rooms.go);
+	// nil on the older wires, where the sender's user uuid tells them apart.
 	tag []byte
 	// packing is how the payload rides in the cursor integers; the zero
-	// value is the v3 wire's six exact bytes, safePacking the v4 one the
-	// server's drift needs (see cursorPacking).
+	// value is the old wire's six exact bytes, exactPacking the v5 one of
+	// two exact bytes a coordinate (see cursorPacking).
 	packing cursorPacking
 
 	// dead is set while the room looks closed; onRoomState reports the
@@ -930,6 +952,11 @@ func (w *cupsWS) keepAliveLoop(stop chan struct{}) {
 		case <-w.ctx.Done():
 			return
 		case <-t.C:
+			// A request like any other: it counts against the address's
+			// budget and waits out a pause.
+			if msgBudget.reserve(w.config.MsgRate, w.config.MsgBurst) > 0 {
+				continue
+			}
 			_ = w.writeJSON(map[string]interface{}{
 				"rpc": map[string]interface{}{
 					"method": "shared_editor_ping",
@@ -1029,7 +1056,7 @@ func (w *cupsWS) sendBatch(batch [][]byte) error {
 var cupsNow = time.Now
 
 // pullLoop is sendLoop for a stripe lane. Right before each message may leave
-// (SendInterval after the last one) it takes from the stripe as many pieces
+// (RPCInterval after the last one) it takes from the stripe as many pieces
 // as fit in one message, so what the room cannot carry yet waits in the
 // stripe's queue, where CoDel sees it, and a piece's send time is when it
 // really leaves - the stripe's loss detection and round trip go by it.
@@ -1043,11 +1070,17 @@ var cupsNow = time.Now
 func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 	var hdr [2]byte
 	var next []byte // a pulled piece that did not fit the last message
-	buf := make([]byte, 0, w.config.MaxMessageData)
+	// A call holds no more than one chunk (stripeChunkBytes); never let a
+	// configured MaxMessageData push it over.
+	limit := stripeChunkBytes
+	if w.config.MaxMessageData > 0 && w.config.MaxMessageData < limit {
+		limit = w.config.MaxMessageData
+	}
+	buf := make([]byte, 0, limit)
 	idle := time.NewTimer(time.Hour)
 	defer idle.Stop()
 	add := func(p []byte) bool {
-		if len(buf)+2+len(p) > w.config.MaxMessageData {
+		if len(buf)+2+len(p) > limit {
 			return false
 		}
 		binary.BigEndian.PutUint16(hdr[:], uint16(len(p)))
@@ -1081,7 +1114,14 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 		if !w.connected.Load() {
 			continue
 		}
-		if d := w.config.SendInterval - time.Since(w.lastSend); d > 0 {
+		// A room sends no faster than the server relays (RPCInterval), not
+		// SendInterval: the server takes a fast room's calls and drops half
+		// of them from the relay without a word.
+		interval := w.config.RPCInterval
+		if interval <= 0 {
+			interval = rpcInterval
+		}
+		if d := interval - time.Since(w.lastSend); d > 0 {
 			if !sleepCtx(w.ctx, d) {
 				return
 			}
@@ -1165,7 +1205,8 @@ func dialLane(dial func(ctx context.Context, network, addr string) (net.Conn, er
 // stripe again without being woken (acks and resends wake it too).
 const lanePollIdle = 50 * time.Millisecond
 
-// pace waits out the rest of SendInterval since the last message, so the
+// pace waits out the rest of SendInterval since the last message on the old
+// unstriped wire (the striped wire paces by RPCInterval in pullLoop), so the
 // channel never floods the server. Returns errStopped if the transport is
 // stopped while waiting.
 func (w *cupsWS) pace() error {
@@ -1198,12 +1239,23 @@ func (w *cupsWS) sendChunkID(chunk []byte, id int64) error {
 	binary.BigEndian.PutUint16(payload[:2], uint16(len(w.tag)+len(chunk)))
 	copy(payload[2:], w.tag)
 	copy(payload[2+len(w.tag):], chunk)
+	if len(payload) > stripeMessageBytes {
+		return fmt.Errorf("cups: message of %d bytes over the %d-byte call limit", len(payload), stripeMessageBytes)
+	}
+	cursors := cursorsFromBytes(payload, w.packing)
+	limit := maxCursorsPerCall
+	if w.config.MaxCursors > 0 && w.config.MaxCursors < limit {
+		limit = w.config.MaxCursors
+	}
+	if len(cursors) > limit {
+		return fmt.Errorf("cups: message carries %d cursors, over the %d allowed", len(cursors), limit)
+	}
 
 	msg := map[string]interface{}{
 		"rpc": map[string]interface{}{
 			"method": "shared_editor_change_cursors",
 			"data": map[string]interface{}{
-				"cursors": cursorsFromBytes(payload, w.packing),
+				"cursors": cursors,
 				"ranges":  []interface{}{},
 				"room":    w.auth().roomUUID,
 				"user":    w.auth().userUUID,
@@ -1215,42 +1267,58 @@ func (w *cupsWS) sendChunkID(chunk []byte, id int64) error {
 }
 
 // cursorPacking is how a message packs its payload into cursor integers.
-// cups.online keeps a cursor integer exact up to 2^53-1 and relays the array
-// of integers, so the payload rides in the numbers: the room page rejects a
-// non-numeric column.
+// cups.online relays the array of cursor integers in order, so the payload
+// rides in the numbers: the room page rejects a non-numeric column.
 //
-// The zero value is the wire of a v3 room, which carried six bytes a number
-// until 2026-12-01. Since then the server moves every cursor past the first
-// by up to ~10 000 (see session_rooms.go), so on a v4 room the payload keeps
-// the top four bytes of each number and leaves the low 16 bits zero for the
-// drift; the far side rounds it away (bytesFromNumbers).
+// The zero value is the old wire's six bytes a number. A v5 room uses
+// exactPacking: cups.online keeps every coordinate exact up to 65535 since
+// 2026-12, so a coordinate is simply two bytes of the payload, with no shift
+// and no rounding. A call carries at most maxCursorsPerCall cursors (512
+// payload bytes); a call over that, or with a coordinate over 65535, makes
+// the server delete the room.
 type cursorPacking int
 
 const (
-	legacyPacking cursorPacking = iota // 6 exact bytes a number, a v3 room
-	safePacking                        // 4 bytes a number in the top half, a v4 room
+	legacyPacking cursorPacking = iota // 6 exact bytes a number, old wire
+	exactPacking                       // 2 exact bytes a number (0..65535), v5 room
 )
 
 // numberBytes is how many bytes of payload one cursor integer carries.
 func (p cursorPacking) numberBytes() int {
-	if p == safePacking {
-		return safeBytesPerNumber
+	if p == exactPacking {
+		return stripedBytesPerNumber
 	}
 	return legacyBytesPerNumber
 }
 
+// What one change_cursors call may carry on the striped wire, as the live
+// server limits it (measured 08.12.2026 with two users in one room):
+//
+//   - at most maxCursorsPerCall cursors. 128 were relayed whole; with the
+//     129th the call was still answered "ok" and the room deleted a moment
+//     later - every call after it was refused with "Нет доступа для
+//     изменения данной комнаты" and the room's page was gone (404).
+//   - every coordinate at most cursorNumberMax. 65535 was accepted for a
+//     row and for a column alike; 99999 as a column and 500000 as a row
+//     each cost the room the same way.
 const (
-	// legacyBytesPerNumber is six bytes a number: byte-aligned and well
-	// inside what cups keeps exact.
+	maxCursorsPerCall = 128
+	cursorNumberMax   = 1<<16 - 1
+
+	// A v5 coordinate is two exact bytes of the payload.
+	stripedBytesPerNumber = 2
+	// stripeMessageBytes is the most payload one call may carry: 128
+	// cursors of two two-byte coordinates, the 2-byte length and the 4-byte
+	// sender tag included.
+	stripeMessageBytes = maxCursorsPerCall * 2 * stripedBytesPerNumber
+	// stripeChunkBytes is the most chunk one call carries after the 2-byte
+	// length and the 4-byte sender tag: 506.
+	stripeChunkBytes = stripeMessageBytes - 2 - senderTagLen
+)
+
+const (
+	// legacyBytesPerNumber is six bytes a number on the old wires.
 	legacyBytesPerNumber = 6
-	// safeBytesPerNumber is four bytes a number: 32 bits of payload in the
-	// top half of a 48-bit integer (under 2^53, so JSON holds it exactly).
-	safeBytesPerNumber = 4
-	// safeShift leaves the low 16 bits of a v4 number for the server's
-	// drift: it moves a cursor by up to ~10 000, and half a 65 536 step is
-	// 32 768, over three times that. The far side rounds every number to
-	// the nearest step, which throws the drift away.
-	safeShift = 16
 )
 
 // cursorsFromBytes packs a blob into {row, column} integer pairs. Trailing
@@ -1283,24 +1351,17 @@ func packNumbers(blob []byte, p cursorPacking) []uint64 {
 				v |= uint64(blob[idx])
 			}
 		}
-		if p == safePacking {
-			v <<= safeShift
-		}
 		out[i] = v
 	}
 	return out
 }
 
-// bytesFromNumbers reverses packNumbers. On a v4 room it rounds each number
-// back to the step the sender used, so the server's drift of a few thousand
-// per cursor disappears.
+// bytesFromNumbers reverses packNumbers; the numbers were kept exact by the
+// server, so nothing is shifted or rounded.
 func bytesFromNumbers(nums []uint64, p cursorPacking) []byte {
 	width := p.numberBytes()
 	out := make([]byte, 0, len(nums)*width)
 	for _, v := range nums {
-		if p == safePacking {
-			v = (v + 1<<(safeShift-1)) >> safeShift
-		}
 		var b [legacyBytesPerNumber]byte
 		off := len(b) - width
 		for j := width - 1; j >= 0; j-- {
@@ -1312,11 +1373,9 @@ func bytesFromNumbers(nums []uint64, p cursorPacking) []byte {
 	return out
 }
 
-// asCursorInt reads a JSON number back as an integer. Values stay under 2^48,
-// which float64 (how encoding/json hands back a number) holds exactly. A zero
-// column of a v4 room can come back negative (the server moves it either
-// way): readers of a column ignore that and take it as zero, which is what it
-// was sent as; only a row has to read as a number.
+// asCursorInt reads a JSON number back as an integer: 0..65535 on a v5
+// room, larger on the old six-byte wire. All of them stay well under 2^53,
+// which float64 (how encoding/json hands back a number) holds exactly.
 func asCursorInt(v interface{}) (uint64, bool) {
 	f, ok := v.(float64)
 	if !ok || f < 0 {
@@ -1361,8 +1420,9 @@ func (w *cupsWS) handleReply(raw []byte) {
 		// peer): the stripe resends its pieces; worth seeing when it happens.
 		n := w.stats.rpcErrors.Add(1)
 		if isRateLimited(e) && w.config.RateLimitPause > 0 {
-			if msgBudget.pause(w.config.RateLimitPause) {
-				utils.Infof("[CUPS] cups.online refuses messages from this address (429, too many): every room waits %v", w.config.RateLimitPause)
+			wait, fresh := msgBudget.refused(w.config.RateLimitPause, ratePauseSteps, ratePauseReset)
+			if fresh {
+				utils.Infof("[CUPS] cups.online refuses messages from this address (429, too many): every room waits %v", wait)
 			}
 			return
 		}
@@ -1407,8 +1467,21 @@ func (w *cupsWS) handleReply(raw []byte) {
 		if !ok {
 			return
 		}
-		col, _ := asCursorInt(m["column"])
+		col, ok := asCursorInt(m["column"])
+		if !ok {
+			return
+		}
 		nums = append(nums, row, col)
+	}
+	// A v5 room carries only two-byte coordinates: a number over the limit
+	// is not this wire (the server would delete the room for one like that),
+	// so the frame is dropped rather than read as something else.
+	if w.framed || w.packing == exactPacking {
+		for _, v := range nums {
+			if v > cursorNumberMax {
+				return
+			}
+		}
 	}
 	decoded := bytesFromNumbers(nums, w.packing)
 	// Strip the padding: the first two bytes are how many real bytes follow.
@@ -1549,7 +1622,7 @@ type CupsonlineTransport struct {
 	// roomIDs are the rooms to join, from --url. Empty on an exit node
 	// means "create new ones"; a client can't start without them.
 	roomIDs []string
-	// sid is the session the rooms are entered with (a v3 list, or the
+	// sid is the session the rooms are entered with (a session list, or the
 	// rooms an exit created); "" enters each room in a fresh one.
 	sid   string
 	until time.Time
@@ -1599,12 +1672,12 @@ func NewCupsonlineTransport(rawURL string, cfg transport.TransportConfig, isClie
 	t.config.Network = cfg.Network
 	t.baseURL = baseRoomURL
 	// Measuring knobs: CUPS_SEND_MS (SendInterval), CUPS_MSG_BYTES
-	// (MaxMessageData, at most 12288: the stripe's pieces are cut for it).
+	// (MaxMessageData, at most stripeChunkBytes: a call carries no more).
 	if ms := envInt("CUPS_SEND_MS"); ms > 0 {
 		t.config.SendInterval = time.Duration(ms) * time.Millisecond
 	}
-	if n := envInt("CUPS_MSG_BYTES"); n >= 2048 && n <= 12288 {
-		t.config.MaxMessageData = n
+	if n := envInt("CUPS_MSG_BYTES"); n > 0 {
+		t.config.MaxMessageData = min(n, stripeChunkBytes)
 	}
 	// CUPS_WINDOW overrides the ack gate's depth (0 turns it off).
 	if s := os.Getenv("CUPS_WINDOW"); s != "" {
@@ -1613,8 +1686,9 @@ func NewCupsonlineTransport(rawURL string, cfg transport.TransportConfig, isClie
 		}
 	}
 	// CUPS_ROOMS sets how many rooms a fresh exit creates (= stripe lanes).
-	// Each room relays ~130-200 KB/s, so throughput scales with rooms; the
-	// client follows whatever list the exit prints.
+	// A room relays a few KB/s under the server's call limits, so
+	// throughput scales with rooms; the client follows whatever list the
+	// exit prints.
 	if n := envInt("CUPS_ROOMS"); n > 0 && n <= transport.MaxLanes() {
 		t.config.NumRooms = n
 	}
@@ -1627,16 +1701,21 @@ func NewCupsonlineTransport(rawURL string, cfg transport.TransportConfig, isClie
 	if len(t.roomIDs) == 0 && !isClient {
 		t.striped = stripeNewRooms()
 		// Rooms this exit creates are striped (its printed list carries the
-		// session, so the client stripes too) and use the format whose
-		// numbers survive the server moving them. The old unstriped wire
-		// (CUPS_STRIPE=0, lab only) prints a plain list, which says nothing
-		// about the packing, so it keeps the old one.
+		// session, so the client stripes too) and carry the exact two-byte
+		// coordinates of a v5 room. The old unstriped wire (CUPS_STRIPE=0,
+		// lab only) prints a plain list and keeps the old six-byte packing.
 		if t.striped {
-			t.packing = safePacking
+			t.packing = exactPacking
 		}
 	}
 	if isClient && len(t.roomIDs) == 0 {
 		t.clientErr = fmt.Errorf("client mode: --url must contain base64 room list")
+	}
+	// A v3/v4 session list names rooms whose wire is over the server's
+	// cursor limits: joining them would only burn them. Refuse it so the
+	// rooms get replaced instead (ReFlux's document check does that).
+	if l.version >= 3 && l.version < sessionRoomsVersion && t.clientErr == nil {
+		t.clientErr = fmt.Errorf("cups: room list format v%d is old; the rooms must be replaced (v%d)", l.version, sessionRoomsVersion)
 	}
 	return t
 }

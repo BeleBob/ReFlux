@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	mathrand "math/rand"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -52,11 +51,15 @@ type fakeCups struct {
 	// relaying it, as the real server does to a room sending near its limit.
 	dropEvery int
 	relayed   int
-	// drift > 0 moves every cursor past the first by up to drift either way,
-	// as cups.online has done since 2026-12-01 (measured: uniform in
-	// ±10 000 whatever the magnitude, a fresh draw per message, the first
-	// cursor left exact). A message packed the old way comes back mangled.
-	drift int
+	// cursorLimits makes the fake enforce the live server's change_cursors
+	// limits (measured 08.12.2026): a call with more than maxCursorsPerCall
+	// cursors or any coordinate over cursorNumberMax is still answered ok,
+	// then the room is deleted (404) and nothing from the call is relayed.
+	// violations counts such calls, maxCoordinate the largest coordinate
+	// seen in any call.
+	cursorLimits  bool
+	violations    int
+	maxCoordinate int64
 	// rateLimit > 0 takes that many cursor messages per rateWindow (all
 	// rooms, all connections: the real limit is per address) and answers the
 	// rest with 429, as cups.online has done since November 2026.
@@ -278,12 +281,27 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 				c.send(fmt.Sprintf(`{"id":%d,"error":{"code":429,"message":"Превышено допустимое число отправок запроса."}}`, cmd.ID))
 				continue
 			}
+			if cmd.RPC.Method == "shared_editor_change_cursors" {
+				f.mu.Lock()
+				limits := f.cursorLimits
+				gone := limits && !f.rooms[cmd.RPC.Data.Room]
+				f.mu.Unlock()
+				if gone {
+					// The live server deletes a room over its limits and
+					// refuses every later change with 403.
+					c.send(fmt.Sprintf(`{"id":%d,"error":{"code":403,"message":"Нет доступа для изменения данной комнаты"}}`, cmd.ID))
+					continue
+				}
+			}
 			c.send(fmt.Sprintf(`{"id":%d,"rpc":{}}`, cmd.ID))
 			if d := cmd.RPC.Data; cmd.RPC.Method == "shared_editor_change_cursors" && len(d.Cursors) > 0 {
 				// Model the real server: a non-numeric row/column is rejected,
 				// anything else is relayed verbatim and in order.
-				drift := f.driftAmount()
+				f.mu.Lock()
+				limits := f.cursorLimits
+				f.mu.Unlock()
 				cursors := make([]any, len(d.Cursors))
+				over := limits && len(d.Cursors) > maxCursorsPerCall
 				for i, cur := range d.Cursors {
 					row, errR := cur.Row.Int64()
 					col, errC := cur.Column.Int64()
@@ -292,34 +310,28 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 						cursors = nil
 						break
 					}
-					if drift > 0 && i > 0 {
-						// The real server leaves the first cursor alone.
-						row += mathrand.Int63n(int64(2*drift+1)) - int64(drift)
-						col += mathrand.Int63n(int64(2*drift+1)) - int64(drift)
+					if limits {
+						f.locked(func() { f.maxCoordinate = max(f.maxCoordinate, row, col) })
+						if row < 0 || col < 0 || row > cursorNumberMax || col > cursorNumberMax {
+							over = true
+						}
 					}
 					cursors[i] = map[string]any{"row": row, "column": col}
 				}
-				if cursors != nil {
-					f.relay(d.Room, d.User, cursors)
+				if cursors == nil {
+					continue
 				}
+				if over {
+					// The call was answered "ok" above, then the server deletes
+					// the room: nothing is relayed and the page is 404.
+					f.locked(func() { f.violations++ })
+					f.closeRoom(d.Room)
+					continue
+				}
+				f.relay(d.Room, d.User, cursors)
 			}
 		}
 	}
-}
-
-// driftAmount is how far this fake moves cursor numbers, 0 for not at all.
-func (f *fakeCups) driftAmount() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.drift
-}
-
-// setDrift starts moving every cursor past the first, like the real server
-// since 2026-12-01.
-func (f *fakeCups) setDrift(by int) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.drift = by
 }
 
 // relay hands a cursor update to everyone in the room, the sender included,
@@ -412,6 +424,8 @@ func fastConfig() CupsonlineConfig {
 	c.WSHandshakeTimeout = 2 * time.Second
 	c.StatsInterval = time.Hour
 	c.SendInterval = 0 // no throttling against the in-process fake
+	c.RPCInterval = 2 * time.Millisecond
+	c.AckInterval = 5 * time.Millisecond
 	c.MsgRate = 0
 	return c
 }
@@ -835,14 +849,21 @@ func TestNumberPackingRoundTrips(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		p    cursorPacking
-	}{{"v3", legacyPacking}, {"v4", safePacking}} {
+		max  uint64
+	}{{"legacy", legacyPacking, 1<<48 - 1}, {"v5", exactPacking, cursorNumberMax}} {
 		t.Run(c.name, func(t *testing.T) {
-			for _, n := range []int{0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 100, 4096} {
+			for _, n := range []int{0, 1, 2, 3, 4, 5, 6, 7, 11, 12, 13, 100, 511, 512, 513, 4096} {
 				in := make([]byte, n)
 				for i := range in {
 					in[i] = byte(i*7 + 1) // never all-zero, so nothing looks like padding
 				}
-				out := bytesFromNumbers(packNumbers(in, c.p), c.p)
+				nums := packNumbers(in, c.p)
+				for _, v := range nums {
+					if v > c.max {
+						t.Fatalf("len %d: number %d exceeds %d", n, v, c.max)
+					}
+				}
+				out := bytesFromNumbers(nums, c.p)
 				if len(out) < len(in) || !bytes.Equal(out[:len(in)], in) {
 					t.Fatalf("len %d did not round-trip", n)
 				}
@@ -853,43 +874,46 @@ func TestNumberPackingRoundTrips(t *testing.T) {
 					}
 				}
 			}
-			// values must stay inside what JSON and a float64 hold exactly
-			// (< 2^53), which is also what cups.online keeps.
-			for _, v := range packNumbers(bytes.Repeat([]byte{0xff}, 4096), c.p) {
-				if v >= 1<<53 {
-					t.Fatalf("number %d exceeds 2^53", v)
-				}
-			}
 		})
 	}
 }
 
-// Since 2026-12-01 cups.online moves every cursor past the first by up to
-// ~10 000; the v4 packing must still give the same bytes back.
-func TestServerDriftDoesNotCorruptNumbers(t *testing.T) {
-	in := make([]byte, 0, 2048)
-	for i := 0; i < 2048; i++ {
-		in = append(in, byte(i*13+7))
+// A v5 coordinate is two exact bytes: an odd payload ends on a zero column
+// with the last byte in the high half, and the largest coordinates 65535 go
+// through unchanged (the server keeps them exact since 2026-12).
+func TestExactPackingOddLengthAndMaxCoordinate(t *testing.T) {
+	odd := []byte{0x12, 0x34, 0x56}
+	nums := packNumbers(odd, exactPacking)
+	if len(nums) != 2 || nums[0] != 0x1234 || nums[1] != 0x5600 {
+		t.Fatalf("odd payload packed as %x, want [1234 5600]", nums)
 	}
-	nums := packNumbers(in, safePacking)
-	rnd := mathrand.New(mathrand.NewSource(1))
-	for round := 0; round < 20; round++ {
-		moved := make([]uint64, len(nums))
-		copy(moved, nums)
-		for i := 1; i < len(moved); i++ { // the real server leaves the first exact
-			d := rnd.Int63n(2*driftLimit+1) - driftLimit
-			moved[i] = uint64(int64(moved[i]) + d)
-		}
-		got := bytesFromNumbers(moved, safePacking)
-		if len(got) < len(in) || !bytes.Equal(got[:len(in)], in) {
-			t.Fatalf("round %d: drift of up to %d corrupted the bytes", round, driftLimit)
+	cur := cursorsFromBytes(odd, exactPacking)
+	if len(cur) != 1 || cur[0]["row"] != uint64(0x1234) || cur[0]["column"] != uint64(0x5600) {
+		t.Fatalf("odd payload cursors %v", cur)
+	}
+	// 65535 is the largest coordinate a v5 room may send.
+	in := bytesFromNumbers([]uint64{cursorNumberMax, cursorNumberMax, 0, cursorNumberMax}, exactPacking)
+	got := bytesFromNumbers(packNumbers(in, exactPacking), exactPacking)
+	if !bytes.Equal(got, in) {
+		t.Fatalf("max coordinates did not round-trip: %x vs %x", got, in)
+	}
+	// A full call is 512 payload bytes: exactly 128 cursors.
+	full := make([]byte, stripeMessageBytes)
+	for i := range full {
+		full[i] = byte(i*11 + 3)
+	}
+	all := cursorsFromBytes(full, exactPacking)
+	if len(all) != maxCursorsPerCall {
+		t.Fatalf("512 bytes gave %d cursors, want %d", len(all), maxCursorsPerCall)
+	}
+	for _, c := range all {
+		for k, v := range c {
+			if n, ok := v.(uint64); !ok || n > cursorNumberMax {
+				t.Fatalf("coordinate %s=%v over %d", k, v, cursorNumberMax)
+			}
 		}
 	}
 }
-
-// driftLimit is how far cups.online moves a cursor integer, measured
-// 2026-12-01: uniform within ±10 000 whatever the magnitude.
-const driftLimit = 10000
 
 // Centrifugo may pack several messages into one frame; parsing it whole
 // used to lose every packet in it.

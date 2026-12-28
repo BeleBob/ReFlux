@@ -663,22 +663,24 @@ func TestRoomsWithoutSessionAreRenewed(t *testing.T) {
 	}
 }
 
-// v3List packs rooms with their session the way the tool did before
-// 2026-12-01, when cups.online began moving cursor numbers.
-func v3List(t *testing.T, ids []string, until time.Time) string {
+// v4List packs rooms with their session the way the tool did before the
+// server's cursor limits (v5): the v4 wire carried coordinates over 65535
+// and cups.online deletes those rooms.
+func v4List(t *testing.T, ids []string, until time.Time) string {
 	t.Helper()
-	raw, err := json.Marshal(map[string]any{"v": 3, "rooms": ids, "sid": "old-session", "until": until.Unix()})
+	raw, err := json.Marshal(map[string]any{"v": 4, "rooms": ids, "sid": "old-session", "until": until.Unix()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return base64.RawURLEncoding.EncodeToString(raw)
 }
 
-// A v3 list still carries its session, but its numbers no longer come back
-// from cups.online, so the rooms are replaced while the session lasts.
+// A v4 list still carries its session, but its calls go over the server's
+// cursor limits and the server deletes the rooms, so they are replaced
+// while the session lasts; the new list is v5.
 func TestOldFormatRoomsAreRenewed(t *testing.T) {
 	s := Store{Root: t.TempDir()}
-	clientWithRooms(t, s, v3List(t, testRooms, time.Now().Add(48*time.Hour)))
+	clientWithRooms(t, s, v4List(t, testRooms, time.Now().Add(48*time.Hour)))
 	fakeEgressCheck(t)
 	made, _ := roomsMaker(t)
 	changes, _, err := s.checkDocs(time.Now())
@@ -694,12 +696,12 @@ func TestOldFormatRoomsAreRenewed(t *testing.T) {
 	if *made != 1 {
 		t.Fatalf("made rooms %d times", *made)
 	}
-	if l, err := cupsonline.ParseRoomList(cupsURL(t, s)); err != nil || l.Version != 4 {
-		t.Fatalf("the client got %q (%+v, %v), want the current format", cupsURL(t, s), l, err)
+	if l, err := cupsonline.ParseRoomList(cupsURL(t, s)); err != nil || l.Version != 5 {
+		t.Fatalf("the client got %q (%+v, %v), want the current v5 format", cupsURL(t, s), l, err)
 	}
 }
 
-// An egress from before 2026-12-01 makes v3 lists too: they are refused
+// An egress from before the v5 list makes v4 lists too: they are refused
 // rather than handed out, and the doctor says to update.
 func TestOldFormatEgressRoomsAreRefused(t *testing.T) {
 	s := Store{Root: t.TempDir()}
@@ -708,7 +710,7 @@ func TestOldFormatEgressRoomsAreRefused(t *testing.T) {
 	}
 	fakeEgressCheck(t)
 	fakeRooms = func(n int) (string, error) {
-		return v3List(t, testRooms, time.Now().Add(14*24*time.Hour)), nil
+		return v4List(t, testRooms, time.Now().Add(14*24*time.Hour)), nil
 	}
 	t.Cleanup(func() { fakeRooms = nil })
 	if changes, _, _ := s.checkDocs(time.Now()); len(changes) != 0 {

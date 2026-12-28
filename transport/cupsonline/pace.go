@@ -4,10 +4,10 @@ package cupsonline
 // (transport.Pacer), so a download no longer queues seconds of frames in it
 // ahead of every other flow; see transport/striped_pace.go.
 
-// cupsQueueBytes is how much bulk may wait above the stripe: about two
-// seconds of what the rooms carry under cups.online's message limit
-// (~70 KB/s), one second of it for one flow.
-const cupsQueueBytes = 128 << 10
+// cupsQueueBytes is how much bulk may wait above the stripe: a few seconds
+// of what the rooms carry under cups.online's call limits (~5 KB/s per
+// address), one flow holding at most half.
+const cupsQueueBytes = 16 << 10
 
 // WaitSend is transport.Pacer: on the striped wire it waits for the
 // stripe's send queue to run nearly empty; the old wire does not wait.

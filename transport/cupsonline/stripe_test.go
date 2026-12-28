@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/p1neappleXpress/OpenFlux/transport"
 )
 
 // startStripedPair is startPair on the striped wire: the exit creates the
@@ -146,7 +148,7 @@ func expectInOrderCounting(t *testing.T, p *peer, n int, within time.Duration, g
 func TestStripedStreamSurvivesDroppedSocket(t *testing.T) {
 	f := newFakeCups(t)
 	cfg := fastConfig()
-	cfg.SendInterval = 2 * time.Millisecond
+	cfg.RPCInterval = 2 * time.Millisecond
 	exit, client := startStripedPair(t, cfg)
 
 	const n = 400
@@ -171,7 +173,7 @@ func TestStripedStreamSurvivesLostMessages(t *testing.T) {
 	f := newFakeCups(t)
 	f.locked(func() { f.dropEvery = 7 })
 	cfg := fastConfig()
-	cfg.SendInterval = time.Millisecond
+	cfg.RPCInterval = time.Millisecond
 	exit, client := startStripedPair(t, cfg)
 	const n = 300
 	for _, dir := range []struct {
@@ -201,13 +203,11 @@ func TestStripedRoomsAddUp(t *testing.T) {
 		newFakeCups(t)
 		cfg := fastConfig()
 		cfg.NumRooms = rooms
-		// 8 KB / 8 ms = 1 MB/s a room: each room's own clock is the limit,
-		// not the CPU (three rooms at 12 KB / 4 ms is ~9 MB/s of cursor JSON
-		// in one process, which a CI runner can't carry).
-		cfg.MaxMessageData = 8192
-		cfg.SendInterval = 8 * time.Millisecond
+		// A call carries one full piece and a room makes a call per
+		// RPCInterval: each room's own clock is the limit, not the CPU.
+		cfg.RPCInterval = 4 * time.Millisecond
 		exit, client := startStripedPair(t, cfg)
-		const n = 250 // ~3.7 MB
+		const n = 40 // ~0.6 MB, under CoDel's first-drop time at this rate
 		var got atomic.Int64
 		start := time.Now()
 		done := make(chan struct{})
@@ -264,20 +264,17 @@ func TestOldRoomListKeepsOldWire(t *testing.T) {
 	deliver(t, client, exit, []byte("old-wire"), 2*time.Second)
 }
 
-// Since 2026-12-01 cups.online moves every cursor past the first by up to
-// ~10 000, which mangled every message a v3 room packed and stopped the
-// tunnel dead. Traffic through a v4 room must go on as if the server left the
-// numbers alone.
-func TestTrafficSurvivesAServerThatMovesNumbers(t *testing.T) {
+// Traffic through a v5 room goes both ways with exact coordinates: frames
+// longer than one call are cut up and stitched back, and the fake's limits
+// (128 cursors, coordinates up to 65535) are never exceeded.
+func TestTrafficGoesThroughWithExactCursors(t *testing.T) {
 	f := newFakeCups(t)
-	f.setDrift(driftLimit)
+	f.locked(func() { f.cursorLimits = true })
 	exit, client := startStripedPair(t, fastConfig())
 
-	deliver(t, client, exit, []byte("up through the drift"), 5*time.Second)
-	deliver(t, exit, client, []byte("down through the drift"), 5*time.Second)
+	deliver(t, client, exit, []byte("up with exact cursors"), 5*time.Second)
+	deliver(t, exit, client, []byte("down with exact cursors"), 5*time.Second)
 
-	// A frame longer than one message, so it is cut up and stitched back
-	// across several moved cursor arrays.
 	var want [][]byte
 	for i := 0; i < 6; i++ {
 		fl := seqFrame(i)
@@ -287,4 +284,112 @@ func TestTrafficSurvivesAServerThatMovesNumbers(t *testing.T) {
 		}
 	}
 	expectSet(t, exit, want)
+	f.locked(func() {
+		if f.violations != 0 {
+			t.Fatalf("%d call(s) went over the server's cursor limits", f.violations)
+		}
+		if f.maxCursors > maxCursorsPerCall {
+			t.Fatalf("%d cursors in one call, over the %d limit", f.maxCursors, maxCursorsPerCall)
+		}
+		if f.maxCoordinate > cursorNumberMax {
+			t.Fatalf("coordinate %d over the %d limit", f.maxCoordinate, cursorNumberMax)
+		}
+	})
+}
+
+// Under load both ways every change_cursors call the fake relays stays
+// inside the live server's limits: at most 128 cursors, every coordinate at
+// most 65535. The server deletes a room over either (see cursorLimits), so
+// the traffic must also still arrive, and the calls must fill near the limit
+// rather than creep along one piece at a time.
+func TestCallsStayWithinCursorLimits(t *testing.T) {
+	f := newFakeCups(t)
+	f.locked(func() { f.cursorLimits = true })
+	exit, client := startStripedPair(t, fastConfig())
+
+	const n = 40
+	for _, dir := range []struct {
+		name     string
+		from, to *peer
+	}{{"up", client, exit}, {"down", exit, client}} {
+		t.Run(dir.name, func(t *testing.T) {
+			frames := make([][]byte, n)
+			for i := range frames {
+				b := make([]byte, 1600)
+				binary.BigEndian.PutUint32(b, uint32(i))
+				for j := 4; j < len(b); j++ {
+					b[j] = byte(i ^ j)
+				}
+				frames[i] = b
+				if err := dir.from.Send(b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			deadline := time.After(20 * time.Second)
+			for i := 0; i < n; i++ {
+				select {
+				case b := <-dir.to.got:
+					if len(b) != len(frames[i]) || !bytes.Equal(b, frames[i]) {
+						t.Fatalf("frame %d mismatch: len=%d", i, len(b))
+					}
+				case <-deadline:
+					t.Fatalf("only %d of %d frames arrived", i, n)
+				}
+			}
+		})
+	}
+	f.locked(func() {
+		if f.violations != 0 {
+			t.Fatalf("%d call(s) went over the server's limits: the rooms would be deleted", f.violations)
+		}
+		if f.maxCursors > maxCursorsPerCall {
+			t.Fatalf("%d cursors in one call, over the %d limit", f.maxCursors, maxCursorsPerCall)
+		}
+		if f.maxCursors < maxCursorsPerCall-8 {
+			t.Fatalf("the fullest call carried %d cursors, want near %d", f.maxCursors, maxCursorsPerCall)
+		}
+		if f.maxCoordinate > cursorNumberMax {
+			t.Fatalf("coordinate %d over the %d limit", f.maxCoordinate, cursorNumberMax)
+		}
+	})
+}
+
+// The largest ack the cups stripe may send (AckMaxRuns runs) fits one
+// change_cursors call: its frame with the call's length, the sender tag, the
+// piece's length and the stripe header is at most 512 bytes and 128 cursors.
+func TestAckFitsOneCall(t *testing.T) {
+	if stripeOptions.AckMaxRuns <= 0 {
+		t.Fatal("the cups stripe does not cap ack runs")
+	}
+	frame := transport.AckHeaderBytes + transport.AckRunBytes*stripeOptions.AckMaxRuns
+	if frame > 490 {
+		t.Fatalf("ack frame is %d bytes, want at most 490", frame)
+	}
+	// One ack piece as pullLoop packs it: [piece length][stripe header+flag][frame].
+	const stripeFrame = 10 // stripe header (9) and the piece flag
+	chunk := make([]byte, 2+stripeFrame+frame)
+	binary.BigEndian.PutUint16(chunk, uint16(stripeFrame+frame))
+	payload := make([]byte, 2+senderTagLen+len(chunk))
+	binary.BigEndian.PutUint16(payload, uint16(senderTagLen+len(chunk)))
+	copy(payload[2+senderTagLen:], chunk)
+	if len(payload) > stripeMessageBytes {
+		t.Fatalf("ack call payload is %d bytes, over %d", len(payload), stripeMessageBytes)
+	}
+	cursors := cursorsFromBytes(payload, exactPacking)
+	if len(cursors) > maxCursorsPerCall {
+		t.Fatalf("ack call carries %d cursors, over %d", len(cursors), maxCursorsPerCall)
+	}
+	for _, c := range cursors {
+		for _, v := range c {
+			if n, ok := v.(uint64); !ok || n > cursorNumberMax {
+				t.Fatalf("ack cursor coordinate %v over %d", v, cursorNumberMax)
+			}
+		}
+	}
+	// A full data piece plus an empty ack still fits one call.
+	emptyAck := 2 + transport.AckHeaderBytes
+	piece := 2 + stripeFrame + stripePieceBytes
+	if piece+emptyAck+senderTagLen+2 > stripeMessageBytes {
+		t.Fatalf("piece %d and an empty ack %d do not fit one call", piece, emptyAck)
+	}
 }
