@@ -39,14 +39,10 @@ var stripeOptions = transport.StripeOptions{
 	AckMaxRuns: cupsAckMaxRuns,
 	DeadAfter:  3 * time.Second,
 	NoDups:     true,
-	// A piece is acked with the receiver's next ack, which waits for its
-	// interval and its turn on the address's budget, and the relay holds a
-	// message now and then: a piece that a later piece of its lane overtook
-	// is resent long before this, only the tail of a burst waits it out.
-	InitRTO:  3 * time.Second,
-	MinRTO:   3 * time.Second,
-	MaxRTO:   8 * time.Second,
-	NoPacing: true,
+	InitRTO:    2 * time.Second,
+	MinRTO:     1500 * time.Millisecond,
+	MaxRTO:     8 * time.Second,
+	NoPacing:   true,
 	// CoDel must sit above the room relay RTT (0.4-1 s) or it drops
 	// pieces the relay is still delivering.
 	CodelTarget:   1500 * time.Millisecond,
