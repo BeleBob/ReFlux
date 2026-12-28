@@ -105,12 +105,10 @@ func TestALostMessageDoesNotStallTheStream(t *testing.T) {
 	}
 }
 
-// A message whose integer count is odd ends on a zero column, and cups.online
-// moves every cursor past the first by up to ±10 000: that zero comes back
-// negative half the time. Reading the message must not fail over it - a
-// number the reader cannot take as an integer used to drop the whole piece,
-// and only the row is required to be one.
-func TestMovedZeroColumnStillReads(t *testing.T) {
+// A message whose coordinate count is odd ends on a zero column; on the v5
+// wire coordinates are exact, so the zero column comes back zero and the
+// packet still reads whole.
+func TestOddLengthEndsOnZeroColumn(t *testing.T) {
 	packet := []byte("a packet of twenty-eight b") // 26+2 → the frame is 28 bytes
 	if len(packet) != 26 {
 		t.Fatalf("the packet is %d bytes, the count below is tuned to 26", len(packet))
@@ -120,18 +118,15 @@ func TestMovedZeroColumnStillReads(t *testing.T) {
 	blob := binary.BigEndian.AppendUint16(nil, uint16(4+len(frame))) // the tag rides in the length
 	blob = append(blob, 5, 6, 7, 8)                                  // the peer's sender tag
 	blob = append(blob, frame...)
-	nums := packNumbers(blob, safePacking)
+	nums := packNumbers(blob, exactPacking)
 	if len(nums)%2 == 0 {
-		t.Fatalf("%d integers: want an odd count so the last cursor has a zero column", len(nums))
+		t.Fatalf("%d coordinates: want an odd count so the last cursor has a zero column", len(nums))
 	}
-	cursors := cursorsFromBytes(blob, safePacking)
+	cursors := cursorsFromBytes(blob, exactPacking)
 	last := cursors[len(cursors)-1]
 	if last["column"] != uint64(0) {
 		t.Fatalf("the last cursor's column is %v, want 0", last["column"])
 	}
-	// As measured, the server moves it either way; the push carries it as a
-	// negative JSON number.
-	last["column"] = int64(-9526)
 
 	raw, err := json.Marshal(map[string]interface{}{
 		"push": map[string]interface{}{"pub": map[string]interface{}{"data": map[string]interface{}{
@@ -143,12 +138,45 @@ func TestMovedZeroColumnStillReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got [][]byte
-	w := &cupsWS{config: DefaultCupsonlineConfig(), stats: &channelStats{}, packing: safePacking,
+	w := &cupsWS{config: DefaultCupsonlineConfig(), stats: &channelStats{}, packing: exactPacking, framed: true,
 		tag: []byte{1, 2, 3, 4}, onData: func(p []byte) { got = append(got, append([]byte(nil), p...)) }}
 	w.authPtr.Store(&cupsAuth{userUUID: "me"})
 
 	w.handleReply(raw)
 	if len(got) != 1 || !bytes.Equal(got[0], packet) {
 		t.Fatalf("got %d packets (%q), want %q", len(got), got, packet)
+	}
+}
+
+// A v5 frame with any coordinate over 65535 is not ours and is dropped: the
+// server deletes a room for a call carrying one, so a peer sending it has
+// gone off the wire.
+func TestFrameWithCoordinateOverTheLimitIsDropped(t *testing.T) {
+	packet := []byte("small packet")
+	frame := binary.BigEndian.AppendUint16(nil, uint16(len(packet)))
+	frame = append(frame, packet...)
+	blob := binary.BigEndian.AppendUint16(nil, uint16(4+len(frame)))
+	blob = append(blob, 5, 6, 7, 8)
+	blob = append(blob, frame...)
+	cursors := cursorsFromBytes(blob, exactPacking)
+	cursors[0]["row"] = uint64(cursorNumberMax + 1)
+
+	raw, err := json.Marshal(map[string]interface{}{
+		"push": map[string]interface{}{"pub": map[string]interface{}{"data": map[string]interface{}{
+			"type":    "cursors_update",
+			"payload": map[string]interface{}{"user_uuid": "peer", "cursors": cursors},
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got [][]byte
+	w := &cupsWS{config: DefaultCupsonlineConfig(), stats: &channelStats{}, packing: exactPacking, framed: true,
+		tag: []byte{1, 2, 3, 4}, onData: func(p []byte) { got = append(got, append([]byte(nil), p...)) }}
+	w.authPtr.Store(&cupsAuth{userUUID: "me"})
+
+	w.handleReply(raw)
+	if len(got) != 0 {
+		t.Fatalf("a frame with a coordinate over %d was read as %d packet(s)", cursorNumberMax, len(got))
 	}
 }

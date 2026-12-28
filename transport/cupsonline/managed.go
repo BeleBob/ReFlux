@@ -18,7 +18,7 @@ import (
 // all of its rooms are gone; nobody but its log learns their list.
 
 // CreateRooms creates n rooms and returns their packed list in the striped
-// format with their session (the current one, v4), what an exit started
+// format with their session (the current one, v5), what an exit started
 // without --url prints, and how many rooms it
 // holds: fewer than n when cups.online refused some of them.
 func CreateRooms(ctx context.Context, n int) (list string, made int, err error) {

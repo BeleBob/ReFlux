@@ -21,14 +21,14 @@ func useBudgetClock(t *testing.T) *time.Time {
 
 func resetBudget(t *testing.T) {
 	t.Helper()
-	msgBudget.mu.Lock()
-	msgBudget.tokens, msgBudget.last, msgBudget.paused = 0, time.Time{}, time.Time{}
-	msgBudget.mu.Unlock()
-	t.Cleanup(func() {
+	clear := func() {
 		msgBudget.mu.Lock()
 		msgBudget.tokens, msgBudget.last, msgBudget.paused = 0, time.Time{}, time.Time{}
+		msgBudget.pauses, msgBudget.lastRefusal = 0, time.Time{}
 		msgBudget.mu.Unlock()
-	})
+	}
+	clear()
+	t.Cleanup(clear)
 }
 
 func TestBudgetRateAndBurst(t *testing.T) {
@@ -60,18 +60,20 @@ func TestBudgetRateAndBurst(t *testing.T) {
 
 func TestBudgetPause(t *testing.T) {
 	now := useBudgetClock(t)
-	if !msgBudget.pause(5 * time.Second) {
-		t.Fatal("the first 429 should start a new run")
+	if wait, fresh := msgBudget.refused(5*time.Second, ratePauseSteps, ratePauseReset); wait != 5*time.Second || !fresh {
+		t.Fatalf("the first 429: wait %v fresh %v, want 5s and a new run", wait, fresh)
 	}
-	*now = now.Add(time.Second)
-	if msgBudget.pause(5 * time.Second) {
-		t.Fatal("a 429 during the pause is the same run")
+	// A refusal within a second answers requests already in flight: it does
+	// not double or extend the pause.
+	*now = now.Add(500 * time.Millisecond)
+	if wait, fresh := msgBudget.refused(5*time.Second, ratePauseSteps, ratePauseReset); wait != 4500*time.Millisecond || fresh {
+		t.Fatalf("a 429 in flight: wait %v fresh %v, want 4.5s and the same run", wait, fresh)
 	}
-	// The pause now ends 6 s from the start; the limit off holds too.
-	if d := msgBudget.reserve(0, 0); d != 5*time.Second {
-		t.Fatalf("during the pause: wait %v, want 5s", d)
+	// The limits off hold during the pause too.
+	if d := msgBudget.reserve(0, 0); d != 4500*time.Millisecond {
+		t.Fatalf("during the pause: wait %v, want 4.5s", d)
 	}
-	*now = now.Add(5 * time.Second)
+	*now = now.Add(4500 * time.Millisecond)
 	// After it one message, not a burst saved up during the pause.
 	if d := msgBudget.reserve(10, 20); d != 100*time.Millisecond {
 		t.Fatalf("right after the pause: wait %v, want 100ms", d)
@@ -81,13 +83,49 @@ func TestBudgetPause(t *testing.T) {
 		t.Fatalf("100ms after the pause: wait %v", d)
 	}
 	*now = now.Add(time.Minute)
-	if !msgBudget.pause(5 * time.Second) {
+	if _, fresh := msgBudget.refused(5*time.Second, ratePauseSteps, ratePauseReset); !fresh {
 		t.Fatal("a 429 a minute later is a new run")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if msgBudget.take(ctx, 10, 20) {
 		t.Fatal("take during a pause returned with ctx done")
+	}
+}
+
+// A repeated 429 doubles the pause (10 s, 20 s, 40 s) up to three times, and
+// a minute without a refusal starts the run over at 10 s.
+func TestBudgetRefusalDoublesAndResets(t *testing.T) {
+	now := useBudgetClock(t)
+	base := *now
+	// The first refusal: 10 s.
+	if wait, fresh := msgBudget.refused(10*time.Second, ratePauseSteps, ratePauseReset); wait != 10*time.Second || !fresh {
+		t.Fatalf("first refusal: wait %v fresh %v, want 10s and a new run", wait, fresh)
+	}
+	// Answers to requests already in flight come while the pause is on:
+	// they neither double nor extend it.
+	*now = base.Add(time.Second)
+	before := msgBudget.paused
+	if wait, fresh := msgBudget.refused(10*time.Second, ratePauseSteps, ratePauseReset); fresh || !msgBudget.paused.Equal(before) || wait != 9*time.Second {
+		t.Fatalf("in-flight refusal: wait %v fresh %v paused %v want %v", wait, fresh, msgBudget.paused, before)
+	}
+	// After the pause ends another 429 doubles the pause, and so does the next.
+	for i, want := range []time.Duration{20 * time.Second, 40 * time.Second, 40 * time.Second} {
+		*now = msgBudget.paused.Add(time.Millisecond)
+		wait, fresh := msgBudget.refused(10*time.Second, ratePauseSteps, ratePauseReset)
+		if wait != want {
+			t.Fatalf("refusal after the pause %d: wait %v, want %v", i+1, wait, want)
+		}
+		if fresh {
+			t.Fatalf("refusal after the pause %d: not a new run", i+1)
+		}
+	}
+	last := *now
+	// A minute after the last refusal the next run starts at 10 s again.
+	*now = last.Add(ratePauseReset + time.Second)
+	wait, fresh := msgBudget.refused(10*time.Second, ratePauseSteps, ratePauseReset)
+	if !fresh || wait != 10*time.Second {
+		t.Fatalf("after the reset: wait %v fresh %v, want 10s and a new run", wait, fresh)
 	}
 }
 
@@ -101,7 +139,9 @@ func TestStripedStaysUnderAddressLimit(t *testing.T) {
 	cfg.MsgRate, cfg.MsgBurst = 100, 10
 	exit, client := startStripedPair(t, cfg)
 
-	const n = 100
+	// Small calls (128 cursors each) make this several hundred requests at
+	// 100/s: enough to show the budget holds the rooms under the limit.
+	const n = 10
 	var got atomic.Int64
 	done := make(chan struct{})
 	go func() {
@@ -153,7 +193,7 @@ func TestStripedLanesHoldDuringPause(t *testing.T) {
 	exit, client := startStripedPair(t, fastConfig())
 
 	const hold = 400 * time.Millisecond
-	msgBudget.pause(hold)
+	msgBudget.refused(hold, 1, time.Minute)
 	start := time.Now()
 	exit.Send(seqFrame(0))
 	select {

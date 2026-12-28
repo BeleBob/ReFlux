@@ -8,36 +8,49 @@ import (
 
 // A striped cups transport runs a transport.StripedTransport over its rooms,
 // one lane per room: every room is a WebSocket of its own with its own send
-// clock (SendInterval), so N rooms carry N times what one does. The stripe
+// clock (RPCInterval), so N rooms carry N times what one does. The stripe
 // numbers the pieces, restores their order on the far side and resends what
 // a dropped socket lost, so the tunnel sees one ordered link instead of
 // frames that overtake each other between rooms.
 
-// stripePieceBytes is sized so a few whole pieces fill a cups message
-// (MaxMessageData, now 10240) with room to spare, less the piece's length
-// prefix and the stripe's header and flag. Pieces this size let ~6 of them
-// ride one message; a short one (the tail of a frame, an ack) leaves room
-// for others. Pieces as big as a whole message left the average message half
-// empty - the next piece never fitted beside a tail - and the server takes a
-// room's messages at a rate, not its bytes.
-const stripePieceBytes = 8192/4 - 2 - 10
+// A piece is what one change_cursors call carries alone, next to the
+// stripe's ack: a call's payload is at most stripeMessageBytes (128 cursors
+// of two exact bytes a coordinate), and of those the call length takes two,
+// the sender tag four, the piece's length two, the stripe header and flag
+// ten, the ack's length two and an empty ack ten more:
+// 2+4+2+10+piece+2+10 <= 512, and the piece fits with the ack in one call.
+const stripePieceBytes = stripeMessageBytes - 2 - senderTagLen - 2 - 10 - 2 - stripeAckBytes
+
+// stripeAckBytes is the size of an ack frame that lists no holes.
+const stripeAckBytes = 10
+
+// cupsAckMaxRuns is the most missing runs an ack may list: a frame is ackHeader
+// (10) bytes plus six a run, so 10+6*80 = 490 bytes; with the call's length,
+// the tag, the ack's length and the stripe header it takes 508 of the 512
+// bytes one call carries (127 cursors).
+const cupsAckMaxRuns = 80
 
 // stripeOptions: a cups room loses nothing while its socket is up, so no
 // spare-room copies; it answers a busy message in up to a second or so, so a
 // lane counts as dead only after seconds of silence.
 var stripeOptions = transport.StripeOptions{
 	PieceBytes: stripePieceBytes,
+	// The largest ack stays within one change_cursors call.
+	AckMaxRuns: cupsAckMaxRuns,
 	DeadAfter:  3 * time.Second,
 	NoDups:     true,
-	InitRTO:    2 * time.Second,
-	MinRTO:     1500 * time.Millisecond,
-	MaxRTO:     8 * time.Second,
-	NoPacing:   true,
+	// A piece is acked with the receiver's next ack, which waits for its
+	// interval and its turn on the address's budget, and the relay holds a
+	// message now and then: a piece that a later piece of its lane overtook
+	// is resent long before this, only the tail of a burst waits it out.
+	InitRTO:  3 * time.Second,
+	MinRTO:   3 * time.Second,
+	MaxRTO:   8 * time.Second,
+	NoPacing: true,
 	// CoDel must sit above the room relay RTT (0.4-1 s) or it drops
 	// pieces the relay is still delivering.
 	CodelTarget:   1500 * time.Millisecond,
 	CodelInterval: 6 * time.Second,
-	AckInterval:   100 * time.Millisecond,
 	HoleDeadline:  10 * time.Second,
 	LaneWindow:    true,
 }
@@ -52,7 +65,12 @@ func (t *CupsonlineTransport) startStripe() error {
 		lanes[i] = l
 	}
 	st := transport.NewStripedTransport(lanes)
-	st.SetOptions(stripeOptions)
+	opts := stripeOptions
+	opts.AckInterval = ackInterval
+	if t.config.AckInterval > 0 {
+		opts.AckInterval = t.config.AckInterval
+	}
+	st.SetOptions(opts)
 	st.Receive(t.CallReceive)
 	if err := st.Start(); err != nil {
 		return err
