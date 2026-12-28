@@ -87,6 +87,7 @@ func TestClientGetsRooms(t *testing.T) {
 // A list with a room gone gets new rooms in its place after two checks,
 // never a pool document, and goes to no dead list.
 func TestGoneRoomsAreReplaced(t *testing.T) {
+	resetSeen(t)
 	s := Store{Root: t.TempDir()}
 	writeFile(t, s.poolPath(), "mailru "+docC+"\n")
 	if _, err := s.Add("phone", "mailru", testURL); err != nil {
@@ -97,11 +98,12 @@ func TestGoneRoomsAreReplaced(t *testing.T) {
 	}
 	roomsMaker(t)
 	fakeEgressCheck(t)
-	now := time.Now()
+	now := time.Now().Truncate(time.Second)
 	s.checkDocs(now)
 	c, _ := s.Get("phone")
 	old := c.Docs()[c.cupsIndex()]
 
+	s.markSeen([]string{"phone"}, now)
 	fakeEgressCheck(t, old.URL)
 	changes, changed, err := s.checkDocs(now)
 	if err != nil || !changed || len(changes) != 1 {
@@ -131,18 +133,20 @@ func TestGoneRoomsAreReplaced(t *testing.T) {
 // When cups.online makes no rooms, the gone list goes and the channel
 // stays on mail.ru; the next tries wait cupsRetry, the doctor says why.
 func TestNoRoomsFromCups(t *testing.T) {
+	resetSeen(t)
 	s := Store{Root: t.TempDir()}
 	if _, err := s.Add("phone", "mailru", testURL); err != nil {
 		t.Fatal(err)
 	}
 	made, fail := roomsMaker(t)
 	calls := fakeEgressCheck(t)
-	now := time.Now()
+	now := time.Now().Truncate(time.Second)
 	s.checkDocs(now)
 	c, _ := s.Get("phone")
 	old := c.Docs()[c.cupsIndex()]
 
 	*fail = errors.New("could not create any room: GET room status 429")
+	s.markSeen([]string{"phone"}, now)
 	fakeEgressCheck(t, old.URL)
 	changes, changed, err := s.checkDocs(now)
 	if err != nil || !changed || len(changes) != 1 || changes[0].New != nil || changes[0].Err == nil {
@@ -181,23 +185,25 @@ func TestNoRoomsFromCups(t *testing.T) {
 	}
 }
 
-// Sets that cups.online deletes right after they were made are not asked
-// for again: after cupsQuickLimit of them in a row the making pauses, the
-// client goes on over its documents, the doctor says why, and rooms the
-// owner asks for by hand still go.
+// Sets that cups.online deletes right after they were made while a client
+// was online are not asked for again: after cupsQuickLimit of them in a row
+// the making pauses, the client goes on over its documents, the doctor says
+// why, and rooms the owner asks for by hand still go.
 func TestFreshCupDeathsPauseRooms(t *testing.T) {
+	resetSeen(t)
 	s := Store{Root: t.TempDir()}
 	if _, err := s.Add("phone", "mailru", testURL); err != nil {
 		t.Fatal(err)
 	}
 	made, _ := roomsMaker(t)
 	calls := fakeEgressCheck(t)
-	now := time.Now()
+	now := time.Now().Truncate(time.Second)
 	if changes, _, err := s.checkDocs(now); err != nil || len(changes) != 1 || changes[0].New == nil {
 		t.Fatalf("rooms: %+v %v", changes, err)
 	}
 	c, _ := s.Get("phone")
 	dead := c.Docs()[c.cupsIndex()]
+	s.markSeen([]string{"phone"}, now)
 
 	// The set is gone two minutes after it was made: the first quick death
 	// still gets new rooms.
@@ -207,6 +213,7 @@ func TestFreshCupDeathsPauseRooms(t *testing.T) {
 	}
 	c, _ = s.Get("phone")
 	dead = c.Docs()[c.cupsIndex()]
+	s.markSeen([]string{"phone"}, now.Add(2*time.Minute))
 
 	// The next one too: the pause, no new rooms, the client keeps its
 	// documents.
@@ -255,6 +262,87 @@ func TestFreshCupDeathsPauseRooms(t *testing.T) {
 	}
 	if st, _ := s.loadDocsState(); !st.Cups.Paused.IsZero() {
 		t.Errorf("the pause stayed: %+v", st.Cups)
+	}
+}
+
+// Sets that go while no client is online (cups.online clears rooms nobody
+// is in, every morning around 05:00 UTC) are no quick deaths and do not
+// pause the making: no rooms are asked for while the client stays offline,
+// and the next check after it connects gives it rooms.
+func TestUnusedRoomDeathsDoNotPause(t *testing.T) {
+	resetSeen(t)
+	s := Store{Root: t.TempDir()}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	made, _ := roomsMaker(t)
+	fakeEgressCheck(t)
+	now := time.Now().Truncate(time.Second)
+	if changes, _, err := s.checkDocs(now); err != nil || len(changes) != 1 || changes[0].New == nil {
+		t.Fatalf("rooms: %+v %v", changes, err)
+	}
+	c, _ := s.Get("phone")
+	dead := c.Docs()[c.cupsIndex()]
+
+	// The set is gone 15 minutes later, the client offline the whole time:
+	// no quick death and no pause; the dead list goes and no rooms are
+	// asked for.
+	calls := fakeEgressCheck(t, dead.URL)
+	changes, changed, err := s.checkDocs(now.Add(15 * time.Minute))
+	if err != nil || !changed || len(changes) != 1 || changes[0].New != nil || changes[0].Err == nil {
+		t.Fatalf("unused death: %+v %v %v", changes, changed, err)
+	}
+	if id, _ := docChangeMessage(changes[0]); id != "docs.cups.idle" {
+		t.Errorf("message %s", id)
+	}
+	for _, call := range *calls {
+		if strings.Contains(call, "create-rooms") {
+			t.Errorf("rooms asked for while the client is offline: %v", *calls)
+		}
+	}
+	if c, _ := s.Get("phone"); c.cupsIndex() >= 0 {
+		t.Errorf("the client kept dead rooms: %+v", c)
+	}
+	st, _ := s.loadDocsState()
+	if st.Cups.Quick != 0 || !st.Cups.Paused.IsZero() || st.Cups.Unused.IsZero() {
+		t.Errorf("cups state %+v", st.Cups)
+	}
+	d := &doctor{}
+	d.cups(s)
+	if len(d.findings) != 0 {
+		t.Errorf("doctor %+v", d.findings)
+	}
+
+	// While the client stays offline the checks ask for nothing.
+	calls = fakeEgressCheck(t)
+	for _, at := range []time.Time{now.Add(30 * time.Minute), now.Add(45 * time.Minute)} {
+		if changes, _, err := s.checkDocs(at); err != nil || len(changes) != 0 {
+			t.Errorf("check at %v: %+v %v", at, changes, err)
+		}
+	}
+	for _, call := range *calls {
+		if strings.Contains(call, "create-rooms") {
+			t.Errorf("rooms asked for while the client is offline: %v", *calls)
+		}
+	}
+	if *made != 1 {
+		t.Errorf("sets made while the client was offline: %d", *made)
+	}
+
+	// The client is back: the next check gives it rooms and clears Unused.
+	fakeEgressCheck(t)
+	online := now.Add(50 * time.Minute)
+	s.markSeen([]string{"phone"}, online)
+	changes, _, err = s.checkDocs(online.Add(time.Minute))
+	if err != nil || len(changes) != 1 || !changes[0].Cups || changes[0].New == nil {
+		t.Fatalf("rooms once online: %+v %v", changes, err)
+	}
+	st, _ = s.loadDocsState()
+	if st.Cups.Quick != 0 || !st.Cups.Paused.IsZero() || !st.Cups.Unused.IsZero() || *made != 2 {
+		t.Errorf("cups state %+v (%d made)", st.Cups, *made)
+	}
+	if c, _ := s.Get("phone"); c.cupsIndex() < 0 || len(c.Docs()) != 2 {
+		t.Errorf("client after: %+v", c)
 	}
 }
 
