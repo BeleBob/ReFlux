@@ -56,10 +56,24 @@ All notable changes to the OpenFlux core. Format loosely follows
   Measured 2026-12-06 on six lanes: idle downlink fell from 452 to 94 KB/s. A
   transfer that starts right after a long idle begins slower (~60 KB/s over its
   first 20 s) and reaches the usual rate once the lanes are back, so the park is
-  off by default.
+  off by default on clients (an exit node parks after five minutes; see below).
+- **Telemost caps its lanes at three and parks idle exit lanes.** The default
+  `stripes_max` is now three instead of six, the ceiling a phone keeps under
+  load (`stripes_max` in a profile or `TELEMOST_STRIPES_MAX` still raises it).
+  An exit node parks its extra lanes after five minutes without data by default
+  (the same rule as a phone; `idle_park: 0` or `TELEMOST_IDLE_PARK_SEC=0` keeps
+  every lane). Each lane costs the single-core exit node CPU even while the
+  tunnel is idle.
 
 ### Fixed
 
+- **A Telemost lane that joined the room again is counted once.** A rejoin or
+  idle wake keeps the lane's tag but gets a new participant id, and the SFU
+  keeps listing the old participant as a streaming ghost for a while. The peer
+  clock counted both as separate peer lanes, so after phone rejoins the node
+  asked the stripe for new lanes (three to six) and kept watching the dead
+  participant. Peer lanes are now deduplicated by lane tag, and each lane
+  watches its freshest participant.
 - **A stopped Telemost lane no longer leaves goroutines behind.** The publish
   clock ran a 120 fps ticker that ignored `Stop`, so every lane ever created
   (a tunnel restart, a rejoin, an idle park) kept ticking for the life of the
