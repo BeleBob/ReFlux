@@ -376,7 +376,7 @@ func cmdTelemost(s Store, args []string, stdin io.Reader, stdout io.Writer) erro
 	switch sub {
 	case "status":
 		if len(args) > 1 {
-			return errors.New("usage: reflux telemost [status | login | create [--no-apply] [<client>] | renew [--no-apply] <client>]")
+			return errors.New("usage: reflux telemost [status | login | create [--no-apply] [<client>] | renew [--no-apply] <client> | vp8 <client> [kf|frame|auto]]")
 		}
 		return printTelemostStatus(s, stdout)
 	case "login":
@@ -401,8 +401,10 @@ func cmdTelemost(s Store, args []string, stdin io.Reader, stdout io.Writer) erro
 		return cmdTelemostCreate(s, args[1:], stdout)
 	case "renew":
 		return cmdTelemostRenew(s, args[1:], stdout)
+	case "vp8":
+		return cmdTelemostVP8(s, args[1:], stdout)
 	}
-	return errors.New("usage: reflux telemost [status | login | create [--no-apply] [<client>] | renew [--no-apply] <client>]")
+	return errors.New("usage: reflux telemost [status | login | create [--no-apply] [<client>] | renew [--no-apply] <client> | vp8 <client> [kf|frame|auto]]")
 }
 
 func cmdTelemostCreate(s Store, args []string, stdout io.Writer) error {
@@ -680,4 +682,58 @@ func printTelemostStatus(s Store, stdout io.Writer) error {
 		fmt.Fprintln(stdout, line)
 	}
 	return nil
+}
+
+// cmdTelemostVP8: reflux telemost vp8 <client> [kf|frame|auto].
+//
+// The node's Telemost publisher framing (TELEMOST_VP8_MODE): kf is the old
+// one-keyframe-per-fragment wire format that every app decodes; frame sends
+// one VP8 video frame per publish tick (inter-frames), which only an app with
+// the new decoder reads. The setting lives in client.json and is rendered
+// into the node container's environment, so apply and update keep it.
+// Enable frame on the node only after the app with the new decoder is out.
+func cmdTelemostVP8(s Store, args []string, stdout io.Writer) error {
+	if len(args) != 1 && len(args) != 2 {
+		return errors.New("usage: reflux telemost vp8 <client> [kf|frame|auto]")
+	}
+	c, err := s.Get(args[0])
+	if err != nil {
+		return err
+	}
+	if len(args) == 1 {
+		mode := c.TelemostVP8Mode
+		if mode == "" {
+			mode = "auto (keyframes: the safe default for exits)"
+		}
+		fmt.Fprintf(stdout, "%s: Telemost VP8 mode %s\n", c.Name, mode)
+		return nil
+	}
+	switch strings.ToLower(args[1]) {
+	case "kf", "key", "keyframe":
+		args[1] = "kf"
+	case "frame", "inter":
+		args[1] = "frame"
+	case "auto", "default", "":
+		args[1] = ""
+	default:
+		return fmt.Errorf("usage: reflux telemost vp8 <client> [kf|frame|auto] (not %q)", args[1])
+	}
+	if c.TelemostVP8Mode == args[1] {
+		fmt.Fprintf(stdout, "%s already uses Telemost VP8 mode %q.\n", c.Name, args[1])
+		return nil
+	}
+	c.TelemostVP8Mode = args[1]
+	if err := s.Save(c); err != nil {
+		return err
+	}
+	if args[1] == "" {
+		fmt.Fprintf(stdout, "%s: Telemost VP8 mode back to the default (keyframes on an exit).\n", c.Name)
+	} else {
+		fmt.Fprintf(stdout, "%s: Telemost VP8 mode %s.\n", c.Name, args[1])
+		if args[1] == "frame" {
+			fmt.Fprintln(stdout, "frame needs an app with the new decoder (2.1.7 or newer); until then old apps lose Telemost.")
+		}
+	}
+	fmt.Fprintf(stdout, "The node is recreated to pick it up.\n")
+	return restartNode(s, c.Name, stdout)
 }

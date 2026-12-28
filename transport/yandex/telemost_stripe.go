@@ -38,6 +38,11 @@ func NewTelemostGroup(cookies, conferenceURL string, n int, isExitNode bool, con
 	for i := 0; i < n; i++ {
 		g.newLane()
 	}
+	mode := vp8SendModeFor(isExitNode)
+	if n > 0 {
+		mode = g.lanes[0].vp8SendMode
+	}
+	utils.Infof("[Telemost] %s group %s: %d lane(s), VP8 send mode %s", roleStr(isExitNode), g.id, n, mode)
 	// Peers become eligible for growth only after peerSettle, which no
 	// description event announces - re-evaluate on a clock as well.
 	go func() {

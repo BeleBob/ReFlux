@@ -232,6 +232,20 @@ var nodeEnv = func() map[string]string {
 	return env
 }()
 
+// nodeEnvFor is the environment of one client's node: nodeEnv plus the
+// client's Telemost VP8 send mode, when set.
+func nodeEnvFor(c Client) map[string]string {
+	if c.TelemostVP8Mode == "" {
+		return nodeEnv
+	}
+	env := make(map[string]string, len(nodeEnv)+1)
+	for k, v := range nodeEnv {
+		env[k] = v
+	}
+	env["TELEMOST_VP8_MODE"] = c.TelemostVP8Mode
+	return env
+}
+
 var defaultLogging = composeLogging{
 	Driver:  "json-file",
 	Options: map[string]string{"max-size": "10m", "max-file": "3"},
@@ -293,7 +307,7 @@ func composeYAML(root string, clients []Client, o Options) ([]byte, error) {
 			Restart:       "unless-stopped",
 			Entrypoint:    []string{"openflux"},
 			Command:       []string{"--config", "/config/node.conf"},
-			Environment:   nodeEnv,
+			Environment:   nodeEnvFor(c),
 			User:          fmt.Sprintf("%d:%d", o.UID, o.GID),
 			ReadOnly:      true,
 			Tmpfs:         []string{"/tmp"},

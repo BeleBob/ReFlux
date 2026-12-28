@@ -56,6 +56,11 @@ type Client struct {
 	// hexdumps. It belongs to the client so that it survives apply and
 	// update, which rewrite node.conf.
 	Debug int `json:"debug,omitempty"`
+	// TelemostVP8Mode is the node Telemost publisher's framing
+	// (`reflux telemost vp8`): "" (role default: exit sends keyframes),
+	// "kf" or "frame". It is rendered into the node's environment
+	// (TELEMOST_VP8_MODE) so it survives apply and update.
+	TelemostVP8Mode string `json:"telemost_vp8_mode,omitempty"`
 	// ConfigEpoch and ConfigSeq are the version of the client's config
 	// offer (offer.go): seq grows with the content and epoch with a restore
 	// of the data directory, so neither a clock set back nor an older

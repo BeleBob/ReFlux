@@ -64,6 +64,10 @@ USAGE
                            priority 120; joining needs no cookies): status,
                            login saves the Yandex Cookie header from stdin,
                            create makes a meeting for a client or the pool
+  reflux telemost vp8 <client> [kf|frame|auto]
+                           Telemost VP8 framing: kf is the old keyframe wire
+                           format, frame sends inter-frames (needs the new
+                           app decoder), auto = role default (kf on an exit)
   reflux revoke <name> [--yes]
   reflux apply [--dry-run] render compose.yml and start/stop containers
   reflux update            pull new images, apply, remove old ReFlux images

@@ -230,12 +230,79 @@ func (g *CanvasVideoGenerator) GenerateKeyFrame(data []byte) []byte {
 	return buf
 }
 
+// GenerateFramePacket builds one RTP payload of a VP8 frame:
+//
+//   - continuation=false, keyframe=true: the first packet of a keyframe;
+//   - continuation=false, keyframe=false: the first packet of an inter-frame;
+//   - continuation=true: another packet of the same frame (S=0 in the VP8
+//     payload descriptor, no frame header, same picID/tloIdx).
+//
+// Tunnel fragments that fit one RTP packet still go through this path in the
+// inter-frame mode so every packet of a tick shares one picture id, one RTP
+// timestamp and one marker bit at the end of the tick.
+func (g *CanvasVideoGenerator) GenerateFramePacket(data []byte, picID uint16, tloIdx uint8, keyframe, continuation bool) []byte {
+	if len(data) > maxVP8Payload {
+		data = data[:maxVP8Payload]
+	}
+
+	firstByte := byte(0x90) // X=1, S=1, PID=0
+	if continuation {
+		firstByte = 0x80 // X=1, S=0, PID=0
+	}
+	desc := []byte{
+		firstByte,
+		0xe0,                               // I=1, L=1, T=1
+		byte(0x80 | ((picID >> 8) & 0x7f)), // M=1, PictureID[14:8]
+		byte(picID & 0xff),                 // PictureID[7:0]
+		tloIdx,                             // TL0PICIDX
+		0x00,                               // TID=0, Y=0, KEYIDX=0
+	}
+
+	// Body = [len:4 BE][data]
+	body := make([]byte, 4+len(data))
+	binary.BigEndian.PutUint32(body[0:4], uint32(len(data)))
+	copy(body[4:], data)
+
+	var frameHeader []byte
+	if !continuation {
+		const partSize = 10
+		if keyframe {
+			tag0 := byte((partSize&0x07)<<5) | 0x10 // key_frame=0, show_frame=1
+			tag1 := byte((partSize >> 3) & 0xff)
+			tag2 := byte((partSize >> 11) & 0x1f)
+			w := uint16(g.width) & 0x3fff
+			h := uint16(g.height) & 0x3fff
+			frameHeader = []byte{
+				tag0, tag1, tag2,
+				0x9d, 0x01, 0x2a,
+				byte(w & 0xff), byte((w >> 8) & 0x3f),
+				byte(h & 0xff), byte((h >> 8) & 0x3f),
+			}
+		} else {
+			// VP8 inter-frame: 3-byte uncompressed tag only (bit 0 = 1 ->
+			// inter-frame, show_frame = 1). Our decoder locates the body by
+			// the tag bit, and the SFU sees an ordinary inter-picture.
+			tag0 := byte((partSize&0x07)<<5) | 0x11
+			tag1 := byte((partSize >> 3) & 0xff)
+			tag2 := byte((partSize >> 11) & 0x1f)
+			frameHeader = []byte{tag0, tag1, tag2}
+		}
+	}
+
+	buf := make([]byte, 0, len(desc)+len(frameHeader)+len(body))
+	buf = append(buf, desc...)
+	buf = append(buf, frameHeader...)
+	buf = append(buf, body...)
+	return buf
+}
+
 func (d *CanvasVideoDecoder) DecodeFrame(frameData []byte) ([]byte, error) {
-	if len(frameData) < 15 {
+	if len(frameData) < 8 {
 		return nil, nil
 	}
 	offset := 0
 	firstByte := frameData[0]
+	isStart := (firstByte & 0x10) != 0
 	offset = 1
 	if firstByte&0x80 != 0 && len(frameData) > offset {
 		extByte := frameData[offset]
@@ -254,11 +321,12 @@ func (d *CanvasVideoDecoder) DecodeFrame(frameData []byte) ([]byte, error) {
 			offset++
 		}
 	}
-	if len(frameData) < offset+10 {
-		return nil, nil
-	}
-	if frameData[offset+3] == 0x9D && frameData[offset+4] == 0x01 && frameData[offset+5] == 0x2A {
-		offset += 10
+	if isStart {
+		if len(frameData) >= offset+10 && frameData[offset+3] == 0x9D && frameData[offset+4] == 0x01 && frameData[offset+5] == 0x2A {
+			offset += 10
+		} else if len(frameData) >= offset+3 && (frameData[offset]&0x01) == 1 {
+			offset += 3
+		}
 	}
 	if len(frameData) < offset+4 {
 		return nil, nil
