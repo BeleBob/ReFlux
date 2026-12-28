@@ -29,6 +29,8 @@ func withAllowance(t *testing.T, rate, burst float64) {
 func TestConnectionKeepsWithinTheServerAllowance(t *testing.T) {
 	const rate, burst = 50.0, 5.0
 	withAllowance(t, rate, burst)
+	withMessageLimits(t, 0, 0)
+	withWriteInterval(t, 0)
 
 	var mu sync.Mutex
 	var events []time.Time

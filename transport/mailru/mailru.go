@@ -107,10 +107,33 @@ var socketIOEvent = []byte("42")
 // (since 2026-10-14: after 257 cursors of 4085 characters at 2, 3 or 4 a
 // second, after 523 of 2005). A new connection starts afresh. So a
 // connection that has sent rotateAfter opens its successor, which takes
-// over once the server has let it in; the old one then leaves. Variables
-// for tests.
+// over once the server has let it in; the old one then leaves.
+//
+// Since November 2026 the server has a second, much tighter limit: it relays
+// a fixed number of messages per connection and drops the next one together
+// with the connection ("access deny", 4004), whatever the rate. Measured in
+// upstream on the editor chat channel (16 KB messages): messages 1-12 arrive
+// and the 13th is cut. The same cut hits our cursor connections under load
+// (4004 in the logs despite sendRate), so every connection counts the
+// Socket.IO events it writes: rotateAfterMsgs starts its successor while the
+// old connection may still send, and connMaxMsgs holds further data until the
+// fresh connection takes over. Variables for tests.
 var (
 	rotateAfter int64 = 640 << 10
+	// rotateAfterMsgs is how many Socket.IO events a connection may write
+	// before it opens its successor (0: only the byte quota rotates).
+	rotateAfterMsgs int64 = 8
+	// connMaxMsgs caps the Socket.IO events written on one connection: past
+	// it the writer holds data until a rotation has swapped in a fresh
+	// connection instead of sending the message the server drops with the
+	// connection (0: no cap).
+	connMaxMsgs int64 = 11
+	// writeInterval is the minimum gap between data cursors written on the
+	// carrier. A fresh connection starts with a full message allowance, so
+	// without a pause a burst would spend a whole connection's message budget
+	// before its successor could take over; 200 ms (5/s) is the rate the
+	// document server itself allows, so it does not cap throughput.
+	writeInterval = 200 * time.Millisecond
 	// rotateRetry is how long a connection waits to try again after its
 	// successor failed to come up.
 	rotateRetry = 5 * time.Second
@@ -180,6 +203,11 @@ type DocSession struct {
 	budget budget
 	// sent counts the bytes of the Socket.IO events written (rotateAfter).
 	sent atomic.Int64
+	// sentMsgs counts the Socket.IO events written on this connection. Since
+	// November 2026 the server relays a fixed number of them per connection
+	// and cuts it on the next one (connMaxMsgs), so the transport rotates
+	// before that cap (rotateAfterMsgs).
+	sentMsgs atomic.Int64
 	// rotating is set once this connection has started opening its
 	// successor; retired once the successor took over.
 	rotating, retired atomic.Bool
@@ -203,6 +231,7 @@ func (s *DocSession) safeWrite(messageType int, data []byte) error {
 		if bytes.HasPrefix(data, socketIOEvent) {
 			s.budget.take()
 			s.sent.Add(int64(len(data)))
+			s.sentMsgs.Add(1)
 		}
 	}
 	return err
@@ -451,10 +480,58 @@ func (t *MailruDocsTransport) Send(data []byte) error {
 
 func (t *MailruDocsTransport) connectToDoc(attempt int) { t.connect(attempt, nil) }
 
-// rotate opens old's successor (rotateAfter).
+// rotate opens old's successor (rotateAfter, rotateAfterMsgs).
 func (t *MailruDocsTransport) rotate(old *DocSession) {
-	utils.Debugf("[M-DOCS] %d bytes sent on this connection: opening the next one", old.sent.Load())
+	utils.Debugf("[M-DOCS] %d bytes, %d messages sent on this connection: opening the next one",
+		old.sent.Load(), old.sentMsgs.Load())
 	t.connect(0, old)
+}
+
+// startRotation opens session's successor if one is not already under way.
+func (t *MailruDocsTransport) startRotation(session *DocSession) {
+	if session == nil || !t.IsRunning() {
+		return
+	}
+	if session.rotating.CompareAndSwap(false, true) {
+		t.rotate(session)
+	}
+}
+
+// rotateIfDue starts a successor once session has used its byte quota or its
+// message count (0 disables either limit).
+func (t *MailruDocsTransport) rotateIfDue(session *DocSession) {
+	if session == nil {
+		return
+	}
+	bytesDue := t.limits.rotateAfter > 0 && session.sent.Load() >= t.limits.rotateAfter
+	msgsDue := t.limits.rotateAfterMsgs > 0 && session.sentMsgs.Load() >= t.limits.rotateAfterMsgs
+	if bytesDue || msgsDue {
+		t.startRotation(session)
+	}
+}
+
+// atMessageCap reports whether session has written the most Socket.IO events
+// one connection may carry; further data waits for a fresh connection.
+func (t *MailruDocsTransport) atMessageCap(session *DocSession) bool {
+	return t.limits.connMaxMsgs > 0 && session.sentMsgs.Load() >= t.limits.connMaxMsgs
+}
+
+// writeControl sends a Socket.IO control message on session; past the message
+// cap it starts the handover instead of spending the message the server would
+// drop with the connection.
+func (t *MailruDocsTransport) writeControl(session *DocSession, msg []byte) {
+	if session == nil || session.Conn == nil {
+		return
+	}
+	if t.atMessageCap(session) {
+		t.startRotation(session)
+		return
+	}
+	if err := session.safeWrite(websocket.TextMessage, msg); err != nil {
+		utils.Debugf("[M-DOCS] control write error: %v", err)
+		return
+	}
+	t.rotateIfDue(session)
 }
 
 // rotationFailed lets old try again after rotateRetry.
@@ -486,18 +563,20 @@ func (t *MailruDocsTransport) takeOver(old, next *DocSession) {
 }
 
 // limits are what the server allows a connection and how the transport
-// keeps to it (sendRate, rotateAfter and the rest).
+// keeps to it (sendRate, rotateAfter, rotateAfterMsgs and the rest).
 type limits struct {
 	rate, burst                                float64
-	rotateAfter                                int64
+	rotateAfter, rotateAfterMsgs, connMaxMsgs  int64
+	writeInterval                              time.Duration
 	rotateRetry, retireAfter, successorTimeout time.Duration
 }
 
 func currentLimits() limits {
 	return limits{
 		rate: sendRate, burst: sendBurst,
-		rotateAfter: rotateAfter,
-		rotateRetry: rotateRetry, retireAfter: retireAfter, successorTimeout: successorTimeout,
+		rotateAfter: rotateAfter, rotateAfterMsgs: rotateAfterMsgs, connMaxMsgs: connMaxMsgs,
+		writeInterval: writeInterval,
+		rotateRetry:   rotateRetry, retireAfter: retireAfter, successorTimeout: successorTimeout,
 	}
 }
 
@@ -730,6 +809,7 @@ func (t *MailruDocsTransport) writerLoop() {
 	}
 
 	var pending []byte
+	var lastWrite time.Time
 	for t.IsRunning() {
 		if pending == nil {
 			packet, ok := <-queue
@@ -746,6 +826,25 @@ func (t *MailruDocsTransport) writerLoop() {
 			time.Sleep(15 * time.Millisecond)
 			continue
 		}
+		// The server relays only so many Socket.IO events per connection and
+		// cuts it on the next one, losing that message. Past the cap, hold
+		// the batch until a rotation has swapped in a fresh connection
+		// (starting one if none is under way, or again if the last failed).
+		if t.atMessageCap(session) {
+			t.startRotation(session)
+			time.Sleep(15 * time.Millisecond)
+			continue
+		}
+		// Pace data writes: a fresh connection starts with a full message
+		// allowance, so without the pause a burst would spend it before its
+		// successor comes up. Re-read the session after the wait in case a
+		// rotation moved the transport meanwhile.
+		if t.limits.writeInterval > 0 && !lastWrite.IsZero() {
+			if wait := t.limits.writeInterval - time.Since(lastWrite); wait > 0 {
+				time.Sleep(wait)
+				continue
+			}
+		}
 		if d := session.budget.untilToken(); d > 0 {
 			time.Sleep(d)
 			continue
@@ -761,11 +860,10 @@ func (t *MailruDocsTransport) writerLoop() {
 			time.Sleep(15 * time.Millisecond)
 			continue
 		}
+		lastWrite = time.Now()
 		pending = nil
 		t.queued.Add(-1)
-		if session.sent.Load() >= t.limits.rotateAfter && session.rotating.CompareAndSwap(false, true) {
-			t.rotate(session)
-		}
+		t.rotateIfDue(session)
 	}
 }
 
@@ -783,7 +881,11 @@ func (t *MailruDocsTransport) WaitSend(stop <-chan struct{}) bool {
 		session := t.session
 		t.Mu.RUnlock()
 		if session != nil && t.IsConnected() && t.queued.Load() == 0 {
-			if wait = session.budget.untilToken(); wait <= 0 {
+			if t.atMessageCap(session) {
+				// A batch would be held by the writer until the next
+				// connection takes over; start that handover now.
+				t.startRotation(session)
+			} else if wait = session.budget.untilToken(); wait <= 0 {
 				return true
 			}
 		}
@@ -822,8 +924,14 @@ func (t *MailruDocsTransport) extendSessionLoop(every time.Duration) {
 		session := t.session
 		t.Mu.Unlock()
 		if session != nil && session.Conn != nil {
+			if t.atMessageCap(session) {
+				t.startRotation(session)
+				continue
+			}
 			if err := session.safeWrite(websocket.TextMessage, []byte(extendSessionMsg)); err != nil {
 				utils.Debugf("[M-DOCS] extendSession write error: %v", err)
+			} else {
+				t.rotateIfDue(session)
 			}
 		}
 	}
@@ -842,10 +950,16 @@ func (t *MailruDocsTransport) keepAliveLoop() {
 		t.Mu.Unlock()
 
 		if session != nil && session.Conn != nil && !session.writtenWithin(interval) {
+			if t.atMessageCap(session) {
+				t.startRotation(session)
+				continue
+			}
 			if err := session.safeWrite(websocket.TextMessage, []byte(keepAliveMsg)); err != nil {
 				utils.Debugf("[M-DOCS] Keep-alive failed, closing the connection to reconnect: %v", err)
 				t.SetConnected(false)
 				_ = session.Conn.Close()
+			} else {
+				t.rotateIfDue(session)
 			}
 		}
 	}
@@ -887,9 +1001,7 @@ func (t *MailruDocsTransport) handleMessage(session *DocSession, data []byte) {
 	// by renewing it.
 	if strings.Contains(text, `"type":"session"`) && strings.Contains(text, `"code":4002`) {
 		utils.Debugf("[M-DOCS] the server says the session is about to expire: renewing it")
-		if session != nil && session.Conn != nil {
-			session.safeWrite(websocket.TextMessage, []byte(extendSessionMsg))
-		}
+		t.writeControl(session, []byte(extendSessionMsg))
 		return
 	}
 
@@ -911,9 +1023,7 @@ func (t *MailruDocsTransport) handleMessage(session *DocSession, data []byte) {
 	// document every ~30 s - a peer that rejoined could not stay.
 	if strings.Contains(text, `"type":"connectState"`) && strings.Contains(text, `"waitAuth":true`) {
 		utils.Debugf("[M-DOCS] a peer is waiting for the document lock: releasing it")
-		if session != nil && session.Conn != nil {
-			session.safeWrite(websocket.TextMessage, []byte(unlockDocument))
-		}
+		t.writeControl(session, []byte(unlockDocument))
 		return
 	}
 

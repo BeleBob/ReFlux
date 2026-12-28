@@ -106,6 +106,8 @@ func (rs *rotationServer) snapshot() []rotationConn {
 // along and every frame arrives.
 func TestConnectionHandsOverBeforeItsQuota(t *testing.T) {
 	withAllowance(t, 1000, 1000)
+	withMessageLimits(t, 0, 0)
+	withWriteInterval(t, 0)
 	oldAfter, oldRetire := rotateAfter, retireAfter
 	t.Cleanup(func() { rotateAfter, retireAfter = oldAfter, oldRetire })
 	rotateAfter, retireAfter = 8<<10, 50*time.Millisecond
