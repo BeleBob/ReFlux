@@ -19,6 +19,8 @@ import (
 // 10 s, so a phone's cellular modem never went idle. It must go out only
 // when nothing else was written for an interval, and still go out then.
 func TestKeepAliveOnlyWhenTheConnectionIsQuiet(t *testing.T) {
+	withMessageLimits(t, 0, 0)
+	withWriteInterval(t, 0)
 	var keepAlives atomic.Int32
 	mux := http.NewServeMux()
 	var srv *httptest.Server
