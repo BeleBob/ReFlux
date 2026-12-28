@@ -170,7 +170,10 @@ func TestRateLimitedRoomsPause(t *testing.T) {
 
 	stop := time.Now().Add(2 * time.Second)
 	for i := 0; time.Now().Before(stop); i++ {
-		exit.Send(seqFrame(i % 50))
+		// Small frames: a call is a call whatever its size, and small ones
+		// make the offered rate many times the 20/s limit without a huge
+		// burst already in flight before the first 429 comes back.
+		exit.Send([]byte{byte(i)})
 		time.Sleep(2 * time.Millisecond)
 	}
 	var refused int
