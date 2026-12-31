@@ -269,8 +269,15 @@ func (l *laneState) pace(loss float64, now time.Time) {
 	}
 	switch {
 	case l.lossAvg > paceBackoffLoss:
+		if l.rate <= paceMinBadRate && l.lossAvg < paceBadLoss && loss < paceBadLoss {
+			// The lane was crawling from a bad spell but the recent windows
+			// are no longer near-total loss: return to the ordinary floor
+			// instead of staying at the probe rate forever.
+			l.rate = paceMinRate
+			return
+		}
 		step, floor := paceBackoff, paceMinRate
-		if l.lossAvg > paceBadLoss {
+		if l.lossAvg > paceBadLoss && loss >= paceBadLoss {
 			step, floor = paceBackoffHard, paceMinBadRate
 		}
 		l.rate = math.Max(l.rate*step, math.Min(floor, l.rate))
@@ -321,10 +328,14 @@ func (l *laneState) tick(now time.Time) {
 					l.rampUntil = time.Time{}
 					l.pace(loss, now)
 				case !now.Before(l.rampUntil):
-					// The ramp window is over and the lane still delivers
-					// little: crawl until it proves itself again.
+					// The ramp window is over without a clean enough probe.
+					// Only a lane that delivered little (under half) has to
+					// crawl; a moderate loss is left to the ordinary pacing
+					// so it settles at paceMinRate instead of the crawl floor.
 					l.rampUntil = time.Time{}
-					l.rate = math.Min(l.rate, paceMinBadRate)
+					if l.wGot*2 < l.wSent || loss > paceBadLoss {
+						l.rate = math.Min(l.rate, paceMinBadRate)
+					}
 					l.pace(loss, now)
 				}
 			} else {

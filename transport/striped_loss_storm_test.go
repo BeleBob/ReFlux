@@ -145,6 +145,28 @@ func TestLaneCrawlsWhenItLosesMostOfWhatItSends(t *testing.T) {
 	}
 }
 
+// Moderate loss is not a dead lane: ordinary pacing backs off to paceMinRate
+// and grows there, instead of being mistaken for an almost dead lane and
+// sticking at the 24/s crawl.
+func TestLaneWithModerateLossSettlesAtMinRateNotCrawl(t *testing.T) {
+	if !pacingOn {
+		t.Skip("pacing off")
+	}
+	oldFixed := paceFixed
+	paceFixed = 0
+	defer func() { paceFixed = oldFixed }()
+
+	for _, lost := range []int{4, 2} { // 25% and 50% of the pieces lost
+		l, sent := simLane(10, func(seq int) bool { return seq%lost != 0 })
+		if l.rate < paceMinRate-0.01 {
+			t.Fatalf("a lane losing 1/%d stayed at rate %v, want >= %v", lost, l.rate, paceMinRate)
+		}
+		if sent < 500 {
+			t.Fatalf("a lane losing 1/%d sent only %d pieces in 10 s", lost, sent)
+		}
+	}
+}
+
 // A pause of a few seconds between bursts on a weak link must not restart the
 // 8 s SFU ramp every time: only an idle spelling longer than paceIdle does.
 func TestLaneDoesNotRestartRampAfterShortPauses(t *testing.T) {
