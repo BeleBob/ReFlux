@@ -2032,6 +2032,7 @@ func (s *Session) Stats() TransportStats {
 		out.Reconnects += st.Reconnects
 		out.QueueWaits += st.QueueWaits
 		out.SendRetries += st.SendRetries
+		out.Dropped += st.Dropped
 	}
 	out.Connected = s.IsConnected()
 	return out
