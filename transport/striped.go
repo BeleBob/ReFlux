@@ -833,6 +833,14 @@ func (s *StripedTransport) DeliveryLoss() (float64, bool) {
 	return math.Float64frombits(s.lossShare.Load()), true
 }
 
+// UplinkLoss is the average share of the packets the lanes published that
+// the far end reports lost (0..1), and false when no lane reports one (the
+// Telemost SFU's Receiver Reports). A Session reads it for the fast lossy
+// rule (session_loss.go).
+func (s *StripedTransport) UplinkLoss() (float64, bool) {
+	return s.uplinkLoss()
+}
+
 // noteDeliveryLoss rolls DeliveryLoss from one stats sample: of the pieces
 // enqueued since the last one, how many had to be sent again. A carrier
 // that loses most of what is put on it resends each piece several times

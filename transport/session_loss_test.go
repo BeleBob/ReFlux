@@ -11,17 +11,28 @@ import (
 // is sent on it the far side never took (DeliveryReporter, session_loss.go).
 type lossyCarrier struct {
 	*startCountingWire
-	loss atomic.Uint64 // math.Float64bits
-	ok   atomic.Bool
+	loss     atomic.Uint64 // math.Float64bits
+	ok       atomic.Bool
+	uplink   atomic.Uint64 // math.Float64bits
+	uplinkOK atomic.Bool
 }
 
 func (w *lossyCarrier) DeliveryLoss() (float64, bool) {
 	return math.Float64frombits(w.loss.Load()), w.ok.Load()
 }
 
+func (w *lossyCarrier) UplinkLoss() (float64, bool) {
+	return math.Float64frombits(w.uplink.Load()), w.uplinkOK.Load()
+}
+
 func (w *lossyCarrier) setLoss(loss float64, ok bool) {
 	w.loss.Store(math.Float64bits(loss))
 	w.ok.Store(ok)
+}
+
+func (w *lossyCarrier) setUplinkLoss(loss float64, ok bool) {
+	w.uplink.Store(math.Float64bits(loss))
+	w.uplinkOK.Store(ok)
 }
 
 // lossyPair is linkedSessions with the client's preferred carrier "direct"
@@ -40,6 +51,9 @@ func lossyPair(t *testing.T) (client *Session, direct *lossyCarrier, echoes *ato
 		s.peerDataWindow = 10 * time.Second // the exit keeps following the data carrier
 		s.lossyAbove = 0.3
 		s.lossyFor = 100 * time.Millisecond
+		s.lossyFastFor = 50 * time.Millisecond
+		s.lossyRecoverFor = 50 * time.Millisecond
+		s.lossyCooldown = 100 * time.Millisecond
 	}
 	t.Cleanup(func() { _ = client.Stop(); _ = exit.Stop() })
 
@@ -111,7 +125,8 @@ func TestSessionLeavesACarrierThatDeliversLittle(t *testing.T) {
 func TestSessionKeepsACarrierThatLostOnlyBriefly(t *testing.T) {
 	client, direct, echoes := lossyPair(t)
 	client.mu.Lock()
-	client.lossyFor = time.Hour // nothing is acted on inside this test
+	client.lossyFor = time.Hour // no rule is acted on inside this test
+	client.lossyFastFor = time.Hour
 	client.mu.Unlock()
 	echoed(t, client, echoes, 5, 3*time.Second)
 
@@ -124,10 +139,10 @@ func TestSessionKeepsACarrierThatLostOnlyBriefly(t *testing.T) {
 	direct.setLoss(0, false)
 	liveNames(client)
 	client.mu.Lock()
-	left := client.links["direct"].lossySince
+	left, fast := client.links["direct"].lossy.slowSince, client.links["direct"].lossy.fastSince
 	client.mu.Unlock()
-	if !left.IsZero() {
-		t.Errorf("a carrier that reports nothing keeps a lossySince: %v", left)
+	if !left.IsZero() || !fast.IsZero() {
+		t.Errorf("a carrier that reports nothing keeps its loss clocks: slow %v fast %v", left, fast)
 	}
 }
 
@@ -150,6 +165,9 @@ func TestExitAnswersOnAWorkingCarrierWhenTheDataOneIsLossy(t *testing.T) {
 		s.peerDataWindow = 10 * time.Second // the exit keeps following the data carrier
 		s.lossyAbove = 0.3
 		s.lossyFor = 100 * time.Millisecond
+		s.lossyFastFor = 50 * time.Millisecond
+		s.lossyRecoverFor = 50 * time.Millisecond
+		s.lossyCooldown = 100 * time.Millisecond
 	}
 	t.Cleanup(func() { _ = client.Stop(); _ = exit.Stop() })
 
@@ -193,4 +211,160 @@ func TestExitAnswersOnAWorkingCarrierWhenTheDataOneIsLossy(t *testing.T) {
 	if took := echoed(t, client, echoes, 5, 3*time.Second); took > 3*time.Second {
 		t.Errorf("echoes took %v", took.Round(time.Millisecond))
 	}
+}
+
+// lossTestSession returns a bare Session with the production loss windows.
+func lossTestSession() *Session {
+	return &Session{
+		lossyAbove:      lossyAbove,
+		lossyFor:        lossyFor,
+		lossyFastFor:    lossyFastFor,
+		lossyRecoverFor: lossyRecoverFor,
+		lossyCooldown:   lossyCooldown,
+	}
+}
+
+// An almost dead carrier goes out of the sends in lossyFastFor (4 s), not
+// after the slow rule's 20 s: on 2026-12-31 a phone lost 78-100% on Telemost
+// from the fifth second but traffic went there for 20-26 s. Once its loss
+// drops near zero it comes back after the cooldown.
+func TestSessionLossFastDropAndCooldown(t *testing.T) {
+	s := lossTestSession()
+	fake := &lossyCarrier{}
+	l := &transportLink{name: "telemost", raw: fake}
+	t0 := time.Unix(1000, 0)
+
+	fake.setLoss(0.8, true)
+	if s.lossyLocked(l, t0) {
+		t.Fatal("a carrier was left on the first sample")
+	}
+	if s.lossyLocked(l, t0.Add(lossyFastFor-time.Millisecond)) {
+		t.Fatal("a carrier losing 80% was left before the fast window")
+	}
+	if !s.lossyLocked(l, t0.Add(lossyFastFor)) {
+		t.Fatal("a carrier losing 80% for 4 s was still used")
+	}
+
+	// 10% is below the recovery threshold, but the cooldown holds the
+	// carrier out first and then the clean window must stay clean.
+	fake.setLoss(0.10, true)
+	excludedAt := t0.Add(lossyFastFor)
+	if !s.lossyLocked(l, excludedAt.Add(lossyCooldown-time.Millisecond)) {
+		t.Fatal("a carrier came back during the cooldown")
+	}
+	if !s.lossyLocked(l, excludedAt.Add(lossyCooldown)) {
+		t.Fatal("a carrier came back without the clean window")
+	}
+	if !s.lossyLocked(l, excludedAt.Add(lossyCooldown+lossyRecoverFor-time.Millisecond)) {
+		t.Fatal("a carrier came back before the clean window ended")
+	}
+	if s.lossyLocked(l, excludedAt.Add(lossyCooldown+lossyRecoverFor)) {
+		t.Fatal("a carrier that lost 10% for the clean window stayed out")
+	}
+}
+
+// The slow 30%/20 s rule stays: 40% is lossy, but only after lossyFor, not on
+// the fast clock.
+func TestSessionLossSlowRuleStays(t *testing.T) {
+	s := lossTestSession()
+	fake := &lossyCarrier{}
+	l := &transportLink{name: "telemost", raw: fake}
+	t0 := time.Unix(1000, 0)
+	fake.setLoss(0.4, true)
+	if s.lossyLocked(l, t0) {
+		t.Fatal("a carrier was left on the first sample")
+	}
+	if s.lossyLocked(l, t0.Add(lossyFor-time.Millisecond)) {
+		t.Fatal("40% loss left before lossyFor")
+	}
+	if !s.lossyLocked(l, t0.Add(lossyFor)) {
+		t.Fatal("40% loss for lossyFor did not leave the carrier")
+	}
+}
+
+// The Telemost SFU's own uplink report (Receiver Reports) is the same fast
+// trigger when the delivery figure has not caught up yet.
+func TestSessionLossUplinkFastDrop(t *testing.T) {
+	s := lossTestSession()
+	fake := &lossyCarrier{}
+	l := &transportLink{name: "telemost", raw: fake}
+	t0 := time.Unix(1000, 0)
+	fake.setLoss(0.02, true)
+	fake.setUplinkLoss(0.6, true)
+	if s.lossyLocked(l, t0) {
+		t.Fatal("a carrier was left on the first sample")
+	}
+	if s.lossyLocked(l, t0.Add(lossyFastFor-time.Millisecond)) {
+		t.Fatal("the uplink report left the carrier before the fast window")
+	}
+	if !s.lossyLocked(l, t0.Add(lossyFastFor)) {
+		t.Fatal("an uplink loss of 60% for 4 s did not leave the carrier")
+	}
+}
+
+// 40% <-> 10% must not flap: before it is left, 40% has to stay for the slow
+// window; after it is left, 10% has to stay clean for the recovery window.
+func TestSessionLossHysteresisDoesNotFlap(t *testing.T) {
+	s := lossTestSession()
+	t0 := time.Unix(1000, 0)
+
+	notLeft := &transportLink{name: "telemost", raw: &lossyCarrier{}}
+	fake := notLeft.raw.(*lossyCarrier)
+	for i := 0; i < 200; i++ {
+		now := t0.Add(time.Duration(i) * time.Second)
+		if i%2 == 0 {
+			fake.setLoss(0.4, true)
+		} else {
+			fake.setLoss(0.1, true)
+		}
+		if s.lossyLocked(notLeft, now) {
+			t.Fatalf("40%%<->10%% toggling left the carrier at second %d", i)
+		}
+	}
+
+	left := &transportLink{name: "telemost", raw: &lossyCarrier{}}
+	lfake := left.raw.(*lossyCarrier)
+	lfake.setLoss(0.8, true)
+	if s.lossyLocked(left, t0) {
+		t.Fatal("a carrier was left on the first sample")
+	}
+	if !s.lossyLocked(left, t0.Add(lossyFastFor)) {
+		t.Fatal("80% loss did not leave the carrier")
+	}
+	for i := 0; i < 100; i++ {
+		now := t0.Add(lossyFastFor + time.Duration(i+1)*time.Second)
+		if i%2 == 0 {
+			lfake.setLoss(0.1, true)
+		} else {
+			lfake.setLoss(0.4, true)
+		}
+		if !s.lossyLocked(left, now) {
+			t.Fatalf("40%%<->10%% toggling brought the carrier back at second %d", i)
+		}
+	}
+}
+
+// Full sessions: a carrier with losses at 80% leaves fast (with the slow
+// clock turned off so only the fast rule can do it), and 10% brings it back
+// after the cooldown.
+func TestSessionFastDropLeavesAndReturnsTheCarrier(t *testing.T) {
+	client, direct, echoes := lossyPair(t)
+	client.mu.Lock()
+	client.lossyFor = time.Hour // only the fast rule may act here
+	client.mu.Unlock()
+	echoed(t, client, echoes, 5, 3*time.Second)
+
+	direct.setLoss(0.8, true)
+	eventually(t, "the almost dead carrier to be left", func() bool {
+		got := liveNames(client)
+		return len(got) == 1 && got[0] == "yandex"
+	})
+	if took := echoed(t, client, echoes, 10, 3*time.Second); took > 3*time.Second {
+		t.Errorf("echoes took %v", took.Round(time.Millisecond))
+	}
+
+	direct.setLoss(0.10, true)
+	eventually(t, "the recovered carrier to come back", func() bool {
+		return len(liveNames(client)) == 2
+	})
 }
