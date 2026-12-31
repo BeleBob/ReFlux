@@ -105,7 +105,17 @@ func (s *demuxSide) Stop() error {
 	return nil
 }
 
-func (s *demuxSide) Send(p []byte) error   { return s.d.raw.Send(p) }
+func (s *demuxSide) Send(p []byte) error { return s.d.raw.Send(p) }
+
+// SendUrgent forwards an urgent frame when the carrier takes one
+// (UrgentSender); another carrier gets an ordinary Send.
+func (s *demuxSide) SendUrgent(p []byte) error {
+	if u, ok := s.d.raw.(UrgentSender); ok {
+		return u.SendUrgent(p)
+	}
+	return s.d.raw.Send(p)
+}
+
 func (s *demuxSide) IsConnected() bool     { return s.d.raw.IsConnected() }
 func (s *demuxSide) Stats() TransportStats { return s.d.raw.Stats() }
 

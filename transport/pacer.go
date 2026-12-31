@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"sync"
+	"time"
 
 	"github.com/p1neappleXpress/OpenFlux/transport/control"
 )
@@ -29,6 +30,18 @@ type Pacer interface {
 // would make new connections wait for retransmissions, seconds each.
 const smallPacket = 300
 
+// UrgentSender is a transport that takes a frame ahead of the frames it has
+// queued. The batching layer sends a batch of only small packets through it
+// while the carrier is busy with a download.
+type UrgentSender interface {
+	SendUrgent(data []byte) error
+}
+
+// readyPacer is a Pacer that can say whether it can take a frame now.
+type readyPacer interface {
+	Ready() bool
+}
+
 // pacing is the queue discipline of a batching layer above a Pacer; the
 // zero value (no pacer) admits everything and never waits.
 //
@@ -42,6 +55,11 @@ type pacing struct {
 	// urgent is the queue of the packets of flows that had nearly nothing
 	// queued (see admit); batches take from it first.
 	urgent chan []byte
+	// small is the queue of packets up to smallPacket when the carrier takes
+	// urgent frames (UrgentSender): a batch of only them leaves at once and
+	// ahead of the bulk. nil for a carrier that cannot take urgent frames;
+	// small packets then join urgent as before.
+	small chan []byte
 
 	mu sync.Mutex
 	// queued counts the bytes of packets queued and not yet batched, in
@@ -66,6 +84,23 @@ func (p *pacing) pace(pacer Pacer) {
 	p.limit = int64(pacer.QueueBytes())
 	p.flows = make(map[uint64]flowQueued)
 	p.urgent = make(chan []byte, batchQueueDepth)
+	if _, ok := pacer.(UrgentSender); ok {
+		p.small = make(chan []byte, batchQueueDepth)
+	} else {
+		p.small = nil
+	}
+}
+
+// queueFor returns the queue pkt joins: small packets go to the small queue
+// when the carrier takes urgent frames, else to the urgent or ordinary queue.
+func (p *pacing) queueFor(pkt []byte, urgent bool, queue chan []byte) chan []byte {
+	if p.small != nil && len(pkt) <= smallPacket {
+		return p.small
+	}
+	if urgent {
+		return p.urgent
+	}
+	return queue
 }
 
 // admit reports whether pkt may join the queue, and counts it if so; a
@@ -139,24 +174,106 @@ func flowOf(pkt []byte) uint64 {
 	return flowHashBytes(extractFlowKeyBytes(pkt))
 }
 
-// next takes the next packet to batch, an urgent one first; false means
-// stop. A flow's urgent packet and the bulk one queued right after it may
+// next takes the next packet to batch, a small one first, then an urgent
+// one; false means stop.
+func (p *pacing) next(queue <-chan []byte, stop <-chan struct{}) ([]byte, bool) {
+	pkt, _, ok := p.nextPacket(queue, stop)
+	return pkt, ok
+}
+
+// nextPacket is next, also saying whether the packet came from the small
+// queue: a batch of only such packets does not wait for the carrier.
+// A flow's urgent packet and the bulk one queued right after it may
 // both be waiting here and come out in either order: rare, and TCP takes a
 // packet that overtakes another as no loss.
-func (p *pacing) next(queue <-chan []byte, stop <-chan struct{}) ([]byte, bool) {
+func (p *pacing) nextPacket(queue <-chan []byte, stop <-chan struct{}) ([]byte, bool, bool) {
 	select {
-	case pkt := <-p.urgent:
-		return pkt, true
+	case pkt := <-p.small:
+		return pkt, true, true
 	default:
 	}
 	select {
 	case <-stop:
-		return nil, false
+		return nil, false, false
+	case pkt := <-p.small:
+		return pkt, true, true
 	case pkt := <-p.urgent:
-		return pkt, true
+		return pkt, false, true
 	case pkt := <-queue:
+		return pkt, false, true
+	}
+}
+
+// takeSmall removes a waiting small packet, if any.
+func (p *pacing) takeSmall() ([]byte, bool) {
+	if p.small == nil {
+		return nil, false
+	}
+	select {
+	case pkt := <-p.small:
+		return pkt, true
+	default:
+		return nil, false
+	}
+}
+
+// smallBatch starts a batch with first and adds the small packets already
+// waiting, without pulling from the bulk queues: every packet is at most
+// smallPacket. maxBytes covers the batch header and record lengths.
+func (p *pacing) smallBatch(first []byte, maxBytes, maxCount int) [][]byte {
+	batch := [][]byte{first}
+	size := 2 + len(first)
+	for p.small != nil && len(batch) < maxCount && size+2+smallPacket <= maxBytes {
+		select {
+		case pkt := <-p.small:
+			batch = append(batch, pkt)
+			size += 2 + len(pkt)
+		default:
+			return batch
+		}
+	}
+	return batch
+}
+
+// waitReady blocks until the carrier can take a frame; ok is false once stop
+// closes. A small packet waiting in the small queue is returned instead
+// (small != nil): it does not wait for the carrier and goes ahead of the
+// bulk. A carrier that reports readiness keeps looking at the small queue
+// while it is busy; another is waited on with Pacer.WaitSend.
+func (p *pacing) waitReady(stop <-chan struct{}) (small []byte, ok bool) {
+	if pkt, got := p.takeSmall(); got {
 		return pkt, true
 	}
+	if p.pacer == nil {
+		return nil, true
+	}
+	if rp, ready := p.pacer.(readyPacer); ready && p.small != nil {
+		for {
+			if rp.Ready() {
+				if pkt, got := p.takeSmall(); got {
+					return pkt, true
+				}
+				return nil, true
+			}
+			timer := time.NewTimer(10 * time.Millisecond)
+			select {
+			case <-stop:
+				timer.Stop()
+				return nil, false
+			case <-timer.C:
+			}
+			if pkt, got := p.takeSmall(); got {
+				return pkt, true
+			}
+		}
+	}
+	if !p.pacer.WaitSend(stop) {
+		return nil, false
+	}
+	if pkt, got := p.takeSmall(); got {
+		return pkt, true
+	}
+	return nil, true
 }
 
 // wait blocks until the carrier can send; false means stop.

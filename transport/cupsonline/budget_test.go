@@ -136,11 +136,14 @@ func TestStripedStaysUnderAddressLimit(t *testing.T) {
 	resetBudget(t)
 	f.locked(func() { f.rateLimit, f.rateWindow = 40, 200*time.Millisecond })
 	cfg := fastConfig()
-	cfg.MsgRate, cfg.MsgBurst = 100, 10
+	// 160/s with a burst of 4 stays under the server's 40 per 200 ms (at
+	// most 4+32 = 36), and moves the load fast enough to stay inside CoDel's
+	// 500 ms target.
+	cfg.MsgRate, cfg.MsgBurst = 160, 4
 	exit, client := startStripedPair(t, cfg)
 
 	// Small calls (128 cursors each) make this several hundred requests at
-	// 100/s: enough to show the budget holds the rooms under the limit.
+	// 160/s: enough to show the budget holds the rooms under the limit.
 	const n = 10
 	var got atomic.Int64
 	done := make(chan struct{})

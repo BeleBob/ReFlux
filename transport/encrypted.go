@@ -438,7 +438,13 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	return aead, nil
 }
 
-func (e *EncryptedTransport) Send(data []byte) error {
+func (e *EncryptedTransport) Send(data []byte) error { return e.send(data, false) }
+
+// SendUrgent is Send for a frame the carrier takes ahead of the frames it
+// has queued (UrgentSender); a carrier without it gets an ordinary Send.
+func (e *EncryptedTransport) SendUrgent(data []byte) error { return e.send(data, true) }
+
+func (e *EncryptedTransport) send(data []byte, urgent bool) error {
 	r := e.ring
 	keys := r.sendKeys()
 	header := []byte{encryptedMagic[0], encryptedMagic[1], encryptedMagic[2], encryptedVersion, r.sendDir}
@@ -472,7 +478,16 @@ func (e *EncryptedTransport) Send(data []byte) error {
 		utils.Debugf("[CRYPTO] Send ciphertext hexdump:\n%s", hex.Dump(packet))
 	}
 
-	err := e.Transport.Send(packet)
+	var err error
+	if urgent {
+		if u, ok := e.Transport.(UrgentSender); ok {
+			err = u.SendUrgent(packet)
+		} else {
+			err = e.Transport.Send(packet)
+		}
+	} else {
+		err = e.Transport.Send(packet)
+	}
 	if err != nil {
 		e.sendErr.Add(1)
 		utils.Debugf("[CRYPTO] Send FAILED: %v", err)

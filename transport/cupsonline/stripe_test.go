@@ -64,17 +64,16 @@ func expectInOrder(t *testing.T, p *peer, n int, within time.Duration) {
 
 // sendWindowed pushes frames 0..n-1 without outrunning the far side by more
 // than a window, the way TCP above the tunnel would: the stripe drops at the
-// head of its queue (CoDel) once frames wait there longer than its target,
-// so the window stays below what the slowest setup here moves in that time.
-// It gives up when the receiving side has.
+// head of its queue (CoDel) once frames wait there longer than its target
+// (500 ms on cups.online), so the window stays below what the slowest setup
+// here moves in that time. It gives up when the receiving side has.
 func sendWindowed(t *testing.T, from *peer, n int, received *atomic.Int64, rxDone <-chan struct{}) {
 	t.Helper()
-	window := int64(192 << 10)
+	window := int64(128 << 10)
 	if raceEnabled {
-		// A runner under -race moves far less than 192 KB in CoDel's 150 ms
-		// target, so the stripe's queue would drop frames the in-order
-		// tests count on.
-		window = 64 << 10
+		// A runner under -race moves far less in CoDel's 500 ms target, so
+		// the stripe's queue would drop frames the in-order tests count on.
+		window = 32 << 10
 	}
 	var sent int64
 	for i := 0; i < n; i++ {

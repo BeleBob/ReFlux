@@ -162,10 +162,7 @@ func (b *BatchedTransport) Send(data []byte) error {
 	}
 	p := make([]byte, len(data))
 	copy(p, data)
-	queue := b.queue
-	if urgent {
-		queue = b.pacing.urgent
-	}
+	queue := b.pacing.queueFor(p, urgent, b.queue)
 	select {
 	case <-b.stopCh:
 		return fmt.Errorf("batched transport is stopped")
@@ -252,21 +249,40 @@ func (b *BatchedTransport) flushLoop() {
 	for b.running.Load() {
 		first := carry
 		carry = nil
+		fromSmall := false
 		if first == nil {
-			var ok bool
-			if first, ok = b.pacing.next(b.queue, b.stopCh); !ok {
-				utils.Debugf("[BATCH] flushLoop: stop signal, exiting")
-				return
+			if pkt, ok := b.pacing.takeSmall(); ok {
+				first, fromSmall = pkt, true
+			} else {
+				var ok bool
+				if first, fromSmall, ok = b.pacing.nextPacket(b.queue, b.stopCh); !ok {
+					utils.Debugf("[BATCH] flushLoop: stop signal, exiting")
+					return
+				}
+				utils.Verbosef("[BATCH] flushLoop: dequeued first packet size=%d (queue %d/%d)",
+					len(first), len(b.queue), cap(b.queue))
 			}
-			utils.Verbosef("[BATCH] flushLoop: dequeued first packet size=%d (queue %d/%d)",
-				len(first), len(b.queue), cap(b.queue))
+		}
+
+		// A batch of only small packets (DNS, SYN, single ACKs) does not
+		// wait for the carrier and goes ahead of its queue (UrgentSender):
+		// a new connection does not stand behind a download.
+		if fromSmall {
+			b.sendSmallBatch(first)
+			continue
 		}
 
 		// A paced carrier first: what queues while it cannot send joins
-		// this batch.
-		if !b.pacing.wait(b.stopCh) {
+		// this batch. A small packet arriving meanwhile preempts the wait.
+		small, ok := b.pacing.waitReady(b.stopCh)
+		if !ok {
 			utils.Debugf("[BATCH] flushLoop: stop while paced, exiting")
 			return
+		}
+		if small != nil {
+			carry = first
+			b.sendSmallBatch(small)
+			continue
 		}
 		// Everything already queued (burst coalescing), then a brief linger
 		// for stragglers: negligible next to the channel RTT, but it fills
@@ -287,23 +303,60 @@ func (b *BatchedTransport) flushLoop() {
 		if utils.IsVerbose() && utils.Sensitive() {
 			utils.Debugf("[BATCH] flushLoop: batch hexdump:\n%s", hex.Dump(encoded))
 		}
-		for b.running.Load() {
-			if err := b.Transport.Send(encoded); err == nil {
-				utils.Verbosef("[BATCH] flushLoop: batch sent OK")
-				break
-			} else {
-				b.recordSendError(err)
-			}
-			// Keep this batch ahead of later ones while the carrier is full or
-			// reconnecting. A finite wait avoids spinning on a nonblocking Send.
-			timer := time.NewTimer(10 * time.Millisecond)
-			select {
-			case <-b.stopCh:
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
+		if !b.sendEncoded(encoded, false) {
+			utils.Debugf("[BATCH] flushLoop: stop while sending, exiting")
+			return
 		}
 	}
 	utils.Debugf("[BATCH] flushLoop: exit (running=false)")
+}
+
+// sendSmallBatch sends a batch of only small packets at once, ahead of the
+// frames the carrier has queued when it takes urgent ones (UrgentSender).
+func (b *BatchedTransport) sendSmallBatch(first []byte) {
+	maxBytes := b.maxBatchBytes
+	if limit := int(b.frameLimit.Load()); limit > 0 && limit < maxBytes {
+		maxBytes = limit
+	}
+	batch := b.pacing.smallBatch(first, maxBytes, b.maxBatchCount)
+	b.pacing.done(batch...)
+	encoded := encodeBatch(batch)
+	utils.Verbosef("[BATCH] flushLoop: sending small batch of %d packets (%d wire bytes)",
+		len(batch), len(encoded))
+	if utils.IsVerbose() && utils.Sensitive() {
+		utils.Debugf("[BATCH] flushLoop: batch hexdump:\n%s", hex.Dump(encoded))
+	}
+	b.sendEncoded(encoded, true)
+}
+
+// sendEncoded hands a frame to the carrier and keeps it ahead of later ones
+// while the carrier is full or reconnecting. A finite wait avoids spinning
+// on a nonblocking Send; urgent sends the frame ahead of the carrier's own
+// queue when it takes urgent frames. False once the batcher stopped.
+func (b *BatchedTransport) sendEncoded(encoded []byte, urgent bool) bool {
+	for b.running.Load() {
+		var err error
+		if urgent {
+			if u, ok := b.Transport.(UrgentSender); ok {
+				err = u.SendUrgent(encoded)
+			} else {
+				err = b.Transport.Send(encoded)
+			}
+		} else {
+			err = b.Transport.Send(encoded)
+		}
+		if err == nil {
+			utils.Verbosef("[BATCH] flushLoop: batch sent OK")
+			return true
+		}
+		b.recordSendError(err)
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-b.stopCh:
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
+	return false
 }

@@ -83,6 +83,11 @@ type StripedTransport struct {
 	ackEvery  time.Duration // 0: ackInterval
 	batchHint int           // see PreferredBatchBytes
 
+	// StripeOptions.PaceBytes / QueueBytes; 0: the defaults in
+	// striped_pace.go. Set before Start.
+	paceBytes  int
+	queueBytes int
+
 	healthDeadline time.Duration
 	allDeadSince   time.Time
 
@@ -269,6 +274,14 @@ type StripeOptions struct {
 	// that takes a second to answer keeps a queue of about a round trip and
 	// must not have it dropped as "standing".
 	CodelTarget, CodelInterval time.Duration
+	// PaceBytes is how much the stripe's send queue may hold before the
+	// layer above waits (Pacer.WaitSend; 0: stripePaceBytes). A slow carrier
+	// sets it so its frames do not stand in the queue for seconds.
+	PaceBytes int
+	// QueueBytes is how much bulk may wait above the stripe (Pacer;
+	// 0: stripeQueueBytes). A slow carrier sets it to a second or two of
+	// what it sends, one flow holding at most half.
+	QueueBytes int
 }
 
 // SetOptions applies o; call it before Start.
@@ -278,6 +291,7 @@ func (s *StripedTransport) SetOptions(o StripeOptions) {
 	s.snd.pieceBytes, s.snd.noDups = o.PieceBytes, o.NoDups
 	s.snd.rtoInit, s.snd.rtoMin, s.snd.rtoMax = o.InitRTO, o.MinRTO, o.MaxRTO
 	s.snd.codelTarget, s.snd.codelInterval = o.CodelTarget, o.CodelInterval
+	s.paceBytes, s.queueBytes = o.PaceBytes, o.QueueBytes
 	for i := range s.snd.lane {
 		s.snd.lane[i].noPace = o.NoPacing
 	}
@@ -490,14 +504,21 @@ func (s *StripedTransport) Stop() error {
 
 // Send queues a frame for the lanes. It never blocks: a full queue drops, and
 // TCP above sees an ordinary loss.
-func (s *StripedTransport) Send(data []byte) error {
+func (s *StripedTransport) Send(data []byte) error { return s.send(data, false) }
+
+// SendUrgent queues a frame ahead of the frames already waiting in the send
+// queue (UrgentSender), so a small packet goes out ahead of a download. The
+// wire format does not change: pieces get their seq when a lane pulls them.
+func (s *StripedTransport) SendUrgent(data []byte) error { return s.send(data, true) }
+
+func (s *StripedTransport) send(data []byte, urgent bool) error {
 	if !s.IsConnected() {
 		return fmt.Errorf("striped: no connected lane")
 	}
 	if len(data) == 0 {
 		return nil
 	}
-	if !s.snd.enqueue(data) {
+	if !s.snd.enqueueAt(data, urgent) {
 		s.dropped.Add(1)
 		return nil
 	}
@@ -1021,6 +1042,7 @@ type sender struct {
 	mu sync.Mutex
 
 	queue      []queuedFrame // new frames, oldest first
+	urgentQ    []queuedFrame // frames SendUrgent put ahead of the queue
 	queueBytes int
 	cur        []byte // the rest of the frame being cut into pieces
 	curStarted bool
@@ -1107,14 +1129,23 @@ func (q *sender) init() {
 }
 
 // enqueue adds a frame to the send queue; false if the queue is full.
-func (q *sender) enqueue(b []byte) bool {
+func (q *sender) enqueue(b []byte) bool { return q.enqueueAt(b, false) }
+
+// enqueueAt adds a frame to the send queue, or ahead of it when urgent;
+// false if the queue is full.
+func (q *sender) enqueueAt(b []byte, urgent bool) bool {
 	cp := append([]byte(nil), b...)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.queueBytes+len(cp) > sendQueueLimit {
 		return false
 	}
-	q.queue = append(q.queue, queuedFrame{b: cp, at: time.Now()})
+	f := queuedFrame{b: cp, at: time.Now()}
+	if urgent {
+		q.urgentQ = append(q.urgentQ, f)
+	} else {
+		q.queue = append(q.queue, f)
+	}
 	q.queueBytes += len(cp)
 	return true
 }
@@ -1335,8 +1366,16 @@ func (q *sender) nextPiece(now time.Time) []byte {
 }
 
 // dequeue takes the oldest frame, dropping at the head as CoDel (RFC 8289)
-// says when frames have waited too long for too long.
+// says when frames have waited too long for too long. Urgent frames go
+// first and are never dropped.
 func (q *sender) dequeue(now time.Time) ([]byte, bool) {
+	if len(q.urgentQ) > 0 {
+		f := q.urgentQ[0]
+		q.urgentQ[0] = queuedFrame{}
+		q.urgentQ = q.urgentQ[1:]
+		q.queueBytes -= len(f.b)
+		return f.b, true
+	}
 	for len(q.queue) > 0 {
 		f := q.queue[0]
 		q.queue[0] = queuedFrame{}
@@ -1685,7 +1724,9 @@ func (q *sender) snapshot() senderStats {
 		st.laneLoss[i], st.laneRate[i], st.laneDead[i] = q.lane[i].loss, q.lane[i].rate, q.lane[i].dead(time.Now())
 		st.laneWin[i], st.laneFlight[i], st.laneRTT[i] = q.lane[i].win, int(q.laneTx[i]-q.laneAck[i]), q.lane[i].lrtt
 	}
-	if len(q.queue) > 0 {
+	if len(q.urgentQ) > 0 {
+		st.queueDelay = time.Since(q.urgentQ[0].at)
+	} else if len(q.queue) > 0 {
 		st.queueDelay = time.Since(q.queue[0].at)
 	}
 	return st

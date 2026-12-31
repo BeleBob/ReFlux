@@ -43,12 +43,18 @@ var stripeOptions = transport.StripeOptions{
 	MinRTO:     1500 * time.Millisecond,
 	MaxRTO:     8 * time.Second,
 	NoPacing:   true,
-	// CoDel must sit above the room relay RTT (0.4-1 s) or it drops
-	// pieces the relay is still delivering.
-	CodelTarget:   1500 * time.Millisecond,
-	CodelInterval: 6 * time.Second,
-	HoleDeadline:  10 * time.Second,
-	LaneWindow:    true,
+	// The paced queue above the stripe is kept short (cupsQueueBytes), so
+	// CoDel can shed what stands past half a second: pieces the relay is
+	// still delivering wait less than that; a bulk frame that stands
+	// longer is the backlog the pacing should signal to TCP.
+	CodelTarget:   500 * time.Millisecond,
+	CodelInterval: 2 * time.Second,
+	// The paced layer waits for the stripe's queue to drain below this and
+	// keeps only cupsQueueBytes above it: about two seconds of cup's ~5 KB/s.
+	PaceBytes:    cupsPaceBytes,
+	QueueBytes:   cupsQueueBytes,
+	HoleDeadline: 10 * time.Second,
+	LaneWindow:   true,
 }
 
 // startStripe makes every room a lane and starts the stripe. The rooms' own

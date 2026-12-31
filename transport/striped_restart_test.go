@@ -14,7 +14,7 @@ import (
 var cupsLikeOptions = StripeOptions{
 	PieceBytes: 8192/4 - 2 - 10, DeadAfter: 3 * time.Second, NoDups: true,
 	InitRTO: 2 * time.Second, MinRTO: 1500 * time.Millisecond, MaxRTO: 8 * time.Second,
-	NoPacing: true, CodelTarget: 1500 * time.Millisecond, CodelInterval: 6 * time.Second,
+	NoPacing: true, CodelTarget: 500 * time.Millisecond, CodelInterval: 2 * time.Second,
 	AckInterval: 100 * time.Millisecond, HoleDeadline: 10 * time.Second, LaneWindow: true,
 }
 
