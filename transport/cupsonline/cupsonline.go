@@ -86,8 +86,9 @@ type CupsonlineConfig struct {
 	// drops the rest without a word.
 	RPCInterval time.Duration
 	// AckInterval is how often the receiver acks while data flows (0:
-	// ackInterval, 250 ms). Every ack is a call on one of its rooms, out of
-	// both the room's RPCInterval and the address's message budget.
+	// ackInterval, 110 ms). An ack rides in a data call when there is one;
+	// a pure ack is a call of its own and only goes on spare budget
+	// (budget.go), out of both the room's RPCInterval and that budget.
 	AckInterval time.Duration
 	// StreamResyncAfter gives up a packet whose rest has not come for this
 	// long: a message of the sender's batch was lost, and the stream would
@@ -140,10 +141,10 @@ type CupsonlineConfig struct {
 // half did and at 14.8 four in ten, each still answered "ok".
 const rpcInterval = 140 * time.Millisecond
 
-// ackInterval is how often a receiver acks while data flows. Every ack is a
-// call on one of the receiver's rooms, out of the room's RPCInterval and the
-// address's message budget (budget.go), which its own data also draws from.
-const ackInterval = 250 * time.Millisecond
+// ackInterval is how often a receiver acks while data flows. An ack rides in
+// a data call when there is one; a pure ack is a call of its own and only
+// goes when the address's message budget (budget.go) has a spare token.
+const ackInterval = 110 * time.Millisecond
 
 func DefaultCupsonlineConfig() CupsonlineConfig {
 	return CupsonlineConfig{
@@ -1082,6 +1083,8 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 	buf := make([]byte, 0, limit)
 	idle := time.NewTimer(time.Hour)
 	defer idle.Stop()
+	hasData := false
+	frames, nbytes := 0, 0
 	add := func(p []byte) bool {
 		if len(buf)+2+len(p) > limit {
 			return false
@@ -1089,9 +1092,28 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 		binary.BigEndian.PutUint16(hdr[:], uint16(len(p)))
 		buf = append(buf, hdr[:]...)
 		buf = append(buf, p...)
-		w.stats.packetsSent.Add(1)
-		w.stats.bytesSent.Add(uint64(len(p)))
+		if !transport.IsAckFrame(p) {
+			hasData = true
+		}
+		frames++
+		nbytes += len(p)
 		return true
+	}
+	fill := func() {
+		if next != nil && add(next) {
+			next = nil
+		}
+		for next == nil {
+			pieces := src(1)
+			if len(pieces) == 0 {
+				break
+			}
+			for _, p := range pieces {
+				if next != nil || !add(p) {
+					next = p
+				}
+			}
+		}
 	}
 	for w.ctx.Err() == nil {
 		if !w.connected.Load() {
@@ -1129,26 +1151,12 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 				return
 			}
 		}
-		// Taken before pulling, so what waits for the budget waits in the
-		// stripe's queue, and the message that leaves is as full as it gets.
-		if !msgBudget.take(w.ctx, w.config.MsgRate, w.config.MsgBurst) {
-			return
-		}
+		// Pull before the budget check: an ack with no data to ride on
+		// must not block for (or take) a token that data needs.
 		buf = buf[:0]
-		if next != nil && add(next) {
-			next = nil
-		}
-		for next == nil {
-			pieces := src(1)
-			if len(pieces) == 0 {
-				break
-			}
-			for _, p := range pieces {
-				if next != nil || !add(p) {
-					next = p
-				}
-			}
-		}
+		hasData = false
+		frames, nbytes = 0, 0
+		fill()
 		if len(buf) == 0 {
 			if next != nil {
 				// Bigger than a message: the stripe never cuts one so big.
@@ -1166,6 +1174,19 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 			idle.Stop()
 			continue
 		}
+		if hasData {
+			if !msgBudget.take(w.ctx, w.config.MsgRate, w.config.MsgBurst) {
+				return
+			}
+			// A call that waited for the budget still takes whatever
+			// arrived meanwhile into the room left in it.
+			fill()
+		} else if msgBudget.reserve(w.config.MsgRate, w.config.MsgBurst) > 0 {
+			// A pure ack (no data to ride on): cumulative, so skip it when
+			// the budget has no spare token now instead of taking one from
+			// data. The next ack carries the newer state.
+			continue
+		}
 		w.lastSend = time.Now()
 		id := w.nextID()
 		w.dataIDs.Store(id, struct{}{})
@@ -1177,6 +1198,8 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 			utils.Debugf("[CUPS] lane send (%s): %v", w.roomUUID, err)
 			continue
 		}
+		w.stats.packetsSent.Add(uint64(frames))
+		w.stats.bytesSent.Add(uint64(nbytes))
 		w.stats.batchesSent.Add(1)
 	}
 }

@@ -80,6 +80,7 @@ type StripedTransport struct {
 
 	stopOnce  sync.Once
 	done      chan struct{}
+	ackNow    chan struct{} // a hole just opened: ack it without waiting for the tick
 	ackEvery  time.Duration // 0: ackInterval
 	batchHint int           // see PreferredBatchBytes
 
@@ -160,6 +161,9 @@ const (
 	AckHeaderBytes = ackHeader
 	AckRunBytes    = 6
 )
+
+// IsAckFrame reports whether b is a stripe ack frame.
+func IsAckFrame(b []byte) bool { return len(b) >= ackHeader && b[0] == stripeAckMagic }
 
 // Piece flags: the first byte of every data payload.
 const (
@@ -353,7 +357,7 @@ func NewStripedTransportAuto(lanes []Transport, src LaneSource, maxLanes int, au
 		maxLanes = maxStripeLanes
 	}
 	s := &StripedTransport{lanes: lanes, readyAt: make([]time.Time, len(lanes)), src: src,
-		maxLanes: maxLanes, scale: autoscale, done: make(chan struct{})}
+		maxLanes: maxLanes, scale: autoscale, done: make(chan struct{}), ackNow: make(chan struct{}, 1)}
 	s.snd.init()
 	s.ro = newReorderBuffer(s.deliverPiece)
 	if src != nil {
@@ -631,10 +635,15 @@ func (s *StripedTransport) onLane(lane int, b []byte) {
 		if lane >= 0 && lane < maxStripeLanes {
 			s.laneRecv[lane].Add(1)
 		}
-		s.ro.push(binary.BigEndian.Uint32(b[1:5]), binary.BigEndian.Uint32(b[5:9]), b[stripeHeader:])
+		if s.ro.push(binary.BigEndian.Uint32(b[1:5]), binary.BigEndian.Uint32(b[5:9]), b[stripeHeader:]) {
+			select {
+			case s.ackNow <- struct{}{}:
+			default:
+			}
+		}
 		return
 	}
-	if len(b) >= ackHeader && b[0] == stripeAckMagic {
+	if IsAckFrame(b) {
 		s.ackRecv.Add(1)
 		s.takeLaneCounts(b)
 		if s.snd.onAck(b, time.Now()) {
@@ -663,26 +672,27 @@ func (s *StripedTransport) onLane(lane int, b []byte) {
 }
 
 // ackLoop sends the receiver's state to the sender: every ackInterval while
-// new pieces arrive, and at least every 4 intervals while a hole is open.
+// new pieces arrive, and every interval while a hole is open. A hole that
+// just opened is acked at once instead of waiting for the next tick.
 func (s *StripedTransport) ackLoop() {
 	t := time.NewTicker(s.ackPeriod())
 	defer t.Stop()
 	var lastGen uint64
-	var lastAt time.Time
 	for {
 		select {
 		case <-s.done:
 			return
-		case now := <-t.C:
-			gen, holes, ok := s.ro.ackState()
-			if !ok || (gen == lastGen && (!holes || now.Sub(lastAt) < 4*s.ackPeriod())) {
-				continue
-			}
-			lastGen, lastAt = gen, now
-			s.snd.setAck(s.withLaneCounts(s.ro.ackFrame()))
-			s.ackSent.Add(1)
-			s.wakePumps()
+		case <-t.C:
+		case <-s.ackNow:
 		}
+		gen, holes, ok := s.ro.ackState()
+		if !ok || (gen == lastGen && !holes) {
+			continue
+		}
+		lastGen = gen
+		s.snd.setAck(s.withLaneCounts(s.ro.ackFrame()))
+		s.ackSent.Add(1)
+		s.wakePumps()
 	}
 }
 
@@ -1866,10 +1876,16 @@ func newReorderBuffer(deliver func([]byte, bool)) *reorderBuffer {
 
 func seqBefore(a, b uint32) bool { return int32(a-b) < 0 }
 
-// push files piece seq; low is the sender's lowest unacknowledged seq.
-func (r *reorderBuffer) push(seq, low uint32, data []byte) {
+// push files piece seq; low is the sender's lowest unacknowledged seq. It
+// reports whether a new hole just opened (there was none before), so the
+// ack loop can report it at once.
+func (r *reorderBuffer) push(seq, low uint32, data []byte) (opened bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	hadHoles := r.count > 0
+	defer func() {
+		opened = !hadHoles && r.count > 0
+		r.mu.Unlock()
+	}()
 	now := time.Now()
 	if !r.started {
 		r.started = true
@@ -1931,6 +1947,7 @@ func (r *reorderBuffer) push(seq, low uint32, data []byte) {
 		r.hi = seq
 	}
 	r.drainLocked()
+	return
 }
 
 func (r *reorderBuffer) resyncLocked(seq, low uint32) {

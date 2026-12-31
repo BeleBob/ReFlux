@@ -71,6 +71,12 @@ type fakeCups struct {
 	rateStart  time.Time
 	rateCount  int
 	refused    int
+	// msgs counts every change_cursors message, accepted or refused: the
+	// budget tests keep their message rate under the address's limit.
+	msgs int
+	// onCall, when set, receives the payload bytes of every accepted
+	// change_cursors message.
+	onCall func([]byte)
 }
 
 // overLimit counts a cursor message against rateLimit and says whether it is
@@ -292,6 +298,9 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 			}
 			c.send(fmt.Sprintf(`{"id":%d,"subscribe":{}}`, cmd.ID))
 		case cmd.RPC != nil:
+			if cmd.RPC.Method == "shared_editor_change_cursors" {
+				f.locked(func() { f.msgs++ })
+			}
 			if cmd.RPC.Method == "shared_editor_change_cursors" && f.overLimit() {
 				c.send(fmt.Sprintf(`{"id":%d,"error":{"code":429,"message":"Превышено допустимое число отправок запроса."}}`, cmd.ID))
 				continue
@@ -342,6 +351,12 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 					f.locked(func() { f.violations++ })
 					f.closeRoom(d.Room)
 					continue
+				}
+				f.mu.Lock()
+				hook := f.onCall
+				f.mu.Unlock()
+				if hook != nil {
+					hook(cursorsPayload(cursors))
 				}
 				f.relay(d.Room, d.User, cursors)
 			}
@@ -429,6 +444,27 @@ func (f *fakeCups) openConns() (n int) {
 func (f *fakeCups) subscribers(room string) (n int) {
 	f.locked(func() { n = len(f.subs[room]) })
 	return
+}
+
+func (f *fakeCups) messages() (n int) {
+	f.locked(func() { n = f.msgs })
+	return
+}
+
+func (f *fakeCups) setOnCall(fn func([]byte)) {
+	f.locked(func() { f.onCall = fn })
+}
+
+// cursorsPayload rebuilds the payload bytes from a call's cursors (v5 rooms).
+func cursorsPayload(cursors []any) []byte {
+	nums := make([]uint64, 0, 2*len(cursors))
+	for _, c := range cursors {
+		m := c.(map[string]any)
+		row, _ := m["row"].(int64)
+		col, _ := m["column"].(int64)
+		nums = append(nums, uint64(row), uint64(col))
+	}
+	return bytesFromNumbers(nums, exactPacking)
 }
 
 // ---- helpers ----
