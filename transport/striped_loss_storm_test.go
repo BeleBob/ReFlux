@@ -11,6 +11,11 @@ import (
 // the pieces, and returns the lane state and the pieces sent.
 func simLane(seconds float64, deliver func(seq int) bool) (*laneState, int) {
 	l := &laneState{}
+	return l, simLaneState(l, seconds, deliver)
+}
+
+// simLaneState is simLane over a lane the caller set up (options, window).
+func simLaneState(l *laneState, seconds float64, deliver func(seq int) bool) int {
 	t0 := time.Now()
 	now := t0
 	sent := 0
@@ -31,7 +36,7 @@ func simLane(seconds float64, deliver func(seq int) bool) (*laneState, int) {
 		}
 		l.tick(now)
 	}
-	return l, sent
+	return sent
 }
 
 // A fresh lane probes at paceRampRate (about two dozen pieces a second), not at
@@ -142,6 +147,30 @@ func TestLaneCrawlsWhenItLosesMostOfWhatItSends(t *testing.T) {
 	}
 	if after > 60 {
 		t.Fatalf("a lane still losing 88%% sent %d pieces in a second, want ~24", after)
+	}
+}
+
+// A delay-windowed lane (LaneWindow) is reliable: heavy "loss" there is a late
+// ack, not the SFU dropping the stream. It keeps the ordinary floor and never
+// uses the ramp probe, so a busy queue does not pin it at the 24/s crawl.
+func TestWindowedLaneDoesNotCrawlOnHeavyLoss(t *testing.T) {
+	if !pacingOn {
+		t.Skip("pacing off")
+	}
+	oldFixed := paceFixed
+	paceFixed = 0
+	defer func() { paceFixed = oldFixed }()
+
+	l := &laneState{winOn: true}
+	sent := simLaneState(l, 10, func(seq int) bool { return seq%8 == 0 }) // 88% marked lost
+	if !l.rampUntil.IsZero() {
+		t.Fatal("a delay-windowed lane started the ramp probe")
+	}
+	if l.rate < paceMinRate-0.01 {
+		t.Fatalf("rate after heavy loss = %v, want >= %v", l.rate, paceMinRate)
+	}
+	if sent < 500 {
+		t.Fatalf("a delay-windowed lane sent only %d pieces in 10 s, want the ordinary rate", sent)
 	}
 }
 

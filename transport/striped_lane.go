@@ -34,6 +34,10 @@ import (
 //     most of what it sends then crawls at paceMinBadRate instead of
 //     saturating a weak uplink with eight sends per delivered byte.
 //
+// The ramp probe and the crawl floor belong to a lossy SFU. A delay-windowed
+// lane (StripeOptions.LaneWindow) is reliable and loses nothing but queue
+// time, so its late acks keep the ordinary backoff and the ordinary floor.
+//
 // The data the lanes cannot take waits in the send queue, where CoDel turns
 // it into the signal TCP reads.
 type laneState struct {
@@ -173,10 +177,16 @@ func (l *laneState) start(now time.Time) {
 		l.rate = paceFixed
 		return
 	}
-	if !l.noProbe {
+	if l.probes() {
 		l.rampUntil = now.Add(paceRamp)
 	}
 }
+
+// probes reports whether the lane uses the SFU ramp probe and the crawl
+// floor: a lane paced by a lossy SFU. A delay-windowed lane (LaneWindow) is
+// reliable and loses nothing but queue time, so its late acks must not be
+// taken for the SFU dropping the stream.
+func (l *laneState) probes() bool { return !l.noProbe && !l.winOn }
 
 // allow returns how many pieces the lane may send at this tick.
 func (l *laneState) allow(now time.Time) int {
@@ -207,7 +217,7 @@ func (l *laneState) sentN(n int, limited bool, now time.Time) {
 	if n > 0 {
 		// Traffic resuming after a long idle comes back through the ramp
 		// before the next pieces leave, not after a full-rate window.
-		if l.rampUntil.IsZero() && paceFixed <= 0 && !l.noProbe && !l.busyAt.IsZero() && now.Sub(l.busyAt) > paceIdle {
+		if l.rampUntil.IsZero() && paceFixed <= 0 && l.probes() && !l.busyAt.IsZero() && now.Sub(l.busyAt) > paceIdle {
 			l.rampUntil = now.Add(paceRamp)
 		}
 		l.busyAt = now
@@ -252,6 +262,31 @@ func (l *laneState) pace(loss float64, now time.Time) {
 	l.good *= paceGoodDecay
 	if paceFixed > 0 || !l.rampUntil.IsZero() {
 		return // the SFU's ramp: no rate fixes yet
+	}
+	if l.winOn {
+		// A delay-windowed lane loses nothing but queue time: a timeout it
+		// sees is a late ack, not the SFU dropping the stream. Back off
+		// gently and never hold it at the crawl floor.
+		if l.wGot == 0 {
+			return
+		}
+		l.lossAvg += math.Min(float64(l.wSent)/100, 1) * paceLossWeight * (loss - l.lossAvg)
+		if !l.wLimited {
+			return
+		}
+		switch {
+		case l.lossAvg > paceBackoffLoss:
+			l.rate = math.Max(l.rate*paceBackoff, paceMinRate)
+		case l.lossAvg < paceGrowLoss:
+			l.good = math.Max(l.good, l.rate)
+			if l.rate < l.good*0.95 {
+				l.rate = math.Min(l.rate*paceRecover, l.good)
+			} else {
+				l.rate *= paceGrow
+			}
+			l.rate = math.Min(l.rate, paceMaxRate)
+		}
+		return
 	}
 	if l.wGot == 0 {
 		// Nothing came back. A window whose pieces are already marked lost
@@ -315,7 +350,7 @@ func (l *laneState) tick(now time.Time) {
 	if el := now.Sub(l.wAt); el >= paceWindow && (l.wSent >= paceMinSamples || el >= paceMaxWindow) {
 		if float64(l.wSent)/el.Seconds() >= paceBusyRate {
 			if l.busyAt.IsZero() || now.Sub(l.busyAt) > paceIdle+el {
-				if paceFixed <= 0 && !l.noProbe {
+				if paceFixed <= 0 && l.probes() {
 					l.rampUntil = now.Add(paceRamp)
 				}
 			}
