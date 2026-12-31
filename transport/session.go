@@ -478,13 +478,19 @@ func (s *Session) Start() error {
 	utils.Debugf("[SESSION] Start role=%s timeout=%v local=%s transports=%v classic=%s",
 		role, timeout, shortID(local), order, classic)
 
+	// Start every carrier in parallel: a slow Start (e.g. Telemost doing its
+	// HTTP setup) must not hold back the others or the handshake.
 	for _, link := range links {
-		if err := s.startLink(link); err != nil {
-			utils.Infof("[SESSION] carrier %q failed to start: %v; retrying in the background", link.name, err)
-			s.superviseLink(link)
-		} else {
-			utils.Debugf("[SESSION] transport %q started (priority=%d)", link.name, link.priority)
-		}
+		s.wg.Add(1)
+		go func(link *transportLink) {
+			defer s.wg.Done()
+			if err := s.startLink(link); err != nil {
+				utils.Infof("[SESSION] carrier %q failed to start: %v; retrying in the background", link.name, err)
+				s.superviseLink(link)
+			} else {
+				utils.Debugf("[SESSION] transport %q started (priority=%d)", link.name, link.priority)
+			}
+		}(link)
 	}
 	s.wg.Add(1)
 	go s.keepaliveLoop()
