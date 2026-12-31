@@ -1162,8 +1162,12 @@ func (s *Session) ActiveTransports() []string {
 	return names
 }
 
-// topLinks is the group of live links Send uses: the first one and every
-// following one of the same priority.
+// topLinks is the group of live links Send places new flows on: the first
+// one and every following one of the same priority. When that group has
+// enough waiting to hold a new flow for seconds, or only lossy carriers
+// are left in it, the next lower priority joins it so new flows spill over
+// to carriers standing idle there; flows already placed keep their carrier
+// until flowletGap (flowplace.go). Caller holds s.mu.
 func topLinks(links []*transportLink) []*transportLink {
 	if len(links) == 0 {
 		return nil
@@ -1175,7 +1179,41 @@ func topLinks(links []*transportLink) []*transportLink {
 		}
 		top = append(top, l)
 	}
-	return top
+	if len(top) == len(links) || !spillTop(top) {
+		return top
+	}
+	// Only the next lower priority joins, not every one below it.
+	next, ok := 0, false
+	for _, l := range links[len(top):] {
+		if l.priority < links[0].priority && (!ok || l.priority > next) {
+			next, ok = l.priority, true
+		}
+	}
+	if !ok {
+		return top
+	}
+	out := make([]*transportLink, len(top), len(links))
+	copy(out, top)
+	for _, l := range links[len(top):] {
+		if l.priority == next {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// spillTop reports whether the top priority group is too busy or too lossy
+// to take new flows alone (spilloverBacklog). Caller holds s.mu.
+func spillTop(top []*transportLink) bool {
+	var queued int64
+	lossy := true
+	for _, l := range top {
+		queued += l.batched.Backlog()
+		if !l.lossy.excluded {
+			lossy = false
+		}
+	}
+	return queued >= spilloverBacklog || lossy
 }
 
 // LiveTransports names the carriers that currently reach the peer, highest
@@ -1302,6 +1340,7 @@ func (s *Session) Send(p []byte) error {
 	}
 	woke := s.markDataLocked(s.now())
 	links := s.liveLinksLocked()
+	top := topLinks(links)
 	s.mu.Unlock()
 	if woke {
 		go s.pingQuiet(s.keepaliveInterval)
@@ -1317,7 +1356,7 @@ func (s *Session) Send(p []byte) error {
 	}
 	raw = append(raw, p...)
 
-	chosen := s.placement.pick(topLinks(links), p, s.now())
+	chosen := s.placement.pick(top, p, s.now())
 	s.mu.Lock()
 	probe := s.sentDataLocked(chosen, s.now())
 	s.mu.Unlock()

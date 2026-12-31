@@ -28,6 +28,15 @@ func backlog(t *testing.T, l *transportLink, n int) {
 	}
 }
 
+// drain empties n bytes of backlog queued by backlog.
+func drain(t *testing.T, l *transportLink, n int) {
+	t.Helper()
+	l.batched.pacing.done(make([]byte, n))
+	if q := l.batched.Backlog(); q != 0 {
+		t.Fatalf("%s backlog after drain = %d, want 0", l.name, q)
+	}
+}
+
 // flowPacket is a full-size TCP packet of the flow from local port port.
 func flowPacket(port uint16) []byte {
 	p := testIPv4(1400, 6)
@@ -163,6 +172,96 @@ func TestFlowPlacementForgetsQuietFlows(t *testing.T) {
 	}
 	if c := fp.flowCounts(now.Add(flowForget + time.Second)); c["a"]+c["b"] != 1 {
 		t.Fatalf("active flows %v, want the one just placed", c)
+	}
+}
+
+// When the top-priority carriers hold a queue that takes seconds to drain,
+// new flows spill over to the next priority: on 2026-12-31 cups.online
+// carried 4-5 KB/s with a 1.5-5.7 s queue while two mail.ru documents stood
+// idle, and a first site waited 6-18 s. Flows already placed stay on their
+// carrier (pin); once the queue drains, new flows go back to the top
+// priority alone.
+func TestSpilloverWhenTopBacklogged(t *testing.T) {
+	links := placeLinks("cups", "mailru", "mailru-2")
+	links[0].priority = 100
+	links[1].priority, links[2].priority = 50, 50
+	now := time.Now()
+	var fp flowPlacement
+
+	// An idle top carrier takes every new flow.
+	top := topLinks(links)
+	if got := linkNameList(top); len(got) != 1 || got[0] != "cups" {
+		t.Fatalf("idle top group = %v, want [cups]", got)
+	}
+	if got := fp.pick(top, flowPacket(1000), now); got.name != "cups" {
+		t.Fatalf("new flow on an idle top went to %s, want cups", got.name)
+	}
+
+	// A short queue below the threshold does not pull the next priority in.
+	backlog(t, links[0], 4<<10)
+	if got := linkNameList(topLinks(links)); len(got) != 1 || got[0] != "cups" {
+		t.Fatalf("top group with a short queue = %v, want [cups]", got)
+	}
+	drain(t, links[0], 4<<10)
+
+	// The top queue fills past the spillover threshold (32 KiB, a download
+	// or two waiting several seconds).
+	const queued = 32 << 10
+	backlog(t, links[0], queued)
+	top = topLinks(links)
+	if got := linkNameList(top); len(got) != 3 || got[0] != "cups" || got[1] != "mailru" || got[2] != "mailru-2" {
+		t.Fatalf("backlogged top group = %v, want cups and both mail.ru carriers", got)
+	}
+	// The flow already on cups stays there; new flows spill over to the
+	// next priority, which balances them over both mail.ru carriers.
+	if got := fp.pick(top, flowPacket(1000), now.Add(time.Second)); got.name != "cups" {
+		t.Fatalf("an old flow moved from cups to %s while cups was backlogged", got.name)
+	}
+	first := fp.pick(top, flowPacket(2000), now.Add(time.Second))
+	if first.priority != 50 {
+		t.Fatalf("a new flow went to %s (priority %d), want the next priority 50", first.name, first.priority)
+	}
+	second := fp.pick(top, flowPacket(3000), now.Add(time.Second))
+	if second.priority != 50 || second == first {
+		t.Fatalf("the next spilled flow went to %s, want the other mail.ru carrier", second.name)
+	}
+
+	// The queue drains: new flows go back to the top priority alone.
+	drain(t, links[0], queued)
+	top = topLinks(links)
+	if got := linkNameList(top); len(got) != 1 || got[0] != "cups" {
+		t.Fatalf("drained top group = %v, want [cups]", got)
+	}
+	if got := fp.pick(top, flowPacket(4000), now.Add(2*time.Second)); got.name != "cups" {
+		t.Fatalf("after the queue drained a new flow went to %s, want cups", got.name)
+	}
+}
+
+// A top group left with lossy carriers also lets the next priority take
+// new flows: the loss rule leaves all carriers in use only when none of
+// them delivers well, and new flows need not all pile onto the top one.
+func TestSpilloverWhenTopIsLossy(t *testing.T) {
+	links := placeLinks("cups", "mailru", "mailru-2")
+	links[0].priority = 100
+	links[1].priority, links[2].priority = 50, 50
+	now := time.Now()
+	var fp flowPlacement
+
+	links[0].lossy.excluded = true
+	top := topLinks(links)
+	if got := linkNameList(top); len(got) != 3 || got[0] != "cups" {
+		t.Fatalf("lossy top group = %v, want cups and both mail.ru carriers", got)
+	}
+	if got := fp.pick(top, flowPacket(1000), now); got.name != "cups" {
+		t.Fatalf("first flow went to %s, want cups", got.name)
+	}
+	// The flow already on cups stays; the next new one prefers the next
+	// priority, which has no active flow.
+	if got := fp.pick(top, flowPacket(1000), now.Add(time.Second)); got.name != "cups" {
+		t.Fatalf("an old flow moved from cups to %s on a lossy top", got.name)
+	}
+	if got := fp.pick(top, flowPacket(2000), now.Add(time.Second)); got.priority != 50 {
+		t.Fatalf("a new flow on a lossy top went to %s (priority %d), want 50", got.name, got.priority)
 	}
 }
 
