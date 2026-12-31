@@ -51,3 +51,22 @@ func TestTelemostStalledLaneRejoins(t *testing.T) {
 		t.Fatalf("the stalled lane did not join again; hellos: %v", f.helloList())
 	}
 }
+
+// One rejoin per lane index per 20 s (9 s after the stall is noticed): fast
+// enough to recover a lane in seconds, slow enough not to pile up ghosts.
+func TestTelemostStallDefaults(t *testing.T) {
+	if laneStallAfter != 9*time.Second {
+		t.Errorf("laneStallAfter = %v, want 9s", laneStallAfter)
+	}
+	if laneStallCooldown != 20*time.Second {
+		t.Errorf("laneStallCooldown = %v, want 20s", laneStallCooldown)
+	}
+	g := NewTelemostGroup("", "https://telemost.yandex.ru/j/1", 2, false, transport.DefaultConfig())
+	t.Cleanup(g.StopGroup)
+	g.mu.Lock()
+	after, cooldown := g.stallAfter, g.stallCooldown
+	g.mu.Unlock()
+	if after != laneStallAfter || cooldown != laneStallCooldown {
+		t.Errorf("group defaults = %v / %v, want %v / %v", after, cooldown, laneStallAfter, laneStallCooldown)
+	}
+}
