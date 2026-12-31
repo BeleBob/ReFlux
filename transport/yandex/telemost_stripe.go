@@ -34,6 +34,7 @@ func NewTelemostGroup(cookies, conferenceURL string, n int, isExitNode bool, con
 		id: uuid.New().String()[:8], start: time.Now().UnixMilli(),
 		stallAfter: laneStallAfter, stallCooldown: laneStallCooldown,
 		idlePark: defaultIdlePark(isExitNode),
+		parkUsed: make(chan struct{}, 1),
 		done:     make(chan struct{})}
 	for i := 0; i < n; i++ {
 		g.newLane()
@@ -91,6 +92,8 @@ type TelemostGroup struct {
 	growing       atomic.Bool
 	silent        map[string]time.Time // peers a lane watched and got nothing from
 	idlePark      time.Duration        // SetIdlePark; default for an exit, 0 falls back to TELEMOST_IDLE_PARK_SEC
+	parkUsed      chan struct{}        // NotifyUsage nudges watchIdlePark (buffered 1)
+	parkUsedAt    atomic.Int64         // unix nanos of the last IPv4 data, 0: none
 	stallMu       sync.Mutex
 	revived       map[int]time.Time // per lane index: when it last joined again (telemost_stall.go)
 	stallAfter    time.Duration     // SetStall; 0 when the watchdog is off

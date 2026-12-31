@@ -527,6 +527,14 @@ func (s *StripedTransport) send(data []byte, urgent bool) error {
 	return nil
 }
 
+// NotifyUsage implements UsageNotifier: pass the hint on to the lane source
+// when it can act on it (a Telemost group wakes its idle-parked lanes).
+func (s *StripedTransport) NotifyUsage() {
+	if u, ok := s.src.(UsageNotifier); ok {
+		u.NotifyUsage()
+	}
+}
+
 // eligible reports whether lane i may carry stripe traffic now: connected,
 // and watched by the far side (or, before the far side has said what it
 // watches, past its warmup).

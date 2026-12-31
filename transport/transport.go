@@ -50,6 +50,14 @@ type BatchSizeHinter interface {
 	PreferredBatchBytes() int
 }
 
+// UsageNotifier is an optional interface a carrier implements when it can act
+// on a hint that real IPv4 data went through it (as opposed to keepalive or
+// control traffic): a carrier that parks extra lanes while idle wakes them at
+// once, instead of waiting for a data rate a slow link never reaches.
+type UsageNotifier interface {
+	NotifyUsage()
+}
+
 func DefaultConfig() TransportConfig {
 	return TransportConfig{
 		MaxReconnectAttempts: 999999,

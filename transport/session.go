@@ -1368,7 +1368,19 @@ func (s *Session) Send(p []byte) error {
 	if n == 1 || n%100 == 0 {
 		utils.Debugf("[SESSION] send IPv4 #%d seq=%d via %q size=%d proto=%d", n, seq, chosen.name, len(p), p[9])
 	}
-	return chosen.batched.Send(raw)
+	if err := chosen.batched.Send(raw); err != nil {
+		return err
+	}
+	notifyUsage(chosen)
+	return nil
+}
+
+// notifyUsage tells the carrier below link that real IPv4 data went through
+// it, for carriers that act on it (see UsageNotifier).
+func notifyUsage(link *transportLink) {
+	if u, ok := link.raw.(UsageNotifier); ok {
+		u.NotifyUsage()
+	}
 }
 
 // liveLinksLocked returns the carriers to route through, in priority order.
@@ -1535,7 +1547,11 @@ func (s *Session) sendClassic(link *transportLink, p []byte) error {
 		utils.Debugf("[SESSION] classic send #%d via %q size=%d codec=%s ctx=%s",
 			n, link.name, len(p), link.classicCodec.Current(), utils.Sha256Short([]byte(link.classicEnc.Context())))
 	}
-	return link.classicEnc.Send(p)
+	if err := link.classicEnc.Send(p); err != nil {
+		return err
+	}
+	notifyUsage(link)
+	return nil
 }
 
 // receiveClassic takes one decrypted IPv4 packet of the classic layering.
@@ -1576,6 +1592,7 @@ func (s *Session) receiveClassic(link *transportLink, p []byte) {
 	s.peerHeard = now
 	cb := s.dataCallback
 	s.mu.Unlock()
+	notifyUsage(link)
 	n := s.cntClassicRecv.Add(1)
 	if n == 1 || n%500 == 0 {
 		utils.Debugf("[SESSION] classic recv #%d from %q size=%d", n, link.name, len(p))
@@ -1870,6 +1887,7 @@ func (s *Session) receiveIPv4(link *transportLink, p []byte, env *control.Envelo
 	woke := s.markDataLocked(link.lastHeard)
 	cb := s.dataCallback
 	s.mu.Unlock()
+	notifyUsage(link)
 	if woke {
 		go s.pingQuiet(s.keepaliveInterval)
 	}
