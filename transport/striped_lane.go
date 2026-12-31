@@ -20,13 +20,19 @@ import (
 // window - and only a window in which the rate held the lane back says
 // anything about the rate:
 //
-//   - losing much (paceBackoffLoss): back off by paceBackoff;
-//   - losing little (paceGrowLoss): grow, quickly back up to the last rate
-//     that lost little (good), gently above it;
-//   - nothing arrived at all, or the SFU's ramp: hold. When a stream starts
-//     after a pause the SFU drops nearly everything for some seconds whatever
-//     the rate (paceRamp), and a whole carrier that stalls is not a rate
-//     problem either; backing off then only costs the regrowth after it.
+//   - losing much (paceBackoffLoss): back off by paceBackoff, harder when
+//     the lane loses more than half (paceBadLoss), down to paceMinRate or
+//     paceMinBadRate;
+//   - losing little (paceGrowLoss) in a window that itself lost little:
+//     grow, quickly back up to the last rate that lost little (good),
+//     gently above it;
+//   - the SFU's ramp (a stream starts or resumes after paceIdle), or no
+//     confirmation for paceNoDelivery: do not keep pouring at the old rate.
+//     A fresh or resumed lane probes at paceRampRate (a couple of dozen
+//     pieces a second) for up to paceRamp, and only a window in which the
+//     far end delivered most of the probe lifts the cap. A lane that loses
+//     most of what it sends then crawls at paceMinBadRate instead of
+//     saturating a weak uplink with eight sends per delivered byte.
 //
 // The data the lanes cannot take waits in the send queue, where CoDel turns
 // it into the signal TCP reads.
@@ -139,25 +145,33 @@ const (
 	paceMaxWindow   = time.Second // ...up to this long
 	paceStartRate   = 1200.0
 	paceMinRate     = 300.0
-	paceMaxRate     = 1440.0 // ~16 Mbit/s of lane packets, what the SFU gives one subscriber
+	paceMaxRate     = 1440.0          // ~16 Mbit/s of lane packets, what the SFU gives one subscriber
+	paceRampRate    = 24.0            // a lane not yet proven carries a gentle probe
+	paceMinBadRate  = 24.0            // floor for a lane that loses almost everything
+	paceNoDelivery  = 2 * time.Second // nothing delivered for this long: probe rate
 	paceBackoffLoss = 0.2
+	paceBadLoss     = 0.5 // losing more than half: crawl, do not retransmit-storm
 	paceGrowLoss    = 0.1
 	paceBackoff     = 0.92
-	paceLossWeight  = 0.3  // of a full window (100 pieces) in the average
+	paceBackoffHard = 0.6
+	paceLossWeight  = 0.3  // of a full window in the average
 	paceRecover     = 1.15 // growth per window below the good rate
 	paceGrow        = 1.03 // growth per window above it
 	paceGoodDecay   = 0.999
-	paceBusyRate    = 50.0            // pieces/s that count as traffic
-	paceIdle        = 2 * time.Second // a pause this long...
-	paceRamp        = 8 * time.Second // ...is followed by the SFU's ramp
+	paceBusyRate    = 50.0             // pieces/s that count as traffic
+	paceIdle        = 15 * time.Second // a pause this long...
+	paceRamp        = 8 * time.Second  // ...is followed by the SFU's ramp
 )
 
 func (l *laneState) start(now time.Time) {
 	l.started, l.statAt = true, now
 	l.rate, l.good, l.tokens, l.tokenAt, l.wAt = paceStartRate, paceStartRate, 3, now, now
+	l.busyAt = now
 	if paceFixed > 0 {
 		l.rate = paceFixed
+		return
 	}
+	l.rampUntil = now.Add(paceRamp)
 }
 
 // allow returns how many pieces the lane may send at this tick.
@@ -168,9 +182,13 @@ func (l *laneState) allow(now time.Time) int {
 	if !pacingOn || l.noPace {
 		return math.MaxInt32
 	}
-	l.tokens += l.rate * now.Sub(l.tokenAt).Seconds()
+	rate := l.rate
+	if !l.rampUntil.IsZero() {
+		rate = math.Min(rate, paceRampRate)
+	}
+	l.tokens += rate * now.Sub(l.tokenAt).Seconds()
 	l.tokenAt = now
-	if burst := math.Max(l.rate*0.03, 3); l.tokens > burst {
+	if burst := math.Max(rate*0.03, 3); l.tokens > burst {
 		l.tokens = burst
 	}
 	return int(l.tokens)
@@ -218,17 +236,37 @@ const deadAfterDefault = 600 * time.Millisecond
 // pace adjusts the rate after a window that lost loss of what it sent.
 func (l *laneState) pace(loss float64, now time.Time) {
 	l.good *= paceGoodDecay
-	if paceFixed > 0 || l.wGot == 0 || now.Before(l.rampUntil) {
-		return // an outage or the SFU's ramp: no rate fixes either
+	if paceFixed > 0 || !l.rampUntil.IsZero() {
+		return // the SFU's ramp: no rate fixes yet
 	}
-	l.lossAvg += math.Min(float64(l.wSent)/100, 1) * paceLossWeight * (loss - l.lossAvg)
+	if l.wGot == 0 {
+		// Nothing came back. A window whose pieces are already marked lost
+		// (the lane missed everything for a round trip), or one where
+		// nothing has been delivered for paceNoDelivery, must drop to the
+		// probe rate instead of pouring the old rate into a failing path.
+		lostAll := l.wSent >= 8 && l.wLost*2 >= l.wSent
+		stale := l.wSent >= 8 && (l.deliveredAt.IsZero() || now.Sub(l.deliveredAt) > paceNoDelivery)
+		if lostAll || stale {
+			l.rate = math.Min(l.rate, paceMinBadRate)
+		}
+		return
+	}
+	// wSent is at least paceMinSamples in a short window and about a second
+	// of pieces in a long one; scale the weight by the sample count so a
+	// slow lane (a few dozen pieces a second) learns loss in a few windows
+	// instead of dozens.
+	l.lossAvg += math.Min(float64(l.wSent)/20, 1) * paceLossWeight * (loss - l.lossAvg)
 	if !l.wLimited {
 		return // the lane sent less than its rate: nothing learned about it
 	}
 	switch {
 	case l.lossAvg > paceBackoffLoss:
-		l.rate = math.Max(l.rate*paceBackoff, paceMinRate)
-	case l.lossAvg < paceGrowLoss:
+		step, floor := paceBackoff, paceMinRate
+		if l.lossAvg > paceBadLoss {
+			step, floor = paceBackoffHard, paceMinBadRate
+		}
+		l.rate = math.Max(l.rate*step, math.Min(floor, l.rate))
+	case l.lossAvg < paceGrowLoss && loss < paceBackoffLoss:
 		l.good = math.Max(l.good, l.rate)
 		if l.rate < l.good*0.95 {
 			l.rate = math.Min(l.rate*paceRecover, l.good)
@@ -244,7 +282,7 @@ func (l *laneState) pace(loss float64, now time.Time) {
 // whatever rate that is. (Pacing keeps a lane's loss around
 // paceBackoffLoss, so the bound sits above it.)
 func (l *laneState) full(now time.Time) bool {
-	return l.started && !now.Before(l.rampUntil) && l.lossAvg < 1.5*paceBackoffLoss && now.Sub(l.limitedAt) < time.Second
+	return l.started && l.rampUntil.IsZero() && l.lossAvg < 1.5*paceBackoffLoss && now.Sub(l.limitedAt) < time.Second
 }
 
 // tick closes the pacing window and folds the last second into the loss
@@ -256,7 +294,9 @@ func (l *laneState) tick(now time.Time) {
 	if el := now.Sub(l.wAt); el >= paceWindow && (l.wSent >= paceMinSamples || el >= paceMaxWindow) {
 		if float64(l.wSent)/el.Seconds() >= paceBusyRate {
 			if l.busyAt.IsZero() || now.Sub(l.busyAt) > paceIdle+el {
-				l.rampUntil = now.Add(paceRamp)
+				if paceFixed <= 0 {
+					l.rampUntil = now.Add(paceRamp)
+				}
 			}
 			l.busyAt = now
 		}
@@ -264,7 +304,24 @@ func (l *laneState) tick(now time.Time) {
 			l.limitedAt = now
 		}
 		if l.wSent > 0 {
-			l.pace(float64(l.wLost)/float64(l.wSent), now)
+			loss := float64(l.wLost) / float64(l.wSent)
+			if !l.rampUntil.IsZero() {
+				switch {
+				case l.wGot*5 >= l.wSent*3:
+					// The far end took most of the probe: the lane works,
+					// lift the ramp cap.
+					l.rampUntil = time.Time{}
+					l.pace(loss, now)
+				case !now.Before(l.rampUntil):
+					// The ramp window is over and the lane still delivers
+					// little: crawl until it proves itself again.
+					l.rampUntil = time.Time{}
+					l.rate = math.Min(l.rate, paceMinBadRate)
+					l.pace(loss, now)
+				}
+			} else {
+				l.pace(loss, now)
+			}
 		}
 		l.wSent, l.wLost, l.wGot, l.wLimited, l.wAt = 0, 0, 0, false, now
 	}

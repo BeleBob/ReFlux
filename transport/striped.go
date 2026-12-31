@@ -1187,7 +1187,7 @@ func (q *sender) pull(i, max int, now time.Time) [][]byte {
 	}
 	dead := ls.dead(now) && q.othersAlive(i, now)
 	if dead {
-		if now.Sub(ls.deliveredAt) < deadKeepWarm {
+		if now.Sub(ls.deliveredAt) < deadKeepWarm && ls.loss < 0.5 && ls.lossAvg < 0.5 {
 			// Keep the lane's stream going, with copies of what is in
 			// flight: the SFU lets a stream through only up to what it has
 			// carried lately, and a lane that falls silent for a few seconds
@@ -1264,17 +1264,26 @@ func (q *sender) pull(i, max int, now time.Time) [][]byte {
 	return out
 }
 
-// duplicates fills a tick's spare room with second copies of pieces whose ack
+// duplicates fills a tick's spare room with a second copy of a piece whose ack
 // is overdue, oldest first, on another lane than the first copy. A lane
 // always has its clock's worth of packets to send; when the data does not use
 // them they carry nothing but filler. Spent on early copies they repair a
 // loss a timeout sooner where no later piece of the same lane would reveal
-// it - the tail of a burst, a lane that went quiet - and while the SFU drops
-// the most, in the first seconds of traffic, a lost resend costs less. They
-// stop by themselves once the data fills the lanes.
+// it - the tail of a burst, a lane that went quiet. They stop by themselves
+// once the data fills the lanes.
+//
+// Only a lane that is delivering almost everything gets spare copies: on a
+// lossy lane every duplicate is one more packet on an already saturated
+// uplink and buys nothing, the retransmission path covers real loss. One
+// copy per lane per tick at most, not one per overdue piece.
 func (q *sender) duplicates(i, max int, now time.Time, out [][]byte) [][]byte {
 	if q.srtt == 0 {
 		return out // no round trip known yet: nothing is overdue
+	}
+	ls := &q.lane[i]
+	if ls.deliveredAt.IsZero() || now.Sub(ls.deliveredAt) > paceNoDelivery ||
+		!ls.rampUntil.IsZero() || ls.lossAvg >= paceGrowLoss || ls.loss >= paceGrowLoss {
+		return out
 	}
 	overdue := q.srtt * 5 / 4
 	if overdue < 40*time.Millisecond {
@@ -1290,6 +1299,7 @@ func (q *sender) duplicates(i, max int, now time.Time, out [][]byte) [][]byte {
 		e.dups, e.dupAt = e.dups+1, now
 		q.dupSent++
 		out = append(out, e.buf)
+		break // one spare copy per tick: a lossy lane must not be flooded
 	}
 	return out
 }
