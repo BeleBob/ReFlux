@@ -164,12 +164,19 @@ func startPacket(build func() (transport.Transport, error)) string {
 		return fail(err)
 	}
 	// With routing on, the router takes the direct connections aside and
-	// learns sites from DNS answers (routing.go).
-	var pr *packetRouter
-	if r := newRouter(); r != nil {
-		pr = newPacketRouter(r, routingUpstream(), queuePacket)
-		pr.primaryUp = IsConnected
-	}
+	// learns sites from DNS answers (routing.go). Its lists are read while
+	// the carriers start: the 1.7 MB file takes a few hundred milliseconds
+	// and must not hold the transport's start back.
+	routerReady := make(chan *packetRouter, 1)
+	go func() {
+		if r := newRouter(); r != nil {
+			pr := newPacketRouter(r, routingUpstream(), queuePacket)
+			pr.primaryUp = IsConnected
+			routerReady <- pr
+			return
+		}
+		routerReady <- nil
+	}()
 	trans.Receive(func(data []byte) {
 		packet := append([]byte(nil), data...)
 		// The router of this start, or one a second exit set up later.
@@ -179,12 +186,15 @@ func startPacket(build func() (transport.Transport, error)) string {
 		queuePacket(packet)
 	})
 	if err := trans.Start(); err != nil {
-		if pr != nil {
-			pr.close()
-		}
+		go func() {
+			if pr := <-routerReady; pr != nil {
+				pr.close()
+			}
+		}()
 		return fail(err)
 	}
 
+	pr := <-routerReady
 	client.mu.Lock()
 	if client.gen != gen {
 		// Stop came while the carriers were starting; nobody would stop
