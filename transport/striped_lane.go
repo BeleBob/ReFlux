@@ -200,6 +200,14 @@ func (l *laneState) sentN(n int, limited bool, now time.Time) {
 	if !l.started {
 		l.start(now)
 	}
+	if n > 0 {
+		// Traffic resuming after a long idle comes back through the ramp
+		// before the next pieces leave, not after a full-rate window.
+		if l.rampUntil.IsZero() && paceFixed <= 0 && !l.busyAt.IsZero() && now.Sub(l.busyAt) > paceIdle {
+			l.rampUntil = now.Add(paceRamp)
+		}
+		l.busyAt = now
+	}
 	l.tokens -= float64(n)
 	l.sent += uint64(n)
 	l.wSent += n
