@@ -260,16 +260,20 @@ func TestStripedFarSilentRevivesALaneWithASinglePiece(t *testing.T) {
 	A.peerGot = []uint32{0, 0, 0}
 	A.peerGotMu.Unlock()
 
-	// A couple of pieces per window on lane 0, none on the others.
-	stop := make(chan struct{})
-	defer close(stop)
+	// A couple of pieces per window on lane 0, none on the others. The
+	// interval is read here, not in the goroutine: shortRevival restores the
+	// globals as soon as the test returns.
+	every := laneQuietFor / 2
+	stop, done := make(chan struct{}), make(chan struct{})
+	defer func() { close(stop); <-done }()
 	go func() {
+		defer close(done)
 		var put uint64
 		for {
 			select {
 			case <-stop:
 				return
-			case <-time.After(laneQuietFor / 2):
+			case <-time.After(every):
 			}
 			put++
 			A.snd.mu.Lock()
@@ -315,15 +319,17 @@ func TestStripedQuietLaneIsNotRevivedWithoutFarSilence(t *testing.T) {
 	A.peerGot = []uint32{0, 0, 0}
 	A.peerGotMu.Unlock()
 
-	stop := make(chan struct{})
-	defer close(stop)
+	every := laneQuietFor / 2
+	stop, done := make(chan struct{}), make(chan struct{})
+	defer func() { close(stop); <-done }()
 	go func() {
+		defer close(done)
 		var put uint64
 		for {
 			select {
 			case <-stop:
 				return
-			case <-time.After(laneQuietFor / 2):
+			case <-time.After(every):
 			}
 			put++
 			A.snd.mu.Lock()
