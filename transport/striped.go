@@ -269,6 +269,12 @@ type StripeOptions struct {
 	// (room, document, chat) and only answers late looks "lossy" to it
 	// whenever a timeout fires, and gets throttled for nothing.
 	NoPacing bool
+	// NoRampProbe turns off the slow probe rate of a fresh or resumed lane
+	// (paceRampRate): it is for an SFU that drops nearly everything for the
+	// first seconds of a stream. A carrier whose reliable lanes already pace
+	// themselves (a room answering one op at a time) delivers from the first
+	// piece and must not queue its first burst under CoDel's target.
+	NoRampProbe bool
 	// HealthDeadline: if every lane is dead for this long, Close the stripe
 	// with ErrAllLanesDead so the caller (run.sh) can restart. 0 = no check.
 	HealthDeadline time.Duration
@@ -297,6 +303,7 @@ func (s *StripedTransport) SetOptions(o StripeOptions) {
 	s.paceBytes, s.queueBytes = o.PaceBytes, o.QueueBytes
 	for i := range s.snd.lane {
 		s.snd.lane[i].noPace = o.NoPacing
+		s.snd.lane[i].noProbe = o.NoRampProbe
 	}
 	on := o.LaneWindow
 	switch os.Getenv("STRIPE_LANEWIN") {

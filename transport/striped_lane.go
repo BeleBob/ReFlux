@@ -61,6 +61,7 @@ type laneState struct {
 
 	deadAfter time.Duration // 0: deadAfterDefault
 	noPace    bool          // StripeOptions.NoPacing
+	noProbe   bool          // StripeOptions.NoRampProbe
 
 	// The delay-based window (StripeOptions.LaneWindow), for lanes that lose
 	// nothing but queue: how many pieces may be sent and not yet acked, grown
@@ -172,7 +173,9 @@ func (l *laneState) start(now time.Time) {
 		l.rate = paceFixed
 		return
 	}
-	l.rampUntil = now.Add(paceRamp)
+	if !l.noProbe {
+		l.rampUntil = now.Add(paceRamp)
+	}
 }
 
 // allow returns how many pieces the lane may send at this tick.
@@ -204,7 +207,7 @@ func (l *laneState) sentN(n int, limited bool, now time.Time) {
 	if n > 0 {
 		// Traffic resuming after a long idle comes back through the ramp
 		// before the next pieces leave, not after a full-rate window.
-		if l.rampUntil.IsZero() && paceFixed <= 0 && !l.busyAt.IsZero() && now.Sub(l.busyAt) > paceIdle {
+		if l.rampUntil.IsZero() && paceFixed <= 0 && !l.noProbe && !l.busyAt.IsZero() && now.Sub(l.busyAt) > paceIdle {
 			l.rampUntil = now.Add(paceRamp)
 		}
 		l.busyAt = now
@@ -312,7 +315,7 @@ func (l *laneState) tick(now time.Time) {
 	if el := now.Sub(l.wAt); el >= paceWindow && (l.wSent >= paceMinSamples || el >= paceMaxWindow) {
 		if float64(l.wSent)/el.Seconds() >= paceBusyRate {
 			if l.busyAt.IsZero() || now.Sub(l.busyAt) > paceIdle+el {
-				if paceFixed <= 0 {
+				if paceFixed <= 0 && !l.noProbe {
 					l.rampUntil = now.Add(paceRamp)
 				}
 			}
