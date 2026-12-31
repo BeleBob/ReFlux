@@ -349,11 +349,9 @@ func (b *BatchedTransport) flushLoop() {
 			first, fromCtrl = pkt, true
 		} else if carry != nil {
 			first, carry = carry, nil
-		} else if pkt, ok := b.pacing.takeSmall(); ok {
-			first, fromSmall = pkt, true
 		} else {
 			var ok bool
-			if first, fromSmall, ok = b.pacing.nextPacket(b.queue, b.stopCh); !ok {
+			if first, fromSmall, fromCtrl, ok = b.nextPacket(); !ok {
 				utils.Debugf("[BATCH] flushLoop: stop signal, exiting")
 				return
 			}
@@ -423,6 +421,30 @@ func (b *BatchedTransport) takeCtrl() ([]byte, bool) {
 		return pkt, true
 	default:
 		return nil, false
+	}
+}
+
+// nextPacket waits for a control, small, urgent or queued packet; false once
+// stop closes. Control frames wake the loop here, so TrySend can enqueue one
+// on an idle batcher.
+func (b *BatchedTransport) nextPacket() (pkt []byte, fromSmall, fromCtrl, ok bool) {
+	if pkt, ok = b.takeCtrl(); ok {
+		return pkt, false, true, true
+	}
+	if pkt, ok = b.pacing.takeSmall(); ok {
+		return pkt, true, false, true
+	}
+	select {
+	case <-b.stopCh:
+		return nil, false, false, false
+	case pkt = <-b.ctrl:
+		return pkt, false, true, true
+	case pkt = <-b.pacing.small:
+		return pkt, true, false, true
+	case pkt = <-b.pacing.urgent:
+		return pkt, false, false, true
+	case pkt = <-b.queue:
+		return pkt, false, false, true
 	}
 }
 
