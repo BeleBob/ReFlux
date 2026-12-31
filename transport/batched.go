@@ -2,6 +2,7 @@ package transport
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -20,7 +21,20 @@ const (
 	defaultMaxBatchCount = 64
 	defaultLingerMs      = 5
 	batchQueueDepth      = 256 // At most 16 MiB of queued packet data.
+	ctrlQueueDepth       = 64  // control frames waiting for the carrier, see TrySend
+	defaultStuckMs       = 3000
 )
+
+// ErrCarrierStuck is what Send returns for a packet when the queue is full
+// and the carrier has taken nothing for stuckAfter: the packet is dropped
+// (the flows above retransmit) instead of holding its sender while the
+// carrier stays down.
+var ErrCarrierStuck = errors.New("batched transport: the carrier takes nothing")
+
+// ErrQueueFull is what TrySend returns when the control queue has no room;
+// it wraps ErrCarrierStuck so a caller can treat either as "the carrier is
+// not taking frames".
+var ErrQueueFull = fmt.Errorf("%w: control queue full", ErrCarrierStuck)
 
 // BatchedTransport replaces the old per-packet CompressedTransport. It queues
 // outgoing tunnel packets, coalesces bursts into a single framed+zstd batch per
@@ -39,6 +53,15 @@ type BatchedTransport struct {
 	lingerMs      int
 	maxBatchBytes int
 	maxBatchCount int
+	// ctrl carries control frames (TrySend): they go out ahead of queued
+	// data and a full ctrl drops the frame, so nothing that sends one can be
+	// held by a carrier that takes nothing.
+	ctrl chan []byte
+	// failingSince is when the carrier started refusing frames (unix
+	// nanoseconds), 0 while it takes them. A Send that would have to wait
+	// gives up once this is stuckAfter old.
+	failingSince atomic.Int64
+	stuckAfter   time.Duration
 	// frameLimit caps a batch below the carrier's frame limit (LimitFrame).
 	frameLimit atomic.Int64
 	// pacing waits for a carrier that limits its rate (Pace).
@@ -76,6 +99,8 @@ func NewBatchedTransport(inner Transport, batchBytesHint ...int) *BatchedTranspo
 	b := &BatchedTransport{
 		Transport:     inner,
 		queue:         make(chan []byte, batchQueueDepth),
+		ctrl:          make(chan []byte, ctrlQueueDepth),
+		stuckAfter:    time.Duration(envInt("OPENFLUX_BATCH_STUCK_MS", defaultStuckMs)) * time.Millisecond,
 		lingerMs:      envInt("OPENFLUX_BATCH_LINGER_MS", defaultLingerMs),
 		maxBatchBytes: min(envInt("OPENFLUX_BATCH_BYTES", defBatchBytes), maxFrameBytes-65537),
 		maxBatchCount: min(envInt("OPENFLUX_BATCH_COUNT", defaultMaxBatchCount), maxFrameRecords-1),
@@ -157,6 +182,10 @@ func (b *BatchedTransport) Send(data []byte) error {
 	}
 	ok, urgent := b.pacing.admit(data)
 	if !ok {
+		if b.stuck() {
+			b.noteStuck()
+			return ErrCarrierStuck
+		}
 		utils.Debugf("[BATCH] Send: paced queue full, dropped %d bytes", len(data))
 		return fmt.Errorf("batch queue full")
 	}
@@ -165,17 +194,16 @@ func (b *BatchedTransport) Send(data []byte) error {
 	queue := b.pacing.queueFor(p, urgent, b.queue)
 	select {
 	case <-b.stopCh:
+		b.pacing.done(p)
 		return fmt.Errorf("batched transport is stopped")
 	case queue <- p:
 	default:
 		// Full: wait for room rather than lose the packet (backpressure);
 		// a paced carrier's own queue was already bounded by admit.
 		b.queueWaits.Add(1)
-		select {
-		case <-b.stopCh:
+		if err := b.waitForQueue(p, queue); err != nil {
 			b.pacing.done(p)
-			return fmt.Errorf("batched transport is stopped")
-		case queue <- p:
+			return err
 		}
 	}
 	if !b.running.Load() {
@@ -184,6 +212,74 @@ func (b *BatchedTransport) Send(data []byte) error {
 	utils.Verbosef("[BATCH] Send: enqueued %d bytes (queue %d/%d)",
 		len(p), len(b.queue), cap(b.queue))
 	return nil
+}
+
+// TrySend queues a control frame (hello, ping, challenge) ahead of the data
+// and never waits: when the carrier takes nothing and the small control
+// queue is full the frame is dropped, which the periodic senders of these
+// frames make up for. Send would hold its caller until the carrier took the
+// backlog, and a carrier that never does would hold the Session's hello loop,
+// keepalive loop and receive path.
+func (b *BatchedTransport) TrySend(data []byte) error {
+	if !b.running.Load() {
+		return fmt.Errorf("batched transport is not running")
+	}
+	if len(data) > 65535 {
+		return fmt.Errorf("packet too large for batch record: %d bytes", len(data))
+	}
+	p := make([]byte, len(data))
+	copy(p, data)
+	select {
+	case b.ctrl <- p:
+		return nil
+	default:
+		return ErrQueueFull
+	}
+}
+
+// stuckFor is how long the carrier has been refusing frames, 0 while it
+// takes them.
+func (b *BatchedTransport) stuckFor() time.Duration {
+	since := b.failingSince.Load()
+	if since == 0 {
+		return 0
+	}
+	return time.Since(time.Unix(0, since))
+}
+
+// stuck reports that the carrier has refused frames for stuckAfter: a Send
+// that would have to wait gives up.
+func (b *BatchedTransport) stuck() bool {
+	return b.stuckAfter > 0 && b.stuckFor() >= b.stuckAfter
+}
+
+func (b *BatchedTransport) noteStuck() {
+	if utils.Throttled(fmt.Sprintf("batch.stuck.%p", b), time.Minute) {
+		utils.Infof("[BATCH] the carrier has taken nothing for %v: packets for it are dropped until it does (%d queued)",
+			b.stuckFor().Round(time.Second), len(b.queue))
+	}
+}
+
+// waitForQueue queues p once the queue has room. A flow feels backpressure
+// while the carrier is slow or reconnecting, but is not held by one that has
+// taken nothing for stuckAfter: then p is dropped, and so is every later
+// packet at once until the carrier takes a frame again.
+func (b *BatchedTransport) waitForQueue(p []byte, queue chan []byte) error {
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if b.stuck() {
+			b.noteStuck()
+			return ErrCarrierStuck
+		}
+		select {
+		case <-b.stopCh:
+			return fmt.Errorf("batched transport is stopped")
+		case queue <- p:
+			return nil
+		case <-tick.C:
+		}
+	}
 }
 
 func (b *BatchedTransport) Stats() TransportStats {
@@ -247,21 +343,30 @@ func (b *BatchedTransport) flushLoop() {
 	// carrier's frame limit; it starts the next one.
 	var carry []byte
 	for b.running.Load() {
-		first := carry
-		carry = nil
-		fromSmall := false
-		if first == nil {
-			if pkt, ok := b.pacing.takeSmall(); ok {
-				first, fromSmall = pkt, true
-			} else {
-				var ok bool
-				if first, fromSmall, ok = b.pacing.nextPacket(b.queue, b.stopCh); !ok {
-					utils.Debugf("[BATCH] flushLoop: stop signal, exiting")
-					return
-				}
-				utils.Verbosef("[BATCH] flushLoop: dequeued first packet size=%d (queue %d/%d)",
-					len(first), len(b.queue), cap(b.queue))
+		first := []byte(nil)
+		fromSmall, fromCtrl := false, false
+		if pkt, ok := b.takeCtrl(); ok {
+			first, fromCtrl = pkt, true
+		} else if carry != nil {
+			first, carry = carry, nil
+		} else if pkt, ok := b.pacing.takeSmall(); ok {
+			first, fromSmall = pkt, true
+		} else {
+			var ok bool
+			if first, fromSmall, ok = b.pacing.nextPacket(b.queue, b.stopCh); !ok {
+				utils.Debugf("[BATCH] flushLoop: stop signal, exiting")
+				return
 			}
+			utils.Verbosef("[BATCH] flushLoop: dequeued first packet size=%d (queue %d/%d)",
+				len(first), len(b.queue), cap(b.queue))
+		}
+
+		// Control frames go ahead of data and do not wait for a pacer: the
+		// sender that owns them never blocks, and they must be tried before
+		// queued bulk traffic.
+		if fromCtrl {
+			b.sendCtrlBatch(first)
+			continue
 		}
 
 		// A batch of only small packets (DNS, SYN, single ACKs) does not
@@ -311,6 +416,28 @@ func (b *BatchedTransport) flushLoop() {
 	utils.Debugf("[BATCH] flushLoop: exit (running=false)")
 }
 
+// takeCtrl removes a waiting control frame, if any.
+func (b *BatchedTransport) takeCtrl() ([]byte, bool) {
+	select {
+	case pkt := <-b.ctrl:
+		return pkt, true
+	default:
+		return nil, false
+	}
+}
+
+// sendCtrlBatch sends one control frame ahead of queued data and without
+// waiting for a pacer. Frames arrive here rarely (hello while a handshake is
+// pending, keepalive pings, peer offers), so one frame per batch is enough.
+func (b *BatchedTransport) sendCtrlBatch(first []byte) {
+	encoded := encodeBatch([][]byte{first})
+	utils.Verbosef("[BATCH] flushLoop: sending control frame (%d wire bytes)", len(encoded))
+	if utils.IsVerbose() && utils.Sensitive() {
+		utils.Debugf("[BATCH] flushLoop: control frame hexdump:\n%s", hex.Dump(encoded))
+	}
+	b.sendEncoded(encoded, true)
+}
+
 // sendSmallBatch sends a batch of only small packets at once, ahead of the
 // frames the carrier has queued when it takes urgent ones (UrgentSender).
 func (b *BatchedTransport) sendSmallBatch(first []byte) {
@@ -346,11 +473,16 @@ func (b *BatchedTransport) sendEncoded(encoded []byte, urgent bool) bool {
 			err = b.Transport.Send(encoded)
 		}
 		if err == nil {
+			b.failingSince.Store(0)
 			utils.Verbosef("[BATCH] flushLoop: batch sent OK")
 			return true
 		}
 		b.recordSendError(err)
-		timer := time.NewTimer(10 * time.Millisecond)
+		b.failingSince.CompareAndSwap(0, time.Now().UnixNano())
+		// Keep this batch ahead of later ones while the carrier is full or
+		// reconnecting. A finite wait avoids spinning on a nonblocking Send;
+		// a carrier that stays down is asked less and less often.
+		timer := time.NewTimer(retryWait(b.stuckFor()))
 		select {
 		case <-b.stopCh:
 			timer.Stop()
@@ -359,4 +491,18 @@ func (b *BatchedTransport) sendEncoded(encoded []byte, urgent bool) bool {
 		}
 	}
 	return false
+}
+
+// retryWait is the pause before the pending batch is offered to the carrier
+// again, given how long the carrier has been refusing: a hiccup is retried at
+// once, a carrier that stays down every half second.
+func retryWait(failing time.Duration) time.Duration {
+	switch {
+	case failing < time.Second:
+		return 10 * time.Millisecond
+	case failing < 5*time.Second:
+		return 100 * time.Millisecond
+	default:
+		return 500 * time.Millisecond
+	}
 }
