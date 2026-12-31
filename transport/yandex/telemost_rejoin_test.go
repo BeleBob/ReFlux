@@ -211,3 +211,27 @@ func TestTelemostReviveLaneRejoins(t *testing.T) {
 		t.Fatalf("the lane was not revived; hellos: %v", f.helloList())
 	}
 }
+
+// Reconnect backoff starts at 0.5 s, doubles and stops at 15 s (jitter within
+// the cap), so a lane that lost its place comes back in seconds.
+func TestReconnectBackoffIsFast(t *testing.T) {
+	cases := []struct {
+		n        int
+		min, max time.Duration
+	}{
+		{0, 500 * time.Millisecond, 750 * time.Millisecond},
+		{1, 500 * time.Millisecond, 750 * time.Millisecond},
+		{2, time.Second, 1500 * time.Millisecond},
+		{3, 2 * time.Second, 3 * time.Second},
+		{6, 15 * time.Second, 15 * time.Second},
+		{20, 15 * time.Second, 15 * time.Second},
+	}
+	for _, c := range cases {
+		for i := 0; i < 20; i++ {
+			d := reconnectBackoff(c.n)
+			if d < c.min || d > c.max {
+				t.Fatalf("reconnectBackoff(%d) = %v, want in [%v, %v]", c.n, d, c.min, c.max)
+			}
+		}
+	}
+}

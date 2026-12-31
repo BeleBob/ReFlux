@@ -228,6 +228,124 @@ func TestStripedRevivalEscalatesToAReEntry(t *testing.T) {
 	}
 }
 
+// After farSilentAfter the far end has acked nothing at all: the sender no
+// longer resends, every lane's peer count stands still, and a quiet tunnel
+// may put only a piece or two per window on a lane. That is below the busy
+// threshold that keeps idle lanes out of revival, so the watchdog lowers the
+// bar to a single piece while the far end is silent - and a lane with nothing
+// on it is still left alone.
+func TestStripedFarSilentRevivesALaneWithASinglePiece(t *testing.T) {
+	defer shortRevival(t)()
+	laneQuietBusy = 8 // the normal bar; far silence lowers it to one piece
+
+	var ends []*reviveLane
+	var ls []Transport
+	for i := 0; i < 3; i++ {
+		l, far := &reviveLane{}, &reviveLane{}
+		l.peer, far.peer = far, l
+		ends, ls = append(ends, l), append(ls, l)
+	}
+	A := NewStripedTransport(ls)
+	A.Receive(func([]byte) {})
+	if err := A.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer A.Stop()
+
+	// The far end has been silent for longer than farSilentAfter.
+	A.snd.mu.Lock()
+	A.snd.unheardSince = time.Now().Add(-farSilentAfter - time.Second)
+	A.snd.mu.Unlock()
+	A.peerGotMu.Lock()
+	A.peerGot = []uint32{0, 0, 0}
+	A.peerGotMu.Unlock()
+
+	// A couple of pieces per window on lane 0, none on the others. The
+	// interval is read here, not in the goroutine: shortRevival restores the
+	// globals as soon as the test returns.
+	every := laneQuietFor / 2
+	stop, done := make(chan struct{}), make(chan struct{})
+	defer func() { close(stop); <-done }()
+	go func() {
+		defer close(done)
+		var put uint64
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(every):
+			}
+			put++
+			A.snd.mu.Lock()
+			A.snd.laneTx[0] = put
+			A.snd.mu.Unlock()
+		}
+	}()
+
+	waitUntil(t, waitDeadline, "the quiet lane to be revived after far silence", func() bool {
+		return len(ends[0].revivals()) > 0
+	})
+	for i := 1; i < len(ends); i++ {
+		if r := ends[i].revivals(); len(r) > 0 {
+			t.Errorf("lane %d had nothing put on it and was revived %d time(s)", i, len(r))
+		}
+	}
+}
+
+// The same trickle without far silence stays below the busy threshold: a
+// lane that is simply not being filled is not revived.
+func TestStripedQuietLaneIsNotRevivedWithoutFarSilence(t *testing.T) {
+	defer shortRevival(t)()
+	laneQuietBusy = 8
+
+	var ends []*reviveLane
+	var ls []Transport
+	for i := 0; i < 3; i++ {
+		l, far := &reviveLane{}, &reviveLane{}
+		l.peer, far.peer = far, l
+		ends, ls = append(ends, l), append(ls, l)
+	}
+	A := NewStripedTransport(ls)
+	A.Receive(func([]byte) {})
+	if err := A.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer A.Stop()
+
+	A.snd.mu.Lock()
+	A.snd.unheardSince = time.Now()
+	A.snd.mu.Unlock()
+	A.peerGotMu.Lock()
+	A.peerGot = []uint32{0, 0, 0}
+	A.peerGotMu.Unlock()
+
+	every := laneQuietFor / 2
+	stop, done := make(chan struct{}), make(chan struct{})
+	defer func() { close(stop); <-done }()
+	go func() {
+		defer close(done)
+		var put uint64
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(every):
+			}
+			put++
+			A.snd.mu.Lock()
+			A.snd.laneTx[0] = put
+			A.snd.mu.Unlock()
+		}
+	}()
+
+	time.Sleep(5 * laneQuietFor)
+	for i, e := range ends {
+		if r := e.revivals(); len(r) > 0 {
+			t.Errorf("lane %d was revived %d time(s) on a trickle below the busy threshold", i, len(r))
+		}
+	}
+}
+
 // A peer from before the counts says nothing about its lanes, and then no
 // lane is ever revived - the stripe behaves as it did.
 func TestStripedLeavesLanesAloneWithoutCounts(t *testing.T) {

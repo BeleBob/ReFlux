@@ -105,10 +105,14 @@ func TestTelemostWakeLane(t *testing.T) {
 		t.Fatal(err)
 	}
 	// ... and what the first traffic after the idle does about it.
+	woke := time.Now()
 	g.wakeLane(1, stopped)
 
 	select {
 	case s := <-swaps:
+		if waited := time.Since(woke); waited > time.Second {
+			t.Errorf("the first wake waited %s before joining; it must not sleep first", waited)
+		}
 		t.Cleanup(func() { _ = s.l.Stop() })
 		if s.idx != 1 {
 			t.Fatalf("lane %d was replaced, want 1", s.idx)
@@ -128,5 +132,16 @@ func TestTelemostWakeLane(t *testing.T) {
 	}
 	if g.Lanes()[0] != lanes[0] {
 		t.Fatal("the first lane changed")
+	}
+}
+
+// The wake threshold is above the idle bound and the keepalive hum, yet low
+// enough that a phone's download wakes the parked lanes (was 64 KB/s).
+func TestParkBusyRateWakesSmallDownloads(t *testing.T) {
+	if parkBusyRate <= parkIdleRate {
+		t.Fatalf("parkBusyRate = %d B/s, not above parkIdleRate (%d)", parkBusyRate, parkIdleRate)
+	}
+	if parkBusyRate > 24<<10 {
+		t.Fatalf("parkBusyRate = %d B/s, want at most 24 KiB/s", parkBusyRate)
 	}
 }

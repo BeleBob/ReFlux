@@ -340,7 +340,7 @@ func NewStripedTransportAuto(lanes []Transport, src LaneSource, maxLanes int, au
 
 // laneWarmup keeps a fresh lane out of the send rotation until the far side
 // has had time to find and subscribe to it.
-const laneWarmup = 8 * time.Second
+const laneWarmup = 4 * time.Second
 
 func (s *StripedTransport) addLane(why string) {
 	if s.src == nil {

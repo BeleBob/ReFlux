@@ -707,29 +707,34 @@ func (t *YandexDocsTransport) scheduleReconnectNoCaptcha(attempt int) {
 	t.connectToDoc(attempt + 1)
 }
 
-// reconnectBackoff returns an exponential backoff with jitter, capped at 30s.
+// reconnectBackoff returns an exponential backoff with jitter, 0.5 s x2,
+// capped at 15 s.
 //
-// Each reconnect dials a brand new WebSocket, which the doc-collab server
-// registers as a brand new participant in the doc's room regardless of
-// client-side user-id reuse - a fast connect/close/reconnect loop piles up
-// visible "ghost" participants quickly (confirmed by logging the server's
-// participant-list messages during a failure streak). The floor here (was
-// 500ms) is raised to slow that churn down; this doesn't change steady-state
-// throughput since successful connects never hit backoff at all.
+// Each reconnect dials a brand new WebSocket, which the server registers as
+// a brand new participant in the room regardless of client-side user-id
+// reuse - a fast connect/close/reconnect loop piles up visible "ghost"
+// participants (confirmed by logging the server's participant-list messages
+// during a failure streak). The floor is kept at 0.5 s so a lane that lost
+// its place comes back in seconds, not tens of seconds; the stall and lane
+// revive cooldowns bound how often a rejoin can repeat. This does not change
+// steady-state throughput since successful connects never hit backoff.
 func reconnectBackoff(n int) time.Duration {
 	if n < 1 {
 		n = 1
 	}
 	shift := n - 1
-	if shift > 4 {
-		shift = 4
+	if shift > 5 {
+		shift = 5
 	}
-	d := 1500 * time.Millisecond * time.Duration(1<<uint(shift))
-	if d > 30*time.Second {
-		d = 30 * time.Second
+	d := 500 * time.Millisecond * time.Duration(1<<uint(shift))
+	if d > 15*time.Second {
+		d = 15 * time.Second
 	}
-	// add up to +50% jitter
+	// add up to +50% jitter, still within the cap
 	d += time.Duration(rand.Int63n(int64(d/2) + 1))
+	if d > 15*time.Second {
+		d = 15 * time.Second
+	}
 	return d
 }
 
