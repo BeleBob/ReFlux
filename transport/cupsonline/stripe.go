@@ -50,7 +50,7 @@ var stripeOptions = transport.StripeOptions{
 	CodelTarget:   500 * time.Millisecond,
 	CodelInterval: 2 * time.Second,
 	// The paced layer waits for the stripe's queue to drain below this and
-	// keeps only cupsQueueBytes above it: about two seconds of cup's ~5 KB/s.
+	// keeps only cupsQueueBytes above it: about three seconds of cup's ~5 KB/s.
 	PaceBytes:    cupsPaceBytes,
 	QueueBytes:   cupsQueueBytes,
 	HoleDeadline: 10 * time.Second,

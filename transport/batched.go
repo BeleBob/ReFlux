@@ -73,6 +73,7 @@ type BatchedTransport struct {
 	stopCh     chan struct{}
 	sendErrors atomic.Uint64
 	queueWaits atomic.Uint64
+	dropped    atomic.Uint64
 
 	mu     sync.RWMutex
 	userCb func([]byte)
@@ -169,45 +170,43 @@ func (b *BatchedTransport) Stop() error {
 }
 
 // Send copies the packet (the caller's buffer may be reused) and enqueues it
-// for batching. When the finite queue is full, it waits for capacity so the
-// caller applies backpressure instead of losing the packet.
+// for batching. When the paced queue or the finite queue is full, it waits
+// for capacity so the caller applies backpressure instead of losing the
+// packet.
 func (b *BatchedTransport) Send(data []byte) error {
 	if !b.running.Load() {
-		utils.Debugf("[BATCH] Send: not running, dropping %d bytes", len(data))
-		return fmt.Errorf("batched transport is not running")
+		return b.dropPacket(data, fmt.Errorf("batched transport is not running"))
 	}
 	if len(data) > 65535 {
-		utils.Debugf("[BATCH] Send: packet too large %d", len(data))
-		return fmt.Errorf("packet too large for batch record: %d bytes", len(data))
+		return b.dropPacket(data, fmt.Errorf("packet too large for batch record: %d bytes", len(data)))
 	}
-	ok, urgent := b.pacing.admit(data)
+	urgent, ok := b.pacing.admitWaitCheck(data, b.stopCh, b.stuck)
 	if !ok {
 		if b.stuck() {
 			b.noteStuck()
-			return ErrCarrierStuck
+			return b.dropPacket(data, ErrCarrierStuck)
 		}
-		utils.Debugf("[BATCH] Send: paced queue full, dropped %d bytes", len(data))
-		return fmt.Errorf("batch queue full")
+		return b.dropPacket(data, fmt.Errorf("batched transport stopped while waiting for paced queue"))
 	}
 	p := make([]byte, len(data))
 	copy(p, data)
 	queue := b.pacing.queueFor(p, urgent, b.queue)
 	select {
+	case queue <- p:
 	case <-b.stopCh:
 		b.pacing.done(p)
-		return fmt.Errorf("batched transport is stopped")
-	case queue <- p:
+		return b.dropPacket(data, fmt.Errorf("batched transport is stopped"))
 	default:
 		// Full: wait for room rather than lose the packet (backpressure);
 		// a paced carrier's own queue was already bounded by admit.
 		b.queueWaits.Add(1)
 		if err := b.waitForQueue(p, queue); err != nil {
 			b.pacing.done(p)
-			return err
+			return b.dropPacket(data, err)
 		}
 	}
 	if !b.running.Load() {
-		return fmt.Errorf("batched transport is stopped")
+		return b.dropPacket(data, fmt.Errorf("batched transport is stopped"))
 	}
 	utils.Verbosef("[BATCH] Send: enqueued %d bytes (queue %d/%d)",
 		len(p), len(b.queue), cap(b.queue))
@@ -282,10 +281,19 @@ func (b *BatchedTransport) waitForQueue(p []byte, queue chan []byte) error {
 	}
 }
 
+// dropPacket counts a packet lost on Send and logs it at Info, so a drop in
+// the tunnel (which only logs Send errors at Debug) still leaves a trace.
+func (b *BatchedTransport) dropPacket(data []byte, err error) error {
+	n := b.dropped.Add(1)
+	utils.Infof("[BATCH] Send dropped %d bytes: %v (dropped=%d)", len(data), err, n)
+	return err
+}
+
 func (b *BatchedTransport) Stats() TransportStats {
 	stats := b.Transport.Stats()
 	stats.QueueWaits += b.queueWaits.Load()
 	stats.SendRetries += b.sendErrors.Load()
+	stats.Dropped += b.dropped.Load()
 	return stats
 }
 

@@ -61,17 +61,20 @@ func TestPacedStripeSmallPacketsNotBehindBulk(t *testing.T) {
 	defer b.Stop()
 
 	// Fill the stripe's queue with a download until the paced layer has to
-	// wait for the carrier. b.Send may refuse a bulk packet once the pacing
-	// queue is full; what matters is the stripe filling up.
+	// wait for the carrier. A bulk Send may wait for room in the paced queue
+	// once the stripe queue is full, so drive it from a goroutine.
 	bulk := udpFlowPacket(1460, 1000, 0)
+	go func() {
+		for s.Ready() {
+			_ = b.Send(bulk)
+		}
+	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for s.Ready() {
 		if time.Now().After(deadline) {
 			t.Fatal("the stripe queue never filled: Ready stayed true")
 		}
-		if err := b.Send(bulk); err != nil {
-			time.Sleep(time.Millisecond)
-		}
+		time.Sleep(time.Millisecond)
 	}
 	if s.Ready() {
 		t.Fatal("Ready is true with a full stripe queue")
