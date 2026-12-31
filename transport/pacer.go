@@ -45,10 +45,11 @@ type readyPacer interface {
 // pacing is the queue discipline of a batching layer above a Pacer; the
 // zero value (no pacer) admits everything and never waits.
 //
-// A bulk packet joins the queue only while its flow holds less than half
-// of QueueBytes and the queue less than all of it: one download cannot
-// fill the queue, so a page opened meanwhile gets its packets in, and
-// waits behind half the queue of the download rather than all of it.
+// A bulk packet joins the queue only while its flow holds less than its
+// share (half of QueueBytes, at least minFlowShare) and the queue less than
+// all of it: one download cannot fill the queue, so a page opened meanwhile
+// gets its packets in. A packet that does not fit waits for room instead of
+// being dropped: TCP sees backpressure, not a silent tail loss.
 type pacing struct {
 	pacer Pacer
 	limit int64
@@ -66,6 +67,24 @@ type pacing struct {
 	// all and by flow.
 	queued int64
 	flows  map[uint64]flowQueued
+	// room is closed and replaced whenever done frees queue bytes, waking
+	// every Send waiting for room.
+	room chan struct{}
+}
+
+// minFlowShare is the least of QueueBytes one flow may hold: a TLS flight
+// of a few full segments (a few KB with their envelopes) fits in one flow's
+// share even on a slow carrier whose whole queue is small.
+const minFlowShare = 6 << 10
+
+// flowShare is how much of the queue one flow may hold: half of QueueBytes,
+// but at least minFlowShare (and never more than the whole queue).
+func (p *pacing) flowShare() int64 {
+	share := max(p.limit/2, int64(minFlowShare))
+	if share > p.limit {
+		return p.limit
+	}
+	return share
 }
 
 // flowQueued is what one flow has queued: bytes in all, and of them in the
@@ -83,6 +102,7 @@ func (p *pacing) pace(pacer Pacer) {
 	p.pacer = pacer
 	p.limit = int64(pacer.QueueBytes())
 	p.flows = make(map[uint64]flowQueued)
+	p.room = make(chan struct{})
 	p.urgent = make(chan []byte, batchQueueDepth)
 	if _, ok := pacer.(UrgentSender); ok {
 		p.small = make(chan []byte, batchQueueDepth)
@@ -112,12 +132,25 @@ func (p *pacing) admit(pkt []byte) (ok, urgent bool) {
 	if p.pacer == nil {
 		return true, false
 	}
+	urgent, ok, _ = p.tryAdmit(pkt)
+	return ok, urgent
+}
+
+// tryAdmit checks room under the lock and counts the packet if it fits. A
+// packet that does not fit comes back with the room channel to wait on.
+func (p *pacing) tryAdmit(pkt []byte) (urgent, ok bool, wait <-chan struct{}) {
 	n, flow := int64(len(pkt)), flowOf(pkt)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	f := p.flows[flow]
-	if n > smallPacket && (f.bytes+n > p.limit/2 || p.queued+n > p.limit) {
-		return false, false
+	if n > smallPacket {
+		// A packet that would make its flow exceed its share, or the queue
+		// exceed its limit, waits for room; a packet that is the only one
+		// in its flow or in the queue goes even if it is larger than the
+		// share itself (waiting would never make it fit).
+		if (f.bytes > 0 && f.bytes+n > p.flowShare()) || (p.queued > 0 && p.queued+n > p.limit) {
+			return false, false, p.room
+		}
 	}
 	urgent = f.bytes == f.urgent && f.urgent+n <= urgentBytes
 	p.queued += n
@@ -126,7 +159,27 @@ func (p *pacing) admit(pkt []byte) (ok, urgent bool) {
 		f.urgent += n
 	}
 	p.flows[flow] = f
-	return true, urgent
+	return urgent, true, nil
+}
+
+// admitWait is admit for Send: it waits until the paced queue has room
+// instead of dropping the packet, and gives up only when stop closes.
+func (p *pacing) admitWait(pkt []byte, stop <-chan struct{}) (urgent, ok bool) {
+	if p.pacer == nil {
+		return false, true
+	}
+	for {
+		var wait <-chan struct{}
+		urgent, ok, wait = p.tryAdmit(pkt)
+		if ok {
+			return urgent, true
+		}
+		select {
+		case <-stop:
+			return false, false
+		case <-wait:
+		}
+	}
 }
 
 // done uncounts packets that left the queue.
@@ -148,6 +201,10 @@ func (p *pacing) done(packets ...[]byte) {
 		} else {
 			p.flows[flow] = f
 		}
+	}
+	if p.room != nil {
+		close(p.room)
+		p.room = make(chan struct{})
 	}
 }
 

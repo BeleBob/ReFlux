@@ -10,9 +10,14 @@ import (
 // placeLinks builds carriers for flowPlacement.pick; each paces, so its
 // queue counts bytes as over Mail.ru.
 func placeLinks(names ...string) []*transportLink {
+	return placeLinksWith(1<<20, names...)
+}
+
+// placeLinksWith is placeLinks with a given paced queue size (QueueBytes).
+func placeLinksWith(limit int, names ...string) []*transportLink {
 	var out []*transportLink
 	for _, n := range names {
-		inner := &gatePacer{gate: make(chan struct{}), limit: 1 << 20}
+		inner := &gatePacer{gate: make(chan struct{}), limit: limit}
 		b := NewBatchedTransport(inner)
 		b.Pace(inner)
 		out = append(out, &transportLink{name: n, batched: b})
@@ -182,7 +187,9 @@ func TestFlowPlacementForgetsQuietFlows(t *testing.T) {
 // carrier (pin); once the queue drains, new flows go back to the top
 // priority alone.
 func TestSpilloverWhenTopBacklogged(t *testing.T) {
-	links := placeLinks("cups", "mailru", "mailru-2")
+	// cups.online paces a 8 KiB queue, and a flow may hold half of it: 4 KiB.
+	const cupsQueue = 8 << 10
+	links := placeLinksWith(cupsQueue, "cups", "mailru", "mailru-2")
 	links[0].priority = 100
 	links[1].priority, links[2].priority = 50, 50
 	now := time.Now()
@@ -197,16 +204,17 @@ func TestSpilloverWhenTopBacklogged(t *testing.T) {
 		t.Fatalf("new flow on an idle top went to %s, want cups", got.name)
 	}
 
-	// A short queue below the threshold does not pull the next priority in.
-	backlog(t, links[0], 4<<10)
+	// A short queue below half of the paced queue does not pull the next
+	// priority in.
+	backlog(t, links[0], 2<<10)
 	if got := linkNameList(topLinks(links)); len(got) != 1 || got[0] != "cups" {
 		t.Fatalf("top group with a short queue = %v, want [cups]", got)
 	}
-	drain(t, links[0], 4<<10)
+	drain(t, links[0], 2<<10)
 
-	// The top queue fills past the spillover threshold (32 KiB, a download
-	// or two waiting several seconds).
-	const queued = 32 << 10
+	// The top queue fills to half of its 8 KiB: a flow's share, about 0.8 s
+	// at the 4-5 KB/s cups carries over a weak LTE link.
+	const queued = 4 << 10
 	backlog(t, links[0], queued)
 	top = topLinks(links)
 	if got := linkNameList(top); len(got) != 3 || got[0] != "cups" || got[1] != "mailru" || got[2] != "mailru-2" {
@@ -235,6 +243,28 @@ func TestSpilloverWhenTopBacklogged(t *testing.T) {
 	if got := fp.pick(top, flowPacket(4000), now.Add(2*time.Second)); got.name != "cups" {
 		t.Fatalf("after the queue drained a new flow went to %s, want cups", got.name)
 	}
+}
+
+// The spill threshold follows the carrier's own paced queue (QueueBytes):
+// a mail.ru document's 24 KiB queue spills at 12 KiB, not at cups.online's
+// 4 KiB, and a short queue never spills.
+func TestSpilloverFollowsPacedQueue(t *testing.T) {
+	const mailruQueue = 24 << 10
+	links := placeLinksWith(mailruQueue, "mailru", "mailru-2")
+	links[0].priority = 50
+	links[1].priority = 40
+
+	backlog(t, links[0], 4<<10)
+	if got := linkNameList(topLinks(links)); len(got) != 1 || got[0] != "mailru" {
+		t.Fatalf("top group at 4 KiB of a 24 KiB queue = %v, want [mailru]", got)
+	}
+	drain(t, links[0], 4<<10)
+
+	backlog(t, links[0], 12<<10)
+	if got := linkNameList(topLinks(links)); len(got) != 2 || got[0] != "mailru" || got[1] != "mailru-2" {
+		t.Fatalf("top group at 12 KiB of a 24 KiB queue = %v, want [mailru mailru-2]", got)
+	}
+	drain(t, links[0], 12<<10)
 }
 
 // A top group left with lossy carriers also lets the next priority take
