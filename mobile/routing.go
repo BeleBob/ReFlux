@@ -91,6 +91,52 @@ func RoutingDataInfo(path string) string {
 	return fmt.Sprintf(`{"generated":%q,"names":%d,"ranges":%d}`, d.Generated, names, ranges)
 }
 
+// loadRoutingFile reads a routing data file; a variable for tests.
+var loadRoutingFile = routing.LoadFile
+
+// PreloadRouting loads the routing data file for the current settings now,
+// so the next start does not have to: the lists are 1.7 MB of gzip and take
+// a few hundred milliseconds, which otherwise land on the first connect
+// after the settings or the data file changed. It does nothing when routing
+// is off and is safe to call any time: a start that already began waits for
+// the same lock and then finds the loaded data.
+func PreloadRouting() {
+	routingSetup.mu.Lock()
+	defer routingSetup.mu.Unlock()
+	if routingSetup.cfg.Active() {
+		routingDataLocked()
+	}
+}
+
+// routingDataLocked returns the routing data of the settings, reading the
+// file when its stamp changed. Caller holds routingSetup.mu.
+func routingDataLocked() *routing.Data {
+	path := routingSetup.dataPath
+	if path == "" {
+		return nil
+	}
+	st, err := os.Stat(path)
+	stamp := ""
+	if err == nil {
+		stamp = fmt.Sprintf("%s %d %d", path, st.Size(), st.ModTime().UnixNano())
+	}
+	if stamp == routingSetup.dataStamp && routingSetup.data != nil {
+		return routingSetup.data
+	}
+	start := time.Now()
+	d, err := loadRoutingFile(path)
+	if err != nil {
+		appendLog(fmt.Sprintf("[ERROR] Маршрутизация: списки не загрузились (%v), известны только свои сайты", err))
+		routingSetup.data, routingSetup.dataStamp = nil, ""
+		return nil
+	}
+	names, ranges := d.Counts()
+	appendLog(fmt.Sprintf("[ANDROID] Маршрутизация: списки от %s, сайтов %d, диапазонов %d, загружены за %v",
+		d.Generated, names, ranges, time.Since(start).Round(time.Millisecond)))
+	routingSetup.data, routingSetup.dataStamp = d, stamp
+	return d
+}
+
 // newRouter builds the router for a start from the settings, or nil when
 // routing is off. A data file that does not load leaves only the person's
 // own sites and the private addresses known, and says so in the log.
@@ -101,29 +147,9 @@ func newRouter() *routing.Router {
 	if !cfg.Active() {
 		return nil
 	}
-	path := routingSetup.dataPath
-	if path != "" {
-		st, err := os.Stat(path)
-		stamp := ""
-		if err == nil {
-			stamp = fmt.Sprintf("%s %d %d", path, st.Size(), st.ModTime().UnixNano())
-		}
-		if stamp != routingSetup.dataStamp || routingSetup.data == nil {
-			start := time.Now()
-			d, err := routing.LoadFile(path)
-			if err != nil {
-				appendLog(fmt.Sprintf("[ERROR] Маршрутизация: списки не загрузились (%v), известны только свои сайты", err))
-				routingSetup.data, routingSetup.dataStamp = nil, ""
-			} else {
-				names, ranges := d.Counts()
-				appendLog(fmt.Sprintf("[ANDROID] Маршрутизация: списки от %s, сайтов %d, диапазонов %d, загружены за %v",
-					d.Generated, names, ranges, time.Since(start).Round(time.Millisecond)))
-				routingSetup.data, routingSetup.dataStamp = d, stamp
-			}
-		}
-	}
+	data := routingDataLocked()
 	appendLog(fmt.Sprintf("[ANDROID] Маршрутизация: режим %s, реклама %v, своих сайтов %d", cfg.Mode, cfg.Ads, len(cfg.Direct)))
-	return routing.NewRouter(cfg, routingSetup.data)
+	return routing.NewRouter(cfg, data)
 }
 
 func routingUpstream() netip.Addr {

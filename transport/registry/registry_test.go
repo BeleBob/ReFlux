@@ -104,6 +104,41 @@ func TestTelemostLaneLimit(t *testing.T) {
 	}
 }
 
+// The phone profile starts Telemost at one lane and lets it grow to three
+// under load (mobile's phoneParams: stripes 1, stripes_max 3, stripes_auto
+// true). A numeric stripes alone stays a fixed lane count.
+func TestTelemostStripesAuto(t *testing.T) {
+	t.Setenv("TELEMOST_STRIPES", "")
+	t.Setenv("TELEMOST_STRIPES_MAX", "")
+	cases := []struct {
+		name   string
+		params map[string]interface{}
+		lanes  int
+		max    int
+		scale  bool
+	}{
+		{"phone", map[string]interface{}{"stripes": "1", "stripes_max": "3", "stripes_auto": "true"}, 1, 3, true},
+		{"numeric fixed", map[string]interface{}{"stripes": "1", "stripes_max": "3"}, 1, 3, false},
+		{"numeric auto", map[string]interface{}{"stripes": float64(2), "stripes_max": "5", "stripes_auto": true}, 2, 5, true},
+		{"auto value", map[string]interface{}{"stripes": "auto", "stripes_max": "4"}, 3, 4, true},
+	}
+	for _, c := range cases {
+		tr, err := New("telemost", "https://telemost.yandex.ru/j/1", c.params, opts())
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, ok := tr.(*transport.StripedTransport)
+		if !ok {
+			t.Fatalf("%s: telemost built %T", c.name, tr)
+		}
+		lanes, max, scale := st.LanePlan()
+		if lanes != c.lanes || max != c.max || scale != c.scale {
+			t.Errorf("%s: lanes=%d max=%d scale=%v, want lanes=%d max=%d scale=%v",
+				c.name, lanes, max, scale, c.lanes, c.max, c.scale)
+		}
+	}
+}
+
 func TestEveryListedTypeIsKnown(t *testing.T) {
 	for _, typ := range Types {
 		_, err := New(typ, "x", map[string]interface{}{"dial": "127.0.0.1:1", "path": "/nope", "pubkey": strings.Repeat("00", 32)}, opts())
