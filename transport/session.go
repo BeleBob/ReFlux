@@ -54,6 +54,21 @@ type Session struct {
 	linkTimeoutIdle time.Duration
 	lastData        time.Time // the last IPv4 sent or received
 
+	// exitSilentAfter: a ready exit whose client has not been heard on any
+	// carrier for this long resets the session (keepaliveLoop), so it stops
+	// pinging dead carriers and takes a fresh handshake; longer than the
+	// client's idle keepalive (keepaliveIdle, 25 s) so a sleeping phone is
+	// not reset. 0 turns it off.
+	exitSilentAfter time.Duration
+	// pingSilentCap: a carrier the peer has been silent on for this long is
+	// no longer pinged (pingQuiet); heard from again, it comes back. 0 turns
+	// it off.
+	pingSilentCap time.Duration
+
+	// clock is the time source for pacing and timestamps; nil is time.Now.
+	// Tests set it to advance time without sleeping.
+	clock func() time.Time
+
 	// One-way carriers, see session_answer.go. 0 turns a rule off.
 	peerDataWindow       time.Duration
 	unansweredAfter      time.Duration
@@ -290,6 +305,9 @@ func NewSession(p PeerParameters, exit bool) (*Session, error) {
 		keepaliveIdle:   25 * time.Second,
 		linkTimeoutIdle: 80 * time.Second,
 
+		exitSilentAfter: 2 * time.Minute,
+		pingSilentCap:   5 * time.Minute,
+
 		peerDataWindow:       10 * time.Second,
 		unansweredAfter:      8 * time.Second,
 		probeUnansweredAfter: 3 * time.Second,
@@ -307,6 +325,14 @@ func NewSession(p PeerParameters, exit bool) (*Session, error) {
 	utils.Debugf("[SESSION] created side=%s local=%s params.caps=0x%x params.maxPacket=%d",
 		side, shortID(s.local), p.Capabilities, p.MaxPacketSize)
 	return s, nil
+}
+
+// now returns the session's time source: time.Now unless a test set clock.
+func (s *Session) now() time.Time {
+	if s.clock != nil {
+		return s.clock()
+	}
+	return time.Now()
 }
 
 func validParameters(p PeerParameters) bool {
@@ -511,7 +537,7 @@ func (s *Session) Start() error {
 		s.mu.Lock()
 		stopped := s.stopped
 		if !stopped && !s.ready {
-			s.classicSince = time.Now()
+			s.classicSince = s.now()
 		}
 		s.mu.Unlock()
 		if stopped {
@@ -555,7 +581,7 @@ func (s *Session) dumpDiagnostics(why string) {
 	s.mu.Lock()
 	for name, l := range s.links {
 		utils.Debugf("[SESSION-DIAG] link=%q started=%v dead=%v lastHeard=%v raw.IsConnected=%v",
-			name, l.started, l.dead, time.Since(l.lastHeard).Round(time.Millisecond), l.raw.IsConnected())
+			name, l.started, l.dead, s.now().Sub(l.lastHeard).Round(time.Millisecond), l.raw.IsConnected())
 		if l.encrypted != nil {
 			so, se, ro, rf, rr, bh, bl := l.encrypted.CryptoStats()
 			utils.Debugf("[SESSION-DIAG]   crypto link=%q sendOK=%d sendErr=%d recvOK=%d recvFail=%d recvReplay=%d badHdr=%d badLen=%d ctx=%q",
@@ -686,20 +712,20 @@ func (s *Session) helloLoop() {
 	tick := time.NewTicker(s.helloInterval)
 	defer tick.Stop()
 	attempt := 0
-	started := time.Now()
+	started := s.now()
 	var lastSent time.Time
 	for {
 		s.mu.Lock()
 		ready := s.ready
 		pace := s.helloInterval
-		if time.Since(started) > helloBackoff {
+		if s.now().Sub(started) > helloBackoff {
 			pace = max(pace, helloSlow)
 		}
 		if s.classicSeen {
 			pace = max(pace, helloClassic)
 		}
 		var names []string
-		if !ready && time.Since(lastSent) >= pace {
+		if !ready && s.now().Sub(lastSent) >= pace {
 			for _, name := range s.order {
 				if s.links[name].started {
 					names = append(names, name)
@@ -707,7 +733,7 @@ func (s *Session) helloLoop() {
 			}
 		}
 		if ready {
-			started = time.Now()
+			started = s.now()
 		}
 		local := s.local
 		peer := s.peer
@@ -720,7 +746,7 @@ func (s *Session) helloLoop() {
 			}
 		}
 		if len(names) > 0 {
-			lastSent = time.Now()
+			lastSent = s.now()
 		}
 		for _, name := range names {
 			if err := s.helloVia(name); err != nil {
@@ -754,7 +780,8 @@ func (s *Session) keepaliveLoop() {
 		case <-tick.C:
 		}
 		s.mu.Lock()
-		ping, timeout := s.pacingLocked(time.Now())
+		now := s.now()
+		ping, timeout := s.pacingLocked(now)
 		if !s.exit && s.ready && s.peerKeepalive && s.peerSilentLocked() {
 			s.resetLocked()
 			utils.Infof("[SESSION] exit silent on every carrier for %v: handshaking again", timeout)
@@ -765,6 +792,14 @@ func (s *Session) keepaliveLoop() {
 			// exit answers pings.
 			s.resetLocked()
 			utils.Infof("[SESSION] the exit answers for another session for %v: handshaking again", timeout)
+		} else if s.exit && s.ready && s.peerSilentForLocked(now, s.exitSilentAfter) {
+			// The client is gone (a phone that vanished keeps the exit
+			// sending pings into dead carriers for hours, each one a new
+			// piece on a striped carrier). Drop the session and wait for a
+			// fresh handshake: Send then returns ErrNegotiationPending and
+			// no pings go out until a new hello arrives.
+			s.resetLocked()
+			utils.Infof("[SESSION] the client has been silent on every carrier for %v: resetting the session, waiting for a new handshake", s.exitSilentAfter)
 		}
 		// A client learns that its exit answers pings from the first
 		// pong, and only then takes the exit's silence for a restart.
@@ -788,14 +823,23 @@ func (s *Session) pingQuiet(quiet time.Duration) {
 	var links []*transportLink
 	s.mu.Lock()
 	if s.ready {
-		now := time.Now()
+		now := s.now()
 		for _, name := range s.order {
 			l := s.links[name]
 			// A carrier left for not answering (session_answer.go) is
 			// pinged too: only a pong brings it back.
-			if l.started && !l.dead && (now.Sub(l.lastHeard) >= quiet || s.unansweredLocked(l, now)) {
-				links = append(links, l)
+			if !l.started || l.dead || (now.Sub(l.lastHeard) < quiet && !s.unansweredLocked(l, now)) {
+				continue
 			}
+			// A carrier the peer has been silent on for a long time is
+			// not fed more pings: on a striped carrier each one is a new
+			// piece, and a far end that is gone gives each one up
+			// (gaveUp) for hours. The peer's own packets bring it back;
+			// a carrier never heard from yet is still probed.
+			if s.pingSilentCap > 0 && !l.lastHeard.IsZero() && now.Sub(l.lastHeard) >= s.pingSilentCap {
+				continue
+			}
+			links = append(links, l)
 		}
 	}
 	s.mu.Unlock()
@@ -847,9 +891,19 @@ func (s *Session) markDataLocked(now time.Time) (woke bool) {
 }
 
 func (s *Session) peerSilentLocked() bool {
-	_, timeout := s.pacingLocked(time.Now())
+	now := s.now()
+	_, timeout := s.pacingLocked(now)
+	return s.peerSilentForLocked(now, timeout)
+}
+
+// peerSilentForLocked reports whether the peer has been heard on no carrier
+// for at least silence. Caller holds s.mu.
+func (s *Session) peerSilentForLocked(now time.Time, silence time.Duration) bool {
+	if silence <= 0 {
+		return false
+	}
 	for _, l := range s.links {
-		if time.Since(l.lastHeard) < timeout {
+		if now.Sub(l.lastHeard) < silence {
 			return false
 		}
 	}
@@ -874,7 +928,7 @@ func (s *Session) waitReady(timeout time.Duration) error {
 	defer timer.Stop()
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
-	lastLog := time.Now()
+	lastLog := s.now()
 	for !s.handshakeDone() {
 		select {
 		case <-s.done:
@@ -882,7 +936,7 @@ func (s *Session) waitReady(timeout time.Duration) error {
 		case <-timer.C:
 			return errors.New("handshake timed out")
 		case <-tick.C:
-			if time.Since(lastLog) >= 5*time.Second {
+			if s.now().Sub(lastLog) >= 5*time.Second {
 				s.mu.Lock()
 				state := "waiting"
 				if s.ready {
@@ -890,7 +944,7 @@ func (s *Session) waitReady(timeout time.Duration) error {
 				}
 				s.mu.Unlock()
 				utils.Debugf("[SESSION] handshake still pending (%s)", state)
-				lastLog = time.Now()
+				lastLog = s.now()
 			}
 		}
 	}
@@ -973,7 +1027,7 @@ func (s *Session) classicConnectedLocked() bool {
 		return l != nil && s.connectedLocked(l)
 	case ClassicAccept:
 		l := s.classicLink
-		return l != nil && time.Since(l.classicHeard) < s.linkTimeout
+		return l != nil && s.now().Sub(l.classicHeard) < s.linkTimeout
 	}
 	return false
 }
@@ -1004,10 +1058,10 @@ func (s *Session) sessionActiveLocked() bool {
 	if !s.ready {
 		return false
 	}
-	ping, _ := s.pacingLocked(time.Now())
+	ping, _ := s.pacingLocked(s.now())
 	window := ping * 3 / 2
 	for _, l := range s.links {
-		if s.connectedLocked(l) && time.Since(l.lastHeard) < window {
+		if s.connectedLocked(l) && s.now().Sub(l.lastHeard) < window {
 			return true
 		}
 	}
@@ -1048,8 +1102,8 @@ func (s *Session) connectedLocked(l *transportLink) bool {
 // linkTimeout: the carrier is known to work both ways, not just to be
 // attached to its document on this side. Caller holds s.mu.
 func (s *Session) heardLocked(l *transportLink) bool {
-	_, timeout := s.pacingLocked(time.Now())
-	return s.connectedLocked(l) && time.Since(l.lastHeard) < timeout
+	_, timeout := s.pacingLocked(s.now())
+	return s.connectedLocked(l) && s.now().Sub(l.lastHeard) < timeout
 }
 
 func (s *Session) ActiveTransport() string {
@@ -1238,7 +1292,7 @@ func (s *Session) Send(p []byte) error {
 		Peer:  s.peer,
 		Data:  &control.DataTail{Sequence: seq},
 	}
-	woke := s.markDataLocked(time.Now())
+	woke := s.markDataLocked(s.now())
 	links := s.liveLinksLocked()
 	s.mu.Unlock()
 	if woke {
@@ -1255,9 +1309,9 @@ func (s *Session) Send(p []byte) error {
 	}
 	raw = append(raw, p...)
 
-	chosen := s.placement.pick(topLinks(links), p, time.Now())
+	chosen := s.placement.pick(topLinks(links), p, s.now())
 	s.mu.Lock()
-	probe := s.sentDataLocked(chosen, time.Now())
+	probe := s.sentDataLocked(chosen, s.now())
 	s.mu.Unlock()
 	if probe {
 		go s.probeUnanswered(chosen)
@@ -1300,7 +1354,7 @@ func (s *Session) liveLinksLocked() []*transportLink {
 		}
 	}
 	if len(out) > 0 {
-		return s.answeringLocked(out, time.Now())
+		return s.answeringLocked(out, s.now())
 	}
 	answered := make([]*transportLink, 0, len(s.links))
 	never := make([]*transportLink, 0, len(s.links))
@@ -1322,7 +1376,7 @@ func (s *Session) liveLinksLocked() []*transportLink {
 	if len(out) == 0 {
 		return out
 	}
-	return s.answeringLocked(out, time.Now())
+	return s.answeringLocked(out, s.now())
 }
 
 func (s *Session) SendControl(subtype control.Subtype, payload []byte) error {
@@ -1448,7 +1502,7 @@ func (s *Session) receiveClassic(link *transportLink, p []byte) {
 		utils.Debugf("[SESSION] classic frame from %q is not IPv4 (%d bytes)%s", link.name, len(p), hint)
 		return
 	}
-	now := time.Now()
+	now := s.now()
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
@@ -1595,7 +1649,7 @@ func (s *Session) receiveHello(link *transportLink, env *control.Envelope) {
 		}
 		s.ready = true
 	}
-	link.lastHeard = time.Now()
+	link.lastHeard = s.now()
 	s.peerHeard = link.lastHeard
 	var names []string
 	if changed || (!wasReady && echo) || (wasReady && env.Hello.Ready == 0) {
@@ -1644,7 +1698,7 @@ func (s *Session) probeKeepalive() {
 }
 
 func (s *Session) offerReplacementLocked(link *transportLink, sender [32]byte, params PeerParameters, env *control.Envelope) {
-	now := time.Now()
+	now := s.now()
 	cand := s.candidate
 	if cand != nil && now.After(cand.expires) {
 		cand, s.candidate = nil, nil
@@ -1743,7 +1797,7 @@ func (s *Session) receiveIPv4(link *transportLink, p []byte, env *control.Envelo
 	if env.Local != s.peer || env.Peer != s.local {
 		s.cntDataDrop.Add(1)
 		if !s.exit {
-			s.otherSession = time.Now()
+			s.otherSession = s.now()
 		}
 		s.mu.Unlock()
 		utils.Debugf("[SESSION] IPv4 from %q dropped: challenge mismatch", link.name)
@@ -1763,7 +1817,7 @@ func (s *Session) receiveIPv4(link *transportLink, p []byte, env *control.Envelo
 			link.name, env.Data.Sequence, s.highest)
 		return
 	}
-	link.lastHeard = time.Now()
+	link.lastHeard = s.now()
 	link.dataHeard = link.lastHeard
 	s.peerHeard = link.lastHeard
 	woke := s.markDataLocked(link.lastHeard)
@@ -1795,13 +1849,13 @@ func (s *Session) receiveControl(link *transportLink, p []byte, env *control.Env
 	}
 	if env.Local != s.peer || env.Peer != s.local {
 		if !s.exit {
-			s.otherSession = time.Now()
+			s.otherSession = s.now()
 		}
 		s.mu.Unlock()
 		utils.Debugf("[SESSION] control from %q dropped: challenge mismatch", link.name)
 		return
 	}
-	link.lastHeard = time.Now()
+	link.lastHeard = s.now()
 	s.peerHeard = link.lastHeard
 	switch env.Control.Subtype {
 	case control.SubtypeLinkPing:
