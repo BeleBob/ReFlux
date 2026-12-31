@@ -161,6 +161,7 @@ func StopProxy() {
 	proxy.mu.Unlock()
 	detachCaptcha()
 	CancelCaptcha()
+	setConfigProfile(nil)
 	setAuthProxy(nil)
 	clearRoute()
 	appendLog("[ANDROID] Остановка прокси-транспорта")
