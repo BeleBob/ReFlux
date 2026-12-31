@@ -128,18 +128,39 @@ func (m *Manager) subscribeErrors(name string, raw transport.Transport) {
 }
 
 // ReloadWith hot-swaps an attached transport for a freshly built one from
-// `build` - a script transport reloaded from an updated .flux - keeping the
-// Session and every other carrier up, so only this one link blinks while it
-// reconnects. The new transport is built first; a build or swap failure leaves
-// the running one untouched. On success the entry's raw transport and its
-// error subscription follow the new instance.
+// `build` - a script transport reloaded from an updated .flux or a carrier
+// whose ConfigOffer document changed - keeping the Session and every other
+// carrier up, so only this one link blinks while it reconnects. The new
+// transport is built first; a build or swap failure leaves the running one
+// untouched. On success the entry's raw transport, its cookie provider and
+// its error subscription follow the new instance.
 func (m *Manager) ReloadWith(name string, build func() (transport.Transport, error)) error {
 	m.mu.RLock()
 	e, ok := m.entries[name]
+	var typ, url string
 	var priority int
+	if ok {
+		typ, url, priority = e.Type, e.URL, e.Priority
+	}
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("manager: transport %q not found", name)
+	}
+	return m.reloadWith(name, typ, url, priority, build)
+}
+
+// ReloadWithEntry is ReloadWith with the entry's type, URL and priority
+// taken from the new profile too (a ConfigOffer may change a carrier's
+// document or priority). Transports() stays ordered by priority.
+func (m *Manager) ReloadWithEntry(name, typ, url string, priority int, build func() (transport.Transport, error)) error {
+	return m.reloadWith(name, typ, url, priority, build)
+}
+
+func (m *Manager) reloadWith(name, typ, url string, priority int, build func() (transport.Transport, error)) error {
+	m.mu.RLock()
+	e, ok := m.entries[name]
 	var prev transport.Transport
 	if ok {
-		priority = e.Priority
 		prev = e.Raw
 	}
 	m.mu.RUnlock()
@@ -157,8 +178,13 @@ func (m *Manager) ReloadWith(name string, build func() (transport.Transport, err
 		_ = raw.Stop()
 		return err
 	}
+	provider, _ := raw.(CookieProvider)
 	m.mu.Lock()
 	e.Raw = raw
+	e.Type, e.URL, e.Priority = typ, url, priority
+	e.Provider = provider
+	m.order = dropFromOrder(m.order, name)
+	m.order = insertByPriority(m.order, name, priority, m.entries)
 	m.mu.Unlock()
 	// Stop the superseded transport. ReplaceTransport already tore down the
 	// Session link wrapping it (that raw == prev here); stopping it again is a
@@ -170,6 +196,16 @@ func (m *Manager) ReloadWith(name string, build func() (transport.Transport, err
 	m.subscribeErrors(name, raw)
 	utils.Debugf("[MANAGER] reloaded transport %q", name)
 	return nil
+}
+
+func dropFromOrder(order []string, name string) []string {
+	out := order[:0]
+	for _, n := range order {
+		if n != name {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // SetURL records the document URL of an attached transport, which cookie
