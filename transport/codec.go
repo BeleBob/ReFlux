@@ -163,10 +163,7 @@ func (c *CodecTransport) Send(data []byte) error {
 		return fmt.Errorf("codec queue full")
 	}
 	p := append([]byte(nil), data...)
-	queue := c.queue
-	if urgent {
-		queue = c.pacing.urgent
-	}
+	queue := c.pacing.queueFor(p, urgent, c.queue)
 	select {
 	case queue <- p:
 		return nil
@@ -295,14 +292,31 @@ func (c *CodecTransport) flushLoop() {
 	for c.running.Load() {
 		first := carry
 		carry = nil
+		fromSmall := false
 		if first == nil {
-			var ok bool
-			if first, ok = c.pacing.next(c.queue, c.stopCh); !ok {
-				return
+			if pkt, ok := c.pacing.takeSmall(); ok {
+				first, fromSmall = pkt, true
+			} else {
+				var ok bool
+				if first, fromSmall, ok = c.pacing.nextPacket(c.queue, c.stopCh); !ok {
+					return
+				}
 			}
 		}
-		if !c.pacing.wait(c.stopCh) {
+		// A batch of only small packets goes out at once, ahead of the
+		// carrier's queue (UrgentSender), without waiting for the pacer.
+		if fromSmall {
+			c.sendSmallBatch(first)
+			continue
+		}
+		small, ok := c.pacing.waitReady(c.stopCh)
+		if !ok {
 			return
+		}
+		if small != nil {
+			carry = first
+			c.sendSmallBatch(small)
+			continue
 		}
 		if !c.sendBatch() {
 			c.pacing.done(first)
@@ -317,6 +331,38 @@ func (c *CodecTransport) flushLoop() {
 		c.pacing.done(batch...)
 		carry = next
 		c.write(encodeBatch(batch))
+	}
+}
+
+// sendSmallBatch sends a batch of only small packets at once, ahead of the
+// frames the carrier has queued when it takes urgent ones (UrgentSender).
+func (c *CodecTransport) sendSmallBatch(first []byte) {
+	if !c.sendBatch() {
+		c.pacing.done(first)
+		c.write(compress(first))
+		return
+	}
+	maxBytes := c.maxBatchBytes
+	if limit := int(c.frameLimit.Load()); limit > 0 && limit < maxBytes {
+		maxBytes = limit
+	}
+	batch := c.pacing.smallBatch(first, maxBytes, c.maxBatchCount)
+	c.pacing.done(batch...)
+	c.writeUrgent(encodeBatch(batch))
+}
+
+// writeUrgent writes a small packet's frame ahead of the carrier's queue
+// when it takes urgent frames (UrgentSender).
+func (c *CodecTransport) writeUrgent(frame []byte) {
+	var err error
+	if u, ok := c.Transport.(UrgentSender); ok {
+		err = u.SendUrgent(frame)
+	} else {
+		err = c.Transport.Send(frame)
+	}
+	if err != nil {
+		n := c.sendErrors.Add(1)
+		utils.Debugf("[CODEC] send error (total=%d): %v", n, err)
 	}
 }
 
