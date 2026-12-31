@@ -352,6 +352,7 @@ func Stop() {
 	client.mu.Unlock()
 	detachCaptcha()
 	CancelCaptcha()
+	setConfigProfile(nil)
 	setAuthProxy(nil)
 	clearRoute()
 	StopExtras()
