@@ -156,7 +156,7 @@ func DefaultCupsonlineConfig() CupsonlineConfig {
 		ReconnectMinDelay:   100 * time.Millisecond,
 		ReconnectMaxDelay:   10 * time.Second,
 		ReconnectMultiplier: 1.3,
-		HTTPTimeout:         30 * time.Second,
+		HTTPTimeout:         roomHTTPTimeout,
 
 		RoomGoneRetryMin: time.Minute,
 		RoomGoneRetryMax: 30 * time.Minute,
@@ -340,6 +340,9 @@ var (
 	errRefused = errors.New("refused")
 	errNoRoom  = errors.New("cups: нет подключённой комнаты")
 	errStopped = errors.New("cups: транспорт остановлен")
+	// errCreateRooms tells Start to make new rooms after every saved one
+	// turned out to be gone.
+	errCreateRooms = errors.New("cups: create new rooms")
 )
 
 func joinURL(baseURL, roomUUID string) string { return baseURL + "?room=" + roomUUID }
@@ -1723,8 +1726,18 @@ func NewCupsonlineTransport(rawURL string, cfg transport.TransportConfig, isClie
 // roomSlot is one room the transport will keep a channel to.
 type roomSlot struct {
 	id   string
-	auth *cupsAuth // nil if it couldn't be entered yet
-	err  error     // why it couldn't
+	auth *cupsAuth // nil if it still has to be entered
+	err  error     // why an earlier join failed
+}
+
+// roomJoinDeadline bounds how long Start waits for the listed rooms to be
+// entered. A room that answers later is picked up by run() on its own.
+const roomJoinDeadline = 6 * time.Second
+
+// roomJoin is one room's first join outcome, reported to Start.
+type roomJoin struct {
+	ws  *cupsWS
+	err error
 }
 
 func (t *CupsonlineTransport) Start() error {
@@ -1735,113 +1748,176 @@ func (t *CupsonlineTransport) Start() error {
 		return err
 	}
 
-	slots, err := t.enterRooms()
-	if err != nil {
+	if len(t.roomIDs) > 0 {
+		err := t.startListed()
+		if err == nil {
+			t.markStarted()
+			return nil
+		}
+		if !errors.Is(err, errCreateRooms) {
+			return err
+		}
+		utils.Infof("[ERROR] Cups: сохранённые комнаты закрыты, создаю новые - строку на телефоне нужно будет заменить")
+	}
+	if err := t.startCreated(); err != nil {
 		return err
 	}
-	if t.ctx.Err() != nil {
-		return errStopped
-	}
+	t.markStarted()
+	return nil
+}
 
-	joinedAt := time.Now()
-	var tag []byte
-	if t.sid != "" {
-		tag = newSenderTag(t.isClient)
+func (t *CupsonlineTransport) markStarted() {
+	utils.Debugf("[CUPS] transport started: %d channels, striped=%v", len(t.wss), t.striped)
+	t.SetConnected(true)
+	go t.statsLoop()
+}
+
+// startListed enters the rooms from --url. Each room starts its own channel
+// as soon as its join succeeds instead of waiting for all the others; Start
+// waits for them only up to roomJoinDeadline and leaves the late ones to
+// run(). An exit whose saved rooms are all gone reports errCreateRooms so
+// Start makes new ones.
+func (t *CupsonlineTransport) startListed() error {
+	slots := make([]roomSlot, len(t.roomIDs))
+	for i, id := range t.roomIDs {
+		slots[i] = roomSlot{id: id}
 	}
-	wss := make([]*cupsWS, len(slots))
-	for i, s := range slots {
-		ws := &cupsWS{
-			idx:         i,
-			roomUUID:    s.id,
-			baseURL:     t.baseURL,
-			joinedAt:    joinedAt,
-			goneDelay:   t.config.RoomGoneRetryMin,
-			onRoomState: t.reportRooms,
-			config:      t.config,
-			ctx:         t.ctx,
-			sendQueue:   make(chan []byte, t.config.SendQueueSize),
-			wake:        make(chan struct{}, 1),
-			window:      t.config.SendWindow,
-			framed:      t.striped,
-			sid:         t.sid,
-			tag:         tag,
-			packing:     t.packing,
-			stats:       &channelStats{idx: i, roomUUID: s.id},
+	attemptCtx, cancelAttempt := context.WithCancel(t.ctx)
+	joinCtx, cancelJoin := context.WithCancel(t.ctx)
+	abort := make(chan struct{})
+	ok := false
+	defer func() {
+		cancelJoin()
+		if !ok {
+			cancelAttempt()
+			close(abort)
+			t.stopStripe()
 		}
-		// Command ids 1 and 2 are connect and subscribe.
-		ws.rpcID.Store(2)
-		if s.auth != nil {
-			ws.authPtr.Store(s.auth)
-			ws.session = s.auth.httpClient
-		}
-		// Already reported by enterRooms; run() only probes it now and then.
-		ws.dead.Store(errors.Is(s.err, errRoomGone))
-		ws.onData = t.CallReceive
-		wss[i] = ws
-	}
-	t.wss = wss
+	}()
+
+	wss := t.buildChannels(slots, attemptCtx)
 	if t.striped {
-		// Wires every room in as a lane (sets each one's pull) before the
-		// send loops start, so they come up pulling.
 		if err := t.startStripe(); err != nil {
 			return err
 		}
 	}
+	results := make(chan roomJoin, len(wss))
+	proceed := make(chan struct{})
 	for _, ws := range wss {
-		go ws.run()
-		go ws.sendLoop()
+		go t.joinThenRun(ws, joinCtx, results, proceed, abort)
 	}
 
-	utils.Debugf("[CUPS] transport started: %d channels, striped=%v", len(t.wss), t.striped)
-	t.SetConnected(true)
-
-	go t.statsLoop()
-	return nil
-}
-
-// enterRooms joins the rooms from --url, or, on an exit node without them,
-// creates new ones and prints the string for the client.
-func (t *CupsonlineTransport) enterRooms() ([]roomSlot, error) {
-	if len(t.roomIDs) > 0 {
-		slots := t.joinListed()
-		joined, allGone := 0, true
-		for _, s := range slots {
-			if s.auth != nil {
-				joined++
-			} else if !errors.Is(s.err, errRoomGone) {
+	deadline := time.NewTimer(roomJoinDeadline)
+	defer deadline.Stop()
+	pending := len(wss)
+	joined := 0
+	allGone := true
+	record := func(r roomJoin) {
+		if r.err == nil {
+			joined++
+			allGone = false
+			return
+		}
+		if !errors.Is(r.err, errRoomGone) {
+			allGone = false
+		}
+		if joinCtx.Err() == nil {
+			utils.Infof("[ERROR] Cups: не удалось зайти в комнату %s: %v", shortRoom(r.ws.roomUUID), r.err)
+		}
+	}
+	for pending > 0 {
+		select {
+		case r := <-results:
+			pending--
+			record(r)
+		case <-t.ctx.Done():
+			return errStopped
+		case <-deadline.C:
+			// Take any join that finished just at the deadline before
+			// giving up on the rest.
+		drain:
+			for pending > 0 {
+				select {
+				case r := <-results:
+					pending--
+					record(r)
+				default:
+					break drain
+				}
+			}
+			// The rooms still joining are left to run(); Start does not
+			// hold the app for their remaining HTTP timeout.
+			if pending > 0 {
 				allGone = false
 			}
+			pending = 0
 		}
-		if t.ctx.Err() != nil {
-			return nil, errStopped
-		}
-		utils.Infof("[CUPS] Cups: зашли в %d из %d комнат", joined, len(slots))
-		// The rooms that failed get a channel all the same and keep being
-		// retried. Dropping them left the peer's traffic in those rooms with
-		// nobody listening.
-		if joined > 0 {
-			t.setRoomList(t.roomIDs)
-			return slots, nil
-		}
-		switch {
-		case t.isClient && allGone:
-			utils.Infof("[ERROR] Cups: все комнаты закрыты - пересоздайте комнаты на ноде (запуск без --url) и обновите строку в профиле")
-			return nil, fmt.Errorf("no rooms joined: all rooms are gone")
-		case t.isClient:
-			utils.Infof("[ERROR] Cups: ни одна комната не отвечает - проверьте сеть")
-			return nil, fmt.Errorf("no rooms joined")
-		case !allGone:
-			// New rooms because of a network hiccup would cost the phone its
-			// string for nothing. Fail, and let the restart try again.
-			utils.Infof("[ERROR] Cups: сохранённые комнаты не отвечают - новые не создаю, чтобы строка на телефоне осталась прежней")
-			return nil, fmt.Errorf("saved rooms unreachable")
-		}
-		utils.Infof("[ERROR] Cups: сохранённые комнаты закрыты, создаю новые - строку на телефоне нужно будет заменить")
 	}
+	if t.ctx.Err() != nil {
+		return errStopped
+	}
+	utils.Infof("[CUPS] Cups: зашли в %d из %d комнат", joined, len(wss))
+	// The rooms that failed get a channel all the same and keep being
+	// retried. Dropping them left the peer's traffic in those rooms with
+	// nobody listening.
+	if joined > 0 {
+		close(proceed)
+		ok = true
+		t.setRoomList(t.roomIDs)
+		return nil
+	}
+	switch {
+	case t.isClient && allGone:
+		utils.Infof("[ERROR] Cups: все комнаты закрыты - пересоздайте комнаты на ноде (запуск без --url) и обновите строку в профиле")
+		return fmt.Errorf("no rooms joined: all rooms are gone")
+	case t.isClient:
+		utils.Infof("[ERROR] Cups: ни одна комната не отвечает - проверьте сеть")
+		return fmt.Errorf("no rooms joined")
+	case !allGone:
+		// New rooms because of a network hiccup would cost the phone its
+		// string for nothing. Fail, and let the restart try again.
+		utils.Infof("[ERROR] Cups: сохранённые комнаты не отвечают - новые не создаю, чтобы строка на телефоне осталась прежней")
+		return fmt.Errorf("saved rooms unreachable")
+	}
+	return errCreateRooms
+}
 
+// joinThenRun enters one listed room and starts its channel the moment it
+// is in, without waiting for the other rooms. A room that could not be
+// entered still gets its channel once Start succeeds (proceed closed), so
+// run() can retry the join; a failed Start closes abort instead.
+func (t *CupsonlineTransport) joinThenRun(ws *cupsWS, joinCtx context.Context, results chan<- roomJoin, proceed, abort <-chan struct{}) {
+	var session *http.Client
+	if t.sid != "" {
+		session = sessionFor(t.baseURL, t.sid)
+	}
+	a, err := joinRoom(joinCtx, t.baseURL, ws.roomUUID, session)
+	if err == nil {
+		ws.session = a.httpClient
+		ws.authPtr.Store(a)
+		results <- roomJoin{ws: ws}
+		go ws.run()
+		go ws.sendLoop()
+		return
+	}
+	if errors.Is(err, errRoomGone) {
+		ws.dead.Store(true)
+	}
+	results <- roomJoin{ws: ws, err: err}
+	select {
+	case <-proceed:
+		go ws.run()
+		go ws.sendLoop()
+	case <-abort:
+	}
+}
+
+// startCreated makes new rooms on an exit node without a room list and
+// prints the string for the client.
+func (t *CupsonlineTransport) startCreated() error {
 	auths, err := createRooms(t.ctx, t.baseURL, t.config.NumRooms, t.config.RoomCreatePause)
 	if err != nil {
-		return nil, fmt.Errorf("create rooms: %w", err)
+		return fmt.Errorf("create rooms: %w", err)
 	}
 	slots := make([]roomSlot, len(auths))
 	ids := make([]string, len(auths))
@@ -1858,7 +1934,61 @@ func (t *CupsonlineTransport) enterRooms() ([]roomSlot, error) {
 	fmt.Printf("===========================\n")
 	fmt.Printf("Save it and pass it back as --url to reuse these rooms after a restart.\n\n")
 	t.setRoomList(ids)
-	return slots, nil
+
+	wss := t.buildChannels(slots, t.ctx)
+	if t.striped {
+		if err := t.startStripe(); err != nil {
+			return err
+		}
+	}
+	for _, ws := range wss {
+		go ws.run()
+		go ws.sendLoop()
+	}
+	return nil
+}
+
+// buildChannels creates the channel for every slot in order, so a room
+// keeps the same index and lane whatever the others do.
+func (t *CupsonlineTransport) buildChannels(slots []roomSlot, ctx context.Context) []*cupsWS {
+	joinedAt := time.Now()
+	var tag []byte
+	if t.sid != "" {
+		tag = newSenderTag(t.isClient)
+	}
+	wss := make([]*cupsWS, len(slots))
+	for i, s := range slots {
+		ws := &cupsWS{
+			idx:         i,
+			roomUUID:    s.id,
+			baseURL:     t.baseURL,
+			joinedAt:    joinedAt,
+			goneDelay:   t.config.RoomGoneRetryMin,
+			onRoomState: t.reportRooms,
+			config:      t.config,
+			ctx:         ctx,
+			sendQueue:   make(chan []byte, t.config.SendQueueSize),
+			wake:        make(chan struct{}, 1),
+			window:      t.config.SendWindow,
+			framed:      t.striped,
+			sid:         t.sid,
+			tag:         tag,
+			packing:     t.packing,
+			stats:       &channelStats{idx: i, roomUUID: s.id},
+		}
+		// Command ids 1 and 2 are connect and subscribe.
+		ws.rpcID.Store(2)
+		if s.auth != nil {
+			ws.authPtr.Store(s.auth)
+			ws.session = s.auth.httpClient
+		}
+		// A room already known to be gone is only probed now and then.
+		ws.dead.Store(errors.Is(s.err, errRoomGone))
+		ws.onData = t.CallReceive
+		wss[i] = ws
+	}
+	t.wss = wss
+	return wss
 }
 
 // RoomList is the packed list of the rooms this transport keeps channels
@@ -1898,31 +2028,11 @@ func (t *CupsonlineTransport) packList(ids []string) string {
 	return transport.PackRooms(ids, t.striped)
 }
 
-// joinListed enters all the listed rooms at once rather than one by one: on
-// a phone each join is two round trips, and Start blocks the app until
-// they're done.
-func (t *CupsonlineTransport) joinListed() []roomSlot {
-	slots := make([]roomSlot, len(t.roomIDs))
-	var wg sync.WaitGroup
-	for i, id := range t.roomIDs {
-		slots[i].id = id
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			var session *http.Client
-			if t.sid != "" {
-				session = sessionFor(t.baseURL, t.sid)
-			}
-			slots[i].auth, slots[i].err = joinRoom(t.ctx, t.baseURL, id, session)
-		}()
+func (t *CupsonlineTransport) stopStripe() {
+	if st := t.stripe.Load(); st != nil {
+		_ = st.Stop()
+		t.stripe.Store(nil)
 	}
-	wg.Wait()
-	for _, s := range slots {
-		if s.err != nil && t.ctx.Err() == nil {
-			utils.Infof("[ERROR] Cups: не удалось зайти в комнату %s: %v", shortRoom(s.id), s.err)
-		}
-	}
-	return slots
 }
 
 // Stop can come at any time, even before Start is done, and more than once.

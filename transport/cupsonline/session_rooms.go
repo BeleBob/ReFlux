@@ -147,12 +147,17 @@ func ParseRoomList(list string) (RoomList, error) {
 	return RoomList{Rooms: len(l.ids), Until: l.until, Version: l.version}, nil
 }
 
+// roomHTTPTimeout bounds one room page or subscription-token request: a
+// room that does not answer in this time is retried later instead of
+// holding the start for long.
+const roomHTTPTimeout = 8 * time.Second
+
 // newHTTPSession is a fresh cookie session for the room pages.
 func newHTTPSession() *http.Client {
 	jar, _ := cookiejar.New(nil)
 	return &http.Client{
 		Jar:     jar,
-		Timeout: 30 * time.Second,
+		Timeout: roomHTTPTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("too many redirects")

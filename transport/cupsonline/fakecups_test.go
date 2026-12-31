@@ -44,7 +44,10 @@ type fakeCups struct {
 	// pack sends a ping and the push in one frame, one per line.
 	pack bool
 	// stall makes page loads hang until it's closed, like a dead network.
-	stall      chan struct{}
+	stall chan struct{}
+	// pageDelay makes a room's page answer only after the delay, like one
+	// room slow to respond while the others already work.
+	pageDelay  map[string]time.Duration
 	created    int
 	maxCursors int
 	// dropEvery > 0 swallows every dropEvery-th cursor update instead of
@@ -109,6 +112,7 @@ func newFakeCups(t *testing.T) *fakeCups {
 		pageHits:  map[string]int{},
 		failPages: map[string]int{},
 		owners:    map[string]string{},
+		pageDelay: map[string]time.Duration{},
 	}
 	// These tests drive the round-robin wire; stripe_test.go turns the
 	// stripe back on for its own.
@@ -140,8 +144,20 @@ func newUUID() string {
 }
 
 func (f *fakeCups) page(w http.ResponseWriter, r *http.Request) {
+	room := r.URL.Query().Get("room")
 	var stall chan struct{}
-	f.locked(func() { stall = f.stall })
+	var delay time.Duration
+	f.locked(func() {
+		stall = f.stall
+		delay = f.pageDelay[room]
+	})
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-r.Context().Done():
+			return
+		}
+	}
 	if stall != nil {
 		select {
 		case <-stall:
@@ -165,7 +181,6 @@ func (f *fakeCups) page(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, &http.Cookie{Name: "csrftoken", Value: "csrf-" + user, Path: "/"})
 
-	room := r.URL.Query().Get("room")
 	if room != "" {
 		f.pageHits[room]++
 	}
@@ -408,6 +423,11 @@ func (f *fakeCups) roomsCreated() (n int) {
 
 func (f *fakeCups) openConns() (n int) {
 	f.locked(func() { n = len(f.conns) })
+	return
+}
+
+func (f *fakeCups) subscribers(room string) (n int) {
+	f.locked(func() { n = len(f.subs[room]) })
 	return
 }
 
