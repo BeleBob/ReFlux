@@ -77,19 +77,18 @@ var (
 	TCPBufMax     = 64 * 1024 * 1024
 )
 
-// tcpMinRTO is the floor of the tunnel TCP's retransmission timeout. The
-// carriers deliver everything, but not always on time - a relay that holds
-// packets back for a second or three, a striped link waiting for its lanes to
-// come back - and a timeout that fires while the data is merely late costs the
-// connection its whole window: gVisor does not undo a spurious one, and after
-// two or three of them a connection crawls at a few packets per round trip.
-// Real losses (a queue drop) are repaired by SACK and tail loss probes long
-// before this. OPENFLUX_TCP_MIN_RTO_MS.
+// tcpMinRTO is the floor of the tunnel TCP's retransmission timeout. A lost
+// tail packet (the last segment of a small request, a weak LTE link with a
+// tiny window) has no duplicate ACKs to repair it, so it waits for this
+// floor: 3 s was a long stall on its own. 1 s cuts it while RACK/TLP stay
+// off (a late delivery is not loss) and repeated timeouts still back off
+// exponentially, so a slow link does not get a retransmit storm.
+// OPENFLUX_TCP_MIN_RTO_MS overrides it.
 var tcpMinRTO = func() time.Duration {
 	if n, err := strconv.Atoi(os.Getenv("OPENFLUX_TCP_MIN_RTO_MS")); err == nil && n > 0 {
 		return time.Duration(n) * time.Millisecond
 	}
-	return 3 * time.Second
+	return time.Second
 }()
 
 // TuneTCP sets the tunnel TCP's buffers, retransmission timeout floor and loss
