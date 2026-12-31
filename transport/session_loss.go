@@ -59,6 +59,22 @@ type lossState struct {
 	excluded   bool      // taken out of what data is sent on
 	excludedAt time.Time // when it was taken out; see lossyCooldown
 	cleanSince time.Time // while excluded: loss has stayed near clean since
+	sampledAt  time.Time // last time the reporters were read at this instant
+}
+
+// sampleLossLocked feeds the loss clocks of every started carrier, whether
+// or not the carrier is currently heard: the fast clock has to start on the
+// first severe sample. A carrier that went quiet or lost its lane is not in
+// heardLocked and would otherwise begin its lossyFastFor only when it is
+// heard again, seconds after the loss began.
+//
+// Caller holds s.mu.
+func (s *Session) sampleLossLocked(now time.Time) {
+	for _, name := range s.order {
+		if l := s.links[name]; l != nil && l.started && !l.dead {
+			s.lossyLocked(l, now)
+		}
+	}
 }
 
 // lossyLocked: the carrier carries too little of what is sent on it, and has
@@ -72,6 +88,10 @@ func (s *Session) lossyLocked(l *transportLink, now time.Time) bool {
 		return false
 	}
 	st := &l.lossy
+	if st.sampledAt.Equal(now) {
+		return st.excluded // already judged at this instant
+	}
+	st.sampledAt = now
 	loss, lossOK := r.DeliveryLoss()
 	uplink, uplinkOK := 0.0, false
 	if ur, ok := l.raw.(UplinkLossReporter); ok {
