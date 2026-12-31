@@ -35,6 +35,7 @@ type TransportStats struct {
 	Reconnects    uint64
 	QueueWaits    uint64
 	SendRetries   uint64
+	Dropped       uint64
 	Connected     bool
 	Uptime        time.Duration
 }

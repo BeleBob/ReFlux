@@ -429,7 +429,7 @@ func (t *TCPTunnel) Close() {
 func (t *TCPTunnel) printStats() {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
-	var lastRetrans, lastQueueWaits, lastSendRetries uint64
+	var lastRetrans, lastQueueWaits, lastSendRetries, lastDropped uint64
 
 	for {
 		select {
@@ -439,20 +439,20 @@ func (t *TCPTunnel) printStats() {
 			stats := t.gvisorStack.Stats()
 			carrier := t.transport.Stats()
 			retrans := stats.TCP.Retransmits.Value()
-			message := fmt.Sprintf("[STATS] uptime=%v mode=%s packets=%d connected=%d established=%d retrans=%d queue_waits=%d send_retries=%d",
+			message := fmt.Sprintf("[STATS] uptime=%v mode=%s packets=%d connected=%d established=%d retrans=%d queue_waits=%d send_retries=%d dropped=%d",
 				time.Since(t.startTime).Round(time.Second),
 				t.exitMode.String(),
 				t.packetCount.Load(),
 				stats.TCP.CurrentConnected.Value(),
 				stats.TCP.CurrentEstablished.Value(),
-				retrans, carrier.QueueWaits, carrier.SendRetries,
+				retrans, carrier.QueueWaits, carrier.SendRetries, carrier.Dropped,
 			)
-			if retrans > lastRetrans || carrier.QueueWaits > lastQueueWaits || carrier.SendRetries > lastSendRetries {
+			if retrans > lastRetrans || carrier.QueueWaits > lastQueueWaits || carrier.SendRetries > lastSendRetries || carrier.Dropped > lastDropped {
 				utils.Infof("%s", message)
 			} else {
 				utils.Debugf("%s", message)
 			}
-			lastRetrans, lastQueueWaits, lastSendRetries = retrans, carrier.QueueWaits, carrier.SendRetries
+			lastRetrans, lastQueueWaits, lastSendRetries, lastDropped = retrans, carrier.QueueWaits, carrier.SendRetries, carrier.Dropped
 			t.logBusiestFlow()
 		}
 	}

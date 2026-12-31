@@ -78,6 +78,7 @@ type CodecTransport struct {
 	userCb func([]byte)
 
 	sendErrors atomic.Uint64
+	dropped    atomic.Uint64
 	unknown    atomic.Uint64
 }
 
@@ -148,30 +149,34 @@ func (c *CodecTransport) Stop() error {
 	return c.Transport.Stop()
 }
 
-// Send copies the packet and queues it. A full queue drops it (TCP
-// retransmits, UDP loses the datagram).
+// Send copies the packet and queues it, waiting for room when the queue is
+// full instead of dropping it (TCP retransmits what is lost).
 func (c *CodecTransport) Send(data []byte) error {
 	if !c.running.Load() {
-		return fmt.Errorf("codec transport is not running")
+		return c.dropPacket(data, fmt.Errorf("codec transport is not running"))
 	}
 	if len(data) > 65535 {
-		return fmt.Errorf("packet too large for a frame: %d bytes", len(data))
+		return c.dropPacket(data, fmt.Errorf("packet too large for a frame: %d bytes", len(data)))
 	}
-	ok, urgent := c.pacing.admit(data)
+	urgent, ok := c.pacing.admitWait(data, c.stopCh)
 	if !ok {
-		utils.Debugf("[CODEC] Send: paced queue full, dropped %d bytes", len(data))
-		return fmt.Errorf("codec queue full")
+		return c.dropPacket(data, fmt.Errorf("codec transport stopped while waiting for paced queue"))
 	}
 	p := append([]byte(nil), data...)
 	queue := c.pacing.queueFor(p, urgent, c.queue)
 	select {
 	case queue <- p:
 		return nil
-	default:
+	case <-c.stopCh:
 		c.pacing.done(p)
-		utils.Debugf("[CODEC] Send: QUEUE FULL, dropped %d bytes", len(p))
-		return fmt.Errorf("codec queue full")
+		return c.dropPacket(data, fmt.Errorf("codec transport is stopped"))
 	}
+}
+
+func (c *CodecTransport) dropPacket(data []byte, err error) error {
+	n := c.dropped.Add(1)
+	utils.Infof("[CODEC] Send dropped %d bytes: %v (dropped=%d)", len(data), err, n)
+	return err
 }
 
 func (c *CodecTransport) Receive(callback func([]byte)) {
@@ -383,3 +388,9 @@ func (c *CodecTransport) write(frame []byte) {
 
 // SendErrors counts Transport.Send failures seen by the codec.
 func (c *CodecTransport) SendErrors() uint64 { return c.sendErrors.Load() }
+
+func (c *CodecTransport) Stats() TransportStats {
+	stats := c.Transport.Stats()
+	stats.Dropped += c.dropped.Load()
+	return stats
+}

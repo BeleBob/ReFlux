@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/p1neappleXpress/OpenFlux/transport/control"
 )
 
 // gatePacer is a carrier that may send one frame per value on gate (all of
@@ -76,14 +78,14 @@ func TestPacedLayersCloseABatchOnlyWhenTheCarrierCanSend(t *testing.T) {
 	}
 }
 
-// A paced queue holds about a second of bulk (QueueBytes) and refuses more
-// at once, so TCP slows down rather than wait in a queue that takes seconds
-// to drain. One flow may take only half of it, so a download cannot keep a
-// page opened meanwhile out; and small packets (handshakes,
-// acknowledgements, DNS) always get in: refused, a new connection waits
-// out retransmissions, seconds each.
+// A paced queue holds a second or so of bulk (QueueBytes). One flow may
+// take only its share (half the queue, at least 6 KiB), so a download cannot
+// keep a page opened meanwhile out; a packet that does not fit waits for
+// room instead of being dropped; and small packets (handshakes,
+// acknowledgements, DNS) always get in.
 func TestPacedQueueSharesItsRoomBetweenFlows(t *testing.T) {
-	inner := &gatePacer{gate: make(chan struct{}), limit: 4000}
+	const limit = 16 << 10
+	inner := &gatePacer{gate: make(chan struct{}), limit: limit}
 	b := NewBatchedTransport(inner)
 	b.Pace(inner)
 	if err := b.Start(); err != nil {
@@ -97,30 +99,138 @@ func TestPacedQueueSharesItsRoomBetweenFlows(t *testing.T) {
 		p[21] = port
 		return p
 	}
-	for _, c := range []struct {
-		flow byte
-		ok   bool
-		why  string
-	}{
-		{1, true, "first packet of a flow"},
-		{1, true, "a flow up to half the queue"},
-		{1, false, "a flow past half the queue"},
-		{2, true, "another flow while the queue has room"},
-		{2, true, "the other flow up to its half"},
-		{3, false, "a third flow when the queue is full"},
-	} {
-		if err := b.Send(bulk(c.flow)); (err == nil) != c.ok {
-			t.Fatalf("%s: Send error %v", c.why, err)
+	// One flow fills its 8 KiB share.
+	for i := 0; i < 8; i++ {
+		if err := b.Send(bulk(1)); err != nil {
+			t.Fatalf("flow up to its share: %v", err)
 		}
+	}
+	// The next packet of that flow waits for room instead of being dropped.
+	waiting := make(chan error, 1)
+	go func() { waiting <- b.Send(bulk(1)) }()
+	select {
+	case err := <-waiting:
+		t.Fatalf("a flow past its share returned %v instead of waiting", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	// Another flow gets in beside the waiting one.
+	if err := b.Send(bulk(2)); err != nil {
+		t.Fatalf("another flow while the queue has room: %v", err)
 	}
 	if err := b.Send(testIPv4(60, 6)); err != nil {
 		t.Fatalf("a small packet was refused: %v", err)
 	}
 
 	close(inner.gate)
+	select {
+	case err := <-waiting:
+		if err != nil {
+			t.Fatalf("waiting packet failed after room freed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiting packet was not queued after the queue drained")
+	}
 	eventually(t, "the queue drained", func() bool { return b.pacing.queuedBytes() == 0 })
-	if err := b.Send(bulk(1)); err != nil {
-		t.Fatalf("bulk refused once the queue drained: %v", err)
+	if got := b.Stats().Dropped; got != 0 {
+		t.Fatalf("dropped %d packets, want 0", got)
+	}
+}
+
+// A TLS flight of four full segments (about 4.8 KiB with their Session
+// envelopes) of one flow fits the per-flow share of a 6 KiB share without
+// waiting or dropping, even on a carrier whose whole queue is 8 KiB.
+func TestPacedQueueAcceptsTLSFlight(t *testing.T) {
+	inner := &gatePacer{gate: make(chan struct{}), limit: 8 << 10}
+	b := NewBatchedTransport(inner)
+	b.Pace(inner)
+	if err := b.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Stop()
+
+	var flight [][]byte
+	total := 0
+	for i, size := range []int{1172, 1172, 1172, 993} {
+		env := &control.Envelope{Kind: control.KindIPv4, Role: control.RoleClient, Data: &control.DataTail{Sequence: uint64(i)}}
+		raw, err := env.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkt := testIPv4(size, 6)
+		if len(pkt) >= 24 {
+			pkt[20], pkt[21], pkt[22], pkt[23] = 0x9c, 0x40, 0x01, 0xbb // 40000 -> 443
+		}
+		p := append(raw, pkt...)
+		flight = append(flight, p)
+		total += len(p)
+	}
+	sent := make(chan error, 1)
+	go func() {
+		for _, p := range flight {
+			if err := b.Send(p); err != nil {
+				sent <- err
+				return
+			}
+		}
+		sent <- nil
+	}()
+	select {
+	case err := <-sent:
+		if err != nil {
+			t.Fatalf("TLS flight was dropped: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("TLS flight waited for pacing room instead of fitting its flow share")
+	}
+	if got := b.Stats().Dropped; got != 0 {
+		t.Fatalf("TLS flight dropped %d packet(s)", got)
+	}
+	if got := b.Backlog(); got != int64(total) {
+		t.Fatalf("backlog = %d, want %d bytes of the flight", got, total)
+	}
+	close(inner.gate)
+}
+
+// If the transport stops while a paced Send waits for room, the Send fails
+// and is counted as a dropped packet.
+func TestPacedWaitStopsWithTransport(t *testing.T) {
+	inner := &gatePacer{gate: make(chan struct{}), limit: 8 << 10}
+	b := NewBatchedTransport(inner)
+	b.Pace(inner)
+	if err := b.Start(); err != nil {
+		t.Fatal(err)
+	}
+	bulk := func(chunk byte) []byte {
+		p := testIPv4(1000, 17)
+		p[21] = 1
+		p[29] = chunk
+		return p
+	}
+	for i := 0; i < 6; i++ { // 6 KiB fills the flow share
+		if err := b.Send(bulk(byte(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waiting := make(chan error, 1)
+	go func() { waiting <- b.Send(bulk(9)) }()
+	select {
+	case err := <-waiting:
+		t.Fatalf("send returned %v before room", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := b.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-waiting:
+		if err == nil {
+			t.Fatal("send succeeded after stop")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stop did not unblock the paced send")
+	}
+	if got := b.Stats().Dropped; got != 1 {
+		t.Fatalf("dropped = %d, want 1", got)
 	}
 }
 
