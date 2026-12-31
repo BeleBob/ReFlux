@@ -134,10 +134,12 @@ func New(typ, url string, params map[string]interface{}, o Options) (transport.T
 // so the carrier always runs as a striped group of lanes (participants of the
 // same conference). params:
 //
-//	"stripes"     "auto" (the default): start at telemostLanes and add lanes
-//	              while they stay saturated; or a fixed lane count
-//	"stripes_max" upper bound for auto (default telemostMaxLanes)
-//	"cookies"     Yandex cookie header, only needed to create a conference
+//	"stripes"      "auto" (the default): start at telemostLanes and add lanes
+//	               while they stay saturated; or a numeric lane count
+//	"stripes_auto" numeric "stripes" is the starting lane count and the
+//	               stripe still adds lanes under load up to "stripes_max"
+//	"stripes_max"  upper bound for auto growth (default telemostMaxLanes)
+//	"cookies"      Yandex cookie header, only needed to create a conference
 //
 // Both ends of a tunnel stripe, so the two must be this build or later.
 func newTelemost(url string, params map[string]interface{}, o Options) transport.Transport {
@@ -159,6 +161,9 @@ func newTelemost(url string, params map[string]interface{}, o Options) transport
 	}
 	if v, err := strconv.Atoi(st); err == nil && v >= 1 {
 		n, auto = v, false
+	}
+	if roleParam(params, "stripes_auto", false) {
+		auto = true
 	}
 	maxLanes := telemostLaneLimit(str("stripes_max"), n)
 	g := yandex.NewTelemostGroup(str("cookies"), url, n, o.IsExit, o.Base)

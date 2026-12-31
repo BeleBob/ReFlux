@@ -312,19 +312,23 @@ func classicParams(transportType, documentURL, maxToken, maxUid string) map[stri
 // on the wire even when the tunnel is idle, its own WebRTC peer connections
 // and publish clock, and the SFU pads every stream many times over. On a
 // phone that is heat and radio time with the screen off, so a phone client
-// defaults to one lane at start, at most three under load, and parks the
-// extra lanes after five minutes without data (they come back on the first
-// real traffic, 2-5 s). An explicit param in the profile always wins.
+// defaults to one lane at start, grows to at most three under load, and
+// parks the extra lanes after five minutes without data (they come back on
+// the first real traffic, 2-5 s). An explicit param in the profile always
+// wins.
 func phoneParams(typ string, params map[string]interface{}) map[string]interface{} {
 	if typ != "telemost" {
 		return params
 	}
-	out := make(map[string]interface{}, len(params)+3)
+	out := make(map[string]interface{}, len(params)+4)
 	for k, v := range params {
 		out[k] = v
 	}
 	if _, ok := out["stripes"]; !ok {
 		out["stripes"] = "1"
+		if _, ok := out["stripes_auto"]; !ok {
+			out["stripes_auto"] = "true"
+		}
 	}
 	if _, ok := out["stripes_max"]; !ok {
 		out["stripes_max"] = "3"

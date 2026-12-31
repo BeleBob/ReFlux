@@ -444,6 +444,13 @@ func (s *StripedTransport) LaneCount() int {
 	return len(lanes)
 }
 
+// LanePlan reports how the stripe is set to grow: its lanes now, the most
+// it may grow to (NewStripedTransportAuto), and whether it adds lanes under
+// load.
+func (s *StripedTransport) LanePlan() (lanes, max int, scale bool) {
+	return s.LaneCount(), s.maxLanes, s.scale
+}
+
 func (s *StripedTransport) snapshotLanes() ([]Transport, []time.Time) {
 	s.lanesMu.RLock()
 	defer s.lanesMu.RUnlock()
