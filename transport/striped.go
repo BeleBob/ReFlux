@@ -80,6 +80,7 @@ type StripedTransport struct {
 
 	stopOnce  sync.Once
 	done      chan struct{}
+	ackNow    chan struct{} // a hole just opened: ack it without waiting for the tick
 	ackEvery  time.Duration // 0: ackInterval
 	batchHint int           // see PreferredBatchBytes
 
@@ -98,6 +99,9 @@ type StripedTransport struct {
 	lossShareOK atomic.Bool
 	lossPrev    struct {
 		pieces, rtx uint64
+		// Per-lane cumulative counters (laneState.sentAll/lostAll) at the
+		// previous sample, so a clean lane is judged on its own loss.
+		laneSent, laneLost [maxStripeLanes]uint64
 	}
 }
 
@@ -157,6 +161,9 @@ const (
 	AckHeaderBytes = ackHeader
 	AckRunBytes    = 6
 )
+
+// IsAckFrame reports whether b is a stripe ack frame.
+func IsAckFrame(b []byte) bool { return len(b) >= ackHeader && b[0] == stripeAckMagic }
 
 // Piece flags: the first byte of every data payload.
 const (
@@ -343,7 +350,7 @@ func NewStripedTransportAuto(lanes []Transport, src LaneSource, maxLanes int, au
 		maxLanes = maxStripeLanes
 	}
 	s := &StripedTransport{lanes: lanes, readyAt: make([]time.Time, len(lanes)), src: src,
-		maxLanes: maxLanes, scale: autoscale, done: make(chan struct{})}
+		maxLanes: maxLanes, scale: autoscale, done: make(chan struct{}), ackNow: make(chan struct{}, 1)}
 	s.snd.init()
 	s.ro = newReorderBuffer(s.deliverPiece)
 	if src != nil {
@@ -628,10 +635,15 @@ func (s *StripedTransport) onLane(lane int, b []byte) {
 		if lane >= 0 && lane < maxStripeLanes {
 			s.laneRecv[lane].Add(1)
 		}
-		s.ro.push(binary.BigEndian.Uint32(b[1:5]), binary.BigEndian.Uint32(b[5:9]), b[stripeHeader:])
+		if s.ro.push(binary.BigEndian.Uint32(b[1:5]), binary.BigEndian.Uint32(b[5:9]), b[stripeHeader:]) {
+			select {
+			case s.ackNow <- struct{}{}:
+			default:
+			}
+		}
 		return
 	}
-	if len(b) >= ackHeader && b[0] == stripeAckMagic {
+	if IsAckFrame(b) {
 		s.ackRecv.Add(1)
 		s.takeLaneCounts(b)
 		if s.snd.onAck(b, time.Now()) {
@@ -660,26 +672,27 @@ func (s *StripedTransport) onLane(lane int, b []byte) {
 }
 
 // ackLoop sends the receiver's state to the sender: every ackInterval while
-// new pieces arrive, and at least every 4 intervals while a hole is open.
+// new pieces arrive, and every interval while a hole is open. A hole that
+// just opened is acked at once instead of waiting for the next tick.
 func (s *StripedTransport) ackLoop() {
 	t := time.NewTicker(s.ackPeriod())
 	defer t.Stop()
 	var lastGen uint64
-	var lastAt time.Time
 	for {
 		select {
 		case <-s.done:
 			return
-		case now := <-t.C:
-			gen, holes, ok := s.ro.ackState()
-			if !ok || (gen == lastGen && (!holes || now.Sub(lastAt) < 4*s.ackPeriod())) {
-				continue
-			}
-			lastGen, lastAt = gen, now
-			s.snd.setAck(s.withLaneCounts(s.ro.ackFrame()))
-			s.ackSent.Add(1)
-			s.wakePumps()
+		case <-t.C:
+		case <-s.ackNow:
 		}
+		gen, holes, ok := s.ro.ackState()
+		if !ok || (gen == lastGen && !holes) {
+			continue
+		}
+		lastGen = gen
+		s.snd.setAck(s.withLaneCounts(s.ro.ackFrame()))
+		s.ackSent.Add(1)
+		s.wakePumps()
 	}
 }
 
@@ -862,6 +875,11 @@ func (s *StripedTransport) statsLoop() {
 // smoothed over the last samples, and false until the stripe has carried
 // anything. A Session reads it to leave a carrier that is reachable but
 // delivers badly (session_loss.go).
+//
+// A striped carrier reports the loss of its best working lane: the stripe
+// skips a dead or very lossy lane and sends over the ones that deliver, so
+// one bad lane (Telemost's lane0 at 88% while lane1 is clean) must not mark
+// the whole carrier lossy.
 func (s *StripedTransport) DeliveryLoss() (float64, bool) {
 	if !s.lossShareOK.Load() {
 		return 0, false
@@ -888,14 +906,46 @@ func (s *StripedTransport) UplinkLoss() (float64, bool) {
 func (s *StripedTransport) noteDeliveryLoss(ss senderStats) {
 	s.lossMu.Lock()
 	defer s.lossMu.Unlock()
+	prev, judged := s.DeliveryLoss()
+	// Per-lane deltas: a lane is judged only when it was actually given
+	// pieces, and the carrier's loss is that of its best such lane. A dead
+	// lane or a lane the stripe is avoiding does not speak for the carrier.
+	best, haveLane := 1.0, false
+	var totalSent uint64
+	for i := 0; i < maxStripeLanes; i++ {
+		if ss.laneSent[i] < s.lossPrev.laneSent[i] || ss.laneLost[i] < s.lossPrev.laneLost[i] {
+			// Counters went back (a restarted stripe): resync, no sample.
+			s.lossPrev.laneSent[i], s.lossPrev.laneLost[i] = ss.laneSent[i], ss.laneLost[i]
+			continue
+		}
+		sent := ss.laneSent[i] - s.lossPrev.laneSent[i]
+		lost := ss.laneLost[i] - s.lossPrev.laneLost[i]
+		s.lossPrev.laneSent[i], s.lossPrev.laneLost[i] = ss.laneSent[i], ss.laneLost[i]
+		if sent < 2 {
+			continue // nothing worth judging on this lane
+		}
+		loss := float64(lost) / float64(sent)
+		if !haveLane || loss < best {
+			best, haveLane = loss, true
+		}
+		totalSent += sent
+	}
 	prevPieces, prevRtx := s.lossPrev.pieces, s.lossPrev.rtx
 	s.lossPrev.pieces, s.lossPrev.rtx = ss.pieces, ss.rtx
+	if haveLane {
+		sample := best
+		if judged {
+			weight := math.Min(float64(totalSent)/50, 1) * 0.5
+			sample = (1-weight)*prev + weight*sample
+		}
+		s.storeDeliveryLoss(sample)
+		return
+	}
 	if ss.pieces < prevPieces || ss.rtx < prevRtx {
 		return // a stopped stripe freezes its counters: wait for the next one
 	}
 	sent := float64(ss.pieces - prevPieces)
 	resend := float64(ss.rtx - prevRtx)
-	prev, judged := s.DeliveryLoss()
 	if sent < 2 {
 		if judged {
 			s.storeDeliveryLoss(prev * lossForget)
@@ -908,6 +958,20 @@ func (s *StripedTransport) noteDeliveryLoss(ss senderStats) {
 		sample = (1-weight)*prev + weight*sample
 	}
 	s.storeDeliveryLoss(sample)
+}
+
+// resetDeliveryLoss forgets the accumulated loss figure from now on, so a
+// lane replaced or woken by SwapLane does not inherit the old lane's
+// retransmissions (and the carrier does not have to wait out a recovery
+// window for loss that belonged to the dead lane).
+func (s *StripedTransport) resetDeliveryLoss() {
+	ss := s.snd.snapshot()
+	s.lossMu.Lock()
+	s.lossPrev.pieces, s.lossPrev.rtx = ss.pieces, ss.rtx
+	s.lossPrev.laneSent, s.lossPrev.laneLost = ss.laneSent, ss.laneLost
+	s.lossShare.Store(0)
+	s.lossShareOK.Store(false)
+	s.lossMu.Unlock()
 }
 
 // lossForget is the share left of DeliveryLoss after a stats sample that
@@ -1724,6 +1788,7 @@ type senderStats struct {
 	inflight, queueBytes                              int
 	queueDelay, srtt, rto                             time.Duration
 	laneLoss, laneLossAvg, laneRate                   [maxStripeLanes]float64
+	laneSent, laneLost                                [maxStripeLanes]uint64
 	laneDead                                          [maxStripeLanes]bool
 	laneWin                                           [maxStripeLanes]float64
 	laneFlight                                        [maxStripeLanes]int
@@ -1737,6 +1802,7 @@ func (q *sender) snapshot() senderStats {
 		inflight: int(q.seq + 1 - q.low), queueBytes: q.queueBytes, srtt: q.srtt, rto: q.rto()}
 	for i := range q.lane {
 		st.laneLoss[i], st.laneRate[i], st.laneDead[i] = q.lane[i].loss, q.lane[i].rate, q.lane[i].dead(time.Now())
+		st.laneSent[i], st.laneLost[i] = q.lane[i].sentAll, q.lane[i].lostAll
 		st.laneWin[i], st.laneFlight[i], st.laneRTT[i] = q.lane[i].win, int(q.laneTx[i]-q.laneAck[i]), q.lane[i].lrtt
 	}
 	if len(q.urgentQ) > 0 {
@@ -1800,10 +1866,16 @@ func newReorderBuffer(deliver func([]byte, bool)) *reorderBuffer {
 
 func seqBefore(a, b uint32) bool { return int32(a-b) < 0 }
 
-// push files piece seq; low is the sender's lowest unacknowledged seq.
-func (r *reorderBuffer) push(seq, low uint32, data []byte) {
+// push files piece seq; low is the sender's lowest unacknowledged seq. It
+// reports whether a new hole just opened (there was none before), so the
+// ack loop can report it at once.
+func (r *reorderBuffer) push(seq, low uint32, data []byte) (opened bool) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	hadHoles := r.count > 0
+	defer func() {
+		opened = !hadHoles && r.count > 0
+		r.mu.Unlock()
+	}()
 	now := time.Now()
 	if !r.started {
 		r.started = true
@@ -1865,6 +1937,7 @@ func (r *reorderBuffer) push(seq, low uint32, data []byte) {
 		r.hi = seq
 	}
 	r.drainLocked()
+	return
 }
 
 func (r *reorderBuffer) resyncLocked(seq, low uint32) {

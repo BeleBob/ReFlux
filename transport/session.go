@@ -789,6 +789,7 @@ func (s *Session) keepaliveLoop() {
 		}
 		s.mu.Lock()
 		now := s.now()
+		s.sampleLossLocked(now)
 		ping, timeout := s.pacingLocked(now)
 		if !s.exit && s.ready && s.peerKeepalive && s.peerSilentLocked() {
 			s.resetLocked()
@@ -1406,6 +1407,8 @@ func notifyUsage(link *transportLink) {
 // session) still gets every connected carrier, by priority.
 // Caller holds s.mu.
 func (s *Session) liveLinksLocked() []*transportLink {
+	now := s.now()
+	s.sampleLossLocked(now)
 	out := make([]*transportLink, 0, len(s.links))
 	for _, name := range s.order {
 		if l := s.links[name]; s.heardLocked(l) {
@@ -1413,7 +1416,7 @@ func (s *Session) liveLinksLocked() []*transportLink {
 		}
 	}
 	if len(out) > 0 {
-		return s.answeringLocked(out, s.now())
+		return s.answeringLocked(out, now)
 	}
 	answered := make([]*transportLink, 0, len(s.links))
 	never := make([]*transportLink, 0, len(s.links))
@@ -1435,7 +1438,7 @@ func (s *Session) liveLinksLocked() []*transportLink {
 	if len(out) == 0 {
 		return out
 	}
-	return s.answeringLocked(out, s.now())
+	return s.answeringLocked(out, now)
 }
 
 func (s *Session) SendControl(subtype control.Subtype, payload []byte) error {
