@@ -140,14 +140,14 @@ func (ms *messageCapServer) snapshot() ([]messageCapConn, int) {
 func TestConnectionRotatesBeforeTheServerMessageCap(t *testing.T) {
 	withAllowance(t, 1000, 1000)
 	withWriteInterval(t, 0)
-	withMessageLimits(t, 8, 11)
+	withMessageLimits(t, 5, 11)
 	oldAfter, oldRetire := rotateAfter, retireAfter
 	t.Cleanup(func() { rotateAfter, retireAfter = oldAfter, oldRetire })
 	rotateAfter = 1 << 30 // only the message count rotates here
 	retireAfter = 50 * time.Millisecond
 
 	const relayed = 12
-	ms := newMessageCapServer(t, relayed, 150*time.Millisecond)
+	ms := newMessageCapServer(t, relayed, 50*time.Millisecond)
 	defer ms.Close()
 	defer func(u string) { editAPIURL = u }(editAPIURL)
 	editAPIURL = ms.URL + "/api/v4/r7/edit"
@@ -307,5 +307,35 @@ func TestDataCursorsArePaced(t *testing.T) {
 		if gap := conns[0].times[i].Sub(conns[0].times[i-1]); gap < 60*time.Millisecond {
 			t.Errorf("cursors %d and %d went out %v apart, want about %v", i, i+1, gap, 80*time.Millisecond)
 		}
+	}
+}
+
+// The shipped mail.ru limits: 5 messages a second (the server's own
+// allowance), rotation after 5 events so the successor is in place while
+// the old connection still has room under the 11-event cap, and 11 events
+// before a connection holds data, under the 12 the server relays.
+func TestDefaultMessageAndRateLimits(t *testing.T) {
+	if sendRate != 5.0 {
+		t.Errorf("sendRate = %v, want 5 messages/s", sendRate)
+	}
+	if sendBurst > 50.0 {
+		t.Errorf("sendBurst = %v, want under the server's burst of about 50", sendBurst)
+	}
+	if writeInterval != 200*time.Millisecond {
+		t.Errorf("writeInterval = %v, want 200ms (5/s)", writeInterval)
+	}
+	if rotateAfterMsgs != 5 {
+		t.Errorf("rotateAfterMsgs = %d, want 5", rotateAfterMsgs)
+	}
+	if connMaxMsgs != 11 {
+		t.Errorf("connMaxMsgs = %d, want 11 under the server's 12", connMaxMsgs)
+	}
+	if rotateAfterMsgs >= connMaxMsgs {
+		t.Errorf("rotateAfterMsgs = %d does not leave room under connMaxMsgs = %d", rotateAfterMsgs, connMaxMsgs)
+	}
+	lim := currentLimits()
+	if lim.rate != 5.0 || lim.writeInterval != 200*time.Millisecond ||
+		lim.rotateAfterMsgs != 5 || lim.connMaxMsgs != 11 {
+		t.Errorf("currentLimits = %+v", lim)
 	}
 }

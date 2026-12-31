@@ -101,10 +101,12 @@ func docPriority(docs []Doc, i int) int {
 // speed and comes only while the pool keeps poolReserve free documents
 // for dead ones' replacements and new clients. A client with cups.online
 // rooms (cups.go) runs over the rooms; its documents only stand by and
-// bring the app new rooms, so docsWithCups of them do.
+// bring the app new rooms, so docsWithCups of them do. Three beside the
+// rooms share the mail.ru trickle of a weak LTE link further, while the
+// pool keeps poolReserve free.
 const (
 	docsWanted   = 3
-	docsWithCups = 2
+	docsWithCups = 3
 	poolReserve  = 2
 )
 
