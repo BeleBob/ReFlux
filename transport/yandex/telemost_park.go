@@ -3,6 +3,7 @@ package yandex
 import (
 	"os"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/p1neappleXpress/OpenFlux/utils"
@@ -74,8 +75,16 @@ const (
 )
 
 // parkTickEvery is how often watchIdlePark samples the lanes' counters and
-// judges the idle park; tests shorten it.
-var parkTickEvery = 5 * time.Second
+// judges the idle park, in nanoseconds; 0 means 5 s. It is atomic because a
+// test shortens it while an earlier group's watcher may still be starting.
+var parkTickEvery atomic.Int64
+
+func parkTickInterval() time.Duration {
+	if d := time.Duration(parkTickEvery.Load()); d > 0 {
+		return d
+	}
+	return 5 * time.Second
+}
 
 // NotifyUsage implements transport.UsageNotifier: the tunnel above carried
 // real IPv4 data (a Session packet, not a keepalive). Remember when, and wake
@@ -106,7 +115,7 @@ func parkDecision(now, last time.Time, after time.Duration) bool {
 // (NotifyUsage), which a slow link may carry below any rate worth setting.
 // One lane keeps the tunnel usable while the rest are out of the room.
 func (g *TelemostGroup) watchIdlePark() {
-	tickEvery := parkTickEvery
+	tickEvery := parkTickInterval()
 	tick := time.NewTicker(tickEvery)
 	defer tick.Stop()
 	var prev uint64

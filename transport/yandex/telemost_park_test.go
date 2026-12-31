@@ -151,9 +151,8 @@ func TestParkBusyRateWakesSmallDownloads(t *testing.T) {
 // idle tunnel leaves them parked. A small flow keeps them awake; after it
 // stops the park waits idleParkAfter again.
 func TestTelemostParkWakesOnUseNotOnIdle(t *testing.T) {
-	oldTick := parkTickEvery
-	parkTickEvery = 10 * time.Millisecond
-	t.Cleanup(func() { parkTickEvery = oldTick })
+	parkTickEvery.Store(int64(10 * time.Millisecond))
+	t.Cleanup(func() { parkTickEvery.Store(0) })
 
 	f := newFakeTelemost(t)
 	g := NewTelemostGroup("", "https://telemost.yandex.ru/j/1", 2, true, transport.DefaultConfig())
