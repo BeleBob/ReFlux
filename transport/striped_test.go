@@ -359,6 +359,7 @@ func TestSenderAckedResendsLeaveTheLaneWindow(t *testing.T) {
 	q.init()
 	now := time.Now()
 	q.lane[0].start(now)
+	q.lane[0].rampUntil = time.Time{} // past the probe: this is about the lane window
 	q.lane[0].winOn = true
 	q.lane[0].tokens = 1000
 	q.minRTT = time.Second

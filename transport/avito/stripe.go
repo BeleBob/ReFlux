@@ -25,9 +25,10 @@ const stripePieceBytes = 32 << 10
 // take a second or so when the rooms are busy, so a lane counts as dead only
 // after seconds of silence.
 var stripeOptions = transport.StripeOptions{
-	PieceBytes: stripePieceBytes,
-	DeadAfter:  5 * time.Second,
-	NoDups:     true,
+	PieceBytes:  stripePieceBytes,
+	DeadAfter:   5 * time.Second,
+	NoDups:      true,
+	NoRampProbe: true, // a room answers one op at a time; it needs no SFU ramp probe
 	// An op takes ~0.4-1.5 s to be acked and the ack of the stripe comes back
 	// on another room; with the default 500 ms to 2 s timeout nearly every
 	// piece was sent twice (16 pairs: 898 resends for 901 pieces).

@@ -124,6 +124,10 @@ func TestStripedDeliveryLossSeesALossyCarrier(t *testing.T) {
 			aLanes, bLanes = append(aLanes, a), append(bLanes, b)
 		}
 		A, B := NewStripedTransport(aLanes), NewStripedTransport(bLanes)
+		// The measurement, not the lane pacing: send every piece at once so
+		// the loss shows up in the counters within the short drive below.
+		A.SetOptions(StripeOptions{NoPacing: true})
+		B.SetOptions(StripeOptions{NoPacing: true})
 		B.Receive(func([]byte) {})
 		if err := A.Start(); err != nil {
 			t.Fatal(err)
