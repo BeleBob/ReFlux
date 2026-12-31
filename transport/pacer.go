@@ -165,10 +165,26 @@ func (p *pacing) tryAdmit(pkt []byte) (urgent, ok bool, wait <-chan struct{}) {
 // admitWait is admit for Send: it waits until the paced queue has room
 // instead of dropping the packet, and gives up only when stop closes.
 func (p *pacing) admitWait(pkt []byte, stop <-chan struct{}) (urgent, ok bool) {
+	return p.admitWaitCheck(pkt, stop, nil)
+}
+
+// admitWaitCheck is admitWait with an abort condition for a carrier that has
+// taken nothing for long enough: a full paced queue on a stuck carrier must
+// not hold Send either. abort runs about every 20 ms while waiting.
+func (p *pacing) admitWaitCheck(pkt []byte, stop <-chan struct{}, abort func() bool) (urgent, ok bool) {
 	if p.pacer == nil {
 		return false, true
 	}
+	var tickC <-chan time.Time
+	if abort != nil {
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		tickC = tick.C
+	}
 	for {
+		if abort != nil && abort() {
+			return false, false
+		}
 		var wait <-chan struct{}
 		urgent, ok, wait = p.tryAdmit(pkt)
 		if ok {
@@ -178,6 +194,7 @@ func (p *pacing) admitWait(pkt []byte, stop <-chan struct{}) (urgent, ok bool) {
 		case <-stop:
 			return false, false
 		case <-wait:
+		case <-tickC:
 		}
 	}
 }
