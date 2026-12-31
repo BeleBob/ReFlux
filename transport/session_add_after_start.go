@@ -3,6 +3,7 @@ package transport
 import (
 	"fmt"
 
+	"github.com/p1neappleXpress/OpenFlux/transport/control"
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
 
@@ -47,17 +48,31 @@ func (s *Session) AddTransportPostStart(name string, raw Transport, secret, cont
 
 	// batched.Start starts raw through the encryption layer and the demux.
 	if err := link.batched.Start(); err != nil {
+		link.stop()
 		return fmt.Errorf("session: transport %q start: %w", name, err)
 	}
-	link.started = true
 	// Same receive path as the bootstrap transports: everything that
 	// arrives on this link goes through Session.receive.
 	link.batched.Receive(func(p []byte) { s.receive(link, p) })
 
 	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		link.stop()
+		return fmt.Errorf("session: stopped")
+	}
+	link.started = true
 	s.links[name] = link
 	s.order = insertByPriority(s.order, name, priority, s.links)
+	ready := s.ready
 	s.mu.Unlock()
+
+	// A carrier added to an established session is probed at once, like one
+	// that comes up after a retry: the pong marks it heard, so routing moves
+	// traffic to the new document without waiting for the keepalive tick.
+	if ready {
+		go func() { _ = s.sendControlVia(link, control.SubtypeLinkPing, nil) }()
+	}
 
 	utils.Debugf("[SESSION] transport %q added post-start (priority=%d)", name, priority)
 	return nil

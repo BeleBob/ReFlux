@@ -3,11 +3,19 @@ package mobile
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
+	"sync"
 
+	"github.com/p1neappleXpress/OpenFlux/share"
 	"github.com/p1neappleXpress/OpenFlux/transport"
+	"github.com/p1neappleXpress/OpenFlux/transport/control"
 	"github.com/p1neappleXpress/OpenFlux/transport/manager"
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
+
+// buildCarrier builds one raw carrier; tests replace it to exercise hot-swap
+// without network carriers.
+var buildCarrier = newRawTransport
 
 // sessionSpec is one transport of a Session profile, as the app sends it.
 // Names must match the exit's (the CLI names --transports entries after
@@ -141,7 +149,7 @@ func buildSessionWith(specsJSON, secret string, exit bool, opt sessionOptions) (
 		types[spec.Name] = spec.Type
 		config := config
 		config.Network = spec.Network
-		raw, err := newRawTransport(spec.Type, spec.URL, spec.Params, config, exit)
+		raw, err := buildCarrier(spec.Type, spec.URL, spec.Params, config, exit)
 		if err != nil {
 			return nil, nil, fmt.Errorf("%s: %w", spec.Name, err)
 		}
@@ -203,6 +211,269 @@ func buildSessionWith(specsJSON, secret string, exit bool, opt sessionOptions) (
 	setAuthProxy(proxy)
 	attachSessionCaptcha(m, keys, proxy)
 	setClientSession(m, types)
+	setConfigProfile(&configProfile{
+		specsJSON: specsJSON, specs: specs, secret: secret, context: context,
+		alternates: alternates, classic: opt.classic, codec: opt.codec, strict: opt.strict,
+		m: m, sess: sess, types: types, keys: keys, proxy: proxy,
+	})
 	appendLog("[ANDROID] Session: шифрование AES-256-GCM, согласование с нодой")
 	return demux, sess, nil
+}
+
+// configOfferResult is what ApplyConfigOffer returns as JSON. Status is:
+//   - "applied": the live Session took the offer; specs/secret/link/version
+//     are the profile the app should save;
+//   - "restart": the offer needs a full restart (key, KDF context or mode
+//     changed, or no live Session); specs/secret/link/version are the new
+//     profile for the app to start;
+//   - "none": no offer was pending;
+//   - "error": the offer could not be parsed or applied.
+type configOfferResult struct {
+	Status  string `json:"status"`
+	Reason  string `json:"reason,omitempty"`
+	Specs   string `json:"specs,omitempty"`
+	Secret  string `json:"secret,omitempty"`
+	Link    string `json:"link,omitempty"`
+	Version int64  `json:"version,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+func (r configOfferResult) json() string {
+	b, _ := json.Marshal(r)
+	return string(b)
+}
+
+var configOfferApply sync.Mutex
+
+// ApplyConfigOffer applies the exit's ConfigOffer to the running Session.
+// offerJSON is the JSON PendingConfigOffer returned, or a reflux:// /
+// openflux:// link; empty takes the pending offer. When only carrier
+// documents changed (their URLs, params or priorities), the affected carriers
+// are rebuilt and hot-swapped through the Session and the Manager while the
+// other carriers keep carrying traffic; the new profile is stored in the core
+// and returned in the result for the app to save. A changed key, KDF context
+// or mode, or a Session that is not connected, answers status "restart" with
+// the new profile so the app does the old full restart.
+func ApplyConfigOffer(offerJSON string) string {
+	configOfferApply.Lock()
+	defer configOfferApply.Unlock()
+
+	raw := strings.TrimSpace(offerJSON)
+	if raw == "" {
+		raw = PendingConfigOffer()
+	}
+	if raw == "" {
+		return configOfferResult{Status: "none"}.json()
+	}
+	o := control.ConfigOffer{Link: raw}
+	if strings.HasPrefix(raw, "{") {
+		var err error
+		o, err = control.DecodeConfigOffer([]byte(raw))
+		if err != nil {
+			return configOfferResult{Status: "error", Error: err.Error()}.json()
+		}
+	}
+	link := o.Link
+	if strings.HasPrefix(link, "reflux://") {
+		link = "openflux://" + strings.TrimPrefix(link, "reflux://")
+	}
+	cfg, err := share.Decode(link)
+	if err != nil {
+		return configOfferResult{Status: "error", Error: err.Error()}.json()
+	}
+	newSpecsJSON := sessionSpecsOf(cfg)
+	newSpecs, offerCtx, alternates, err := parseSessionSpecs(newSpecsJSON)
+	if err != nil {
+		return configOfferResult{Status: "error", Error: err.Error()}.json()
+	}
+	restart := func(reason string) string {
+		return configOfferResult{
+			Status: "restart", Reason: reason, Specs: newSpecsJSON,
+			Secret: cfg.Secret, Link: o.Link, Version: o.Version,
+		}.json()
+	}
+
+	p := currentConfigProfile()
+	if p == nil || p.m == nil || p.sess == nil || !p.m.IsConnected() {
+		return restart("not_connected")
+	}
+	if cfg.Mode != "" {
+		return restart("mode_changed")
+	}
+	if cfg.Secret != p.secret {
+		return restart("key_changed")
+	}
+	if offerCtx != p.context {
+		return restart("context_changed")
+	}
+	curCodec := p.codec
+	if curCodec == "" {
+		curCodec = transport.CodecBatched
+	}
+	offerCodec := cfg.Codec
+	if offerCodec == "" {
+		offerCodec = transport.CodecBatched
+	}
+	// A classic profile (classicTransport) gets classic links (Negotiate
+	// false); a Session profile gets Session links (Negotiate true). A
+	// different mode or framing needs the old full restart.
+	if offerCodec != curCodec || p.classic == cfg.Negotiate {
+		return restart("mode_changed")
+	}
+
+	if err := applyConfigSpecs(p, newSpecs, newSpecsJSON, alternates); err != nil {
+		return configOfferResult{
+			Status: "error", Error: err.Error(), Specs: newSpecsJSON,
+			Secret: cfg.Secret, Link: o.Link, Version: o.Version,
+		}.json()
+	}
+	return configOfferResult{
+		Status: "applied", Specs: newSpecsJSON, Secret: cfg.Secret,
+		Link: o.Link, Version: o.Version,
+	}.json()
+}
+
+// specEqual compares two carriers of a profile.
+func specEqual(a, b sessionSpec) bool {
+	if a.Name != b.Name || a.Type != b.Type || a.URL != b.URL ||
+		a.Priority != b.Priority || a.Network != b.Network {
+		return false
+	}
+	ja, _ := json.Marshal(a.Params)
+	jb, _ := json.Marshal(b.Params)
+	return string(ja) == string(jb)
+}
+
+// cookieKeyFor is the cookie store key of a carrier, as buildSessionWith
+// names it for Manager.UseCookieStore.
+func cookieKeyFor(s sessionSpec) string {
+	if s.Type == "script" {
+		name, _ := s.Params["name"].(string)
+		return "script:" + name + " " + s.URL
+	}
+	return s.Type + " " + s.URL
+}
+
+// applyConfigSpecs rebuilds the changed or new carriers first, then swaps
+// them into the Session and Manager, removes carriers no longer offered, and
+// saves the profile in memory. Carriers whose spec did not change keep
+// running untouched.
+func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, alternates []string) error {
+	old := make(map[string]sessionSpec, len(p.specs))
+	for _, s := range p.specs {
+		old[s.Name] = s
+	}
+	next := make(map[string]sessionSpec, len(specs))
+	for _, s := range specs {
+		if _, dup := next[s.Name]; dup {
+			return fmt.Errorf("transport %q repeated in the offer", s.Name)
+		}
+		next[s.Name] = s
+	}
+
+	type carrierBuild struct {
+		spec     sessionSpec
+		raw      transport.Transport
+		provider bool
+		replace  bool
+	}
+	var todo []carrierBuild
+	for _, s := range specs {
+		prev, ok := old[s.Name]
+		if ok && specEqual(prev, s) {
+			continue
+		}
+		config := transport.DefaultConfig()
+		config.Network = s.Network
+		raw, err := buildCarrier(s.Type, s.URL, s.Params, config, false)
+		if err != nil {
+			for _, b := range todo {
+				_ = b.raw.Stop()
+			}
+			return fmt.Errorf("%s: %w", s.Name, err)
+		}
+		_, hasProvider := raw.(manager.CookieProvider)
+		todo = append(todo, carrierBuild{spec: s, raw: raw, provider: hasProvider, replace: ok})
+	}
+
+	for _, b := range todo {
+		s := b.spec
+		if b.replace {
+			if err := p.m.ReloadWithEntry(s.Name, s.Type, s.URL, s.Priority, func() (transport.Transport, error) {
+				return b.raw, nil
+			}); err != nil {
+				_ = b.raw.Stop()
+				return fmt.Errorf("%s: %w", s.Name, err)
+			}
+			continue
+		}
+		if err := p.sess.AddTransportPostStart(s.Name, b.raw, p.secret, p.context, s.Priority); err != nil {
+			_ = b.raw.Stop()
+			return fmt.Errorf("%s: %w", s.Name, err)
+		}
+		provider, _ := b.raw.(manager.CookieProvider)
+		if err := p.m.Add(s.Name, s.Type, b.raw, s.Priority, provider); err != nil {
+			_ = p.sess.RemoveTransport(s.Name)
+			return fmt.Errorf("%s: %w", s.Name, err)
+		}
+		if s.Type != "direct" && s.Type != "oneme" {
+			p.m.SetURL(s.Name, s.URL)
+		}
+	}
+
+	for _, s := range p.specs {
+		if _, keep := next[s.Name]; keep {
+			continue
+		}
+		if err := p.m.Remove(s.Name); err != nil {
+			_ = p.sess.RemoveTransport(s.Name)
+		}
+	}
+
+	changed := make(map[string]bool, len(todo))
+	for _, b := range todo {
+		changed[b.spec.Name] = b.provider
+	}
+	newTypes := make(map[string]string, len(specs))
+	newKeys := make(map[string]string, len(p.keys))
+	for _, s := range specs {
+		newTypes[s.Name] = s.Type
+		if prov, isChanged := changed[s.Name]; isChanged {
+			if prov {
+				newKeys[s.Name] = cookieKeyFor(s)
+			}
+			continue
+		}
+		if key, ok := p.keys[s.Name]; ok {
+			newKeys[s.Name] = key
+		}
+	}
+
+	captcha.mu.Lock()
+	store := captcha.store
+	for k := range p.keys {
+		delete(p.keys, k)
+	}
+	for k, v := range newKeys {
+		p.keys[k] = v
+	}
+	captcha.mu.Unlock()
+	if store != nil {
+		for _, s := range specs {
+			if key, ok := newKeys[s.Name]; ok {
+				if err := p.m.UseCookieStore(store, s.Name, key); err != nil {
+					appendLog(fmt.Sprintf("[CONFIG] %s: сохранённые cookies не применились: %v", s.Name, err))
+				}
+			}
+		}
+	}
+
+	p.specs = specs
+	p.specsJSON = specsJSON
+	p.alternates = alternates
+	p.types = newTypes
+	setSessionRoute(p.sess, newTypes)
+	setClientSession(p.m, newTypes)
+	appendLog(fmt.Sprintf("[CONFIG] профиль обновлён на живом канале: %d транспорт(ов)", len(specs)))
+	return nil
 }
