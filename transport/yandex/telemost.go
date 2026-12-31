@@ -361,8 +361,13 @@ func (t *TelemostTransport) Stop() error {
 // telemostAPI is the conference API; a test points it at a fake.
 var telemostAPI = "https://cloud-api.yandex.ru/telemost_front/v2/telemost"
 
+// telemostHTTPTimeout bounds the join request. Carriers start in parallel
+// (#179), so this is only the worst-case delay for this carrier; a test
+// shortens it.
+var telemostHTTPTimeout = 5 * time.Second
+
 func (t *TelemostTransport) getConnectionInfo() error {
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{Timeout: telemostHTTPTimeout}
 	var apiURL, method string
 	if t.conferenceURL != "" {
 		encodedURL := url.QueryEscape(t.conferenceURL)

@@ -213,6 +213,48 @@ func TestExitAnswersOnAWorkingCarrierWhenTheDataOneIsLossy(t *testing.T) {
 	}
 }
 
+// downLossyCarrier reports loss but is not connected on this side, so the
+// carrier is neither heard nor a stand-in: liveLinksLocked still has to feed
+// its loss clocks.
+type downLossyCarrier struct{ *lossyCarrier }
+
+func (d *downLossyCarrier) IsConnected() bool { return false }
+
+// The fast clock starts on the first severe sample even when the carrier is
+// not heard at that moment (it went quiet or lost its lane): it must not
+// wait for the carrier to be heard again before counting the 4 s.
+func TestSessionLossClockStartsBeforeTheCarrierIsHeard(t *testing.T) {
+	s := lossTestSession()
+	t0 := time.Unix(2000, 0)
+	now := t0
+	s.clock = func() time.Time { return now }
+	fake := &lossyCarrier{}
+	l := &transportLink{name: "telemost", raw: &downLossyCarrier{fake}, started: true}
+	s.links = map[string]*transportLink{"telemost": l}
+	s.order = []string{"telemost"}
+	fake.setLoss(0.8, true)
+
+	if got := s.liveLinksLocked(); len(got) != 0 {
+		t.Fatalf("a carrier that is not connected came back from liveLinks: %v", len(got))
+	}
+	if l.lossy.fastSince.IsZero() {
+		t.Fatal("the fast loss clock did not start on the first sample of a carrier that is not heard")
+	}
+	if !l.lossy.fastSince.Equal(t0) {
+		t.Fatalf("fastSince = %v, want the first sample time %v", l.lossy.fastSince, t0)
+	}
+	now = t0.Add(lossyFastFor - time.Millisecond)
+	s.liveLinksLocked()
+	if l.lossy.excluded {
+		t.Fatal("the carrier was excluded before lossyFastFor")
+	}
+	now = t0.Add(lossyFastFor)
+	s.liveLinksLocked()
+	if !l.lossy.excluded {
+		t.Fatal("80% loss for lossyFastFor did not exclude the carrier while it was not heard")
+	}
+}
+
 // lossTestSession returns a bare Session with the production loss windows.
 func lossTestSession() *Session {
 	return &Session{
