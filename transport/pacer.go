@@ -193,6 +193,11 @@ func (p *pacing) nextPacket(queue <-chan []byte, stop <-chan struct{}) ([]byte, 
 	default:
 	}
 	select {
+	case pkt := <-p.urgent:
+		return pkt, false, true
+	default:
+	}
+	select {
 	case <-stop:
 		return nil, false, false
 	case pkt := <-p.small:

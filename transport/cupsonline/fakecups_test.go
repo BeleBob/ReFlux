@@ -455,7 +455,20 @@ type peer struct {
 	got chan []byte
 }
 
+// relaxCodel keeps the fake-room tests from dropping raw stripe frames: they
+// send without TCP above them and expect every frame, while the production
+// 500 ms CoDel deliberately drops a queue that stands that long under -race.
+func relaxCodel(t *testing.T) {
+	t.Helper()
+	oldTarget, oldInterval := stripeOptions.CodelTarget, stripeOptions.CodelInterval
+	stripeOptions.CodelTarget, stripeOptions.CodelInterval = time.Minute, time.Hour
+	t.Cleanup(func() {
+		stripeOptions.CodelTarget, stripeOptions.CodelInterval = oldTarget, oldInterval
+	})
+}
+
 func startPeer(t *testing.T, url string, isClient bool, cfg CupsonlineConfig) (*peer, error) {
+	relaxCodel(t)
 	tr := NewCupsonlineTransport(url, transport.DefaultConfig(), isClient)
 	tr.config = cfg
 	p := &peer{CupsonlineTransport: tr, got: make(chan []byte, 4096)}
