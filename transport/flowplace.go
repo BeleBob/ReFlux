@@ -26,6 +26,15 @@ const maxPinnedFlows = 4096
 // does not pace, where the queue is counted in packets, not bytes.
 const backlogPacketBytes = 1500
 
+// spilloverBacklog is how many bytes may wait on the top-priority carriers
+// before new flows may also use the next priority. It is a full paced
+// queue: 16 KiB on cups.online, which at the 4-5 KB/s it carries over a
+// weak LTE link takes 3-4 s; a new flow behind that queue waits seconds for
+// its first site while mail.ru documents stand idle. Once the top queue
+// drains below this, new flows go back to the top alone; flows already
+// placed stay where they are until they pause (flowletGap).
+const spilloverBacklog = 16 << 10
+
 // flowPlacement keeps each flow on the carrier it was placed on (pick). The
 // zero value is ready.
 type flowPlacement struct {
@@ -39,10 +48,11 @@ type flowPin struct {
 }
 
 // pick returns the carrier for packet p among top, the live carriers of the
-// highest priority. A flow keeps its carrier while it sends, so its packets
-// stay in order. A new flow, one back from a pause of flowletGap, or one
-// whose carrier left the group goes to the least loaded carrier: the fewest
-// bytes waiting to be sent, each active flow counting flowWeight.
+// highest priority, plus the next priority when the top group is backed up
+// or lossy (topLinks). A flow keeps its carrier while it sends, so its
+// packets stay in order. A new flow, one back from a pause of flowletGap, or
+// one whose carrier left the group goes to the least loaded carrier: the
+// fewest bytes waiting to be sent, each active flow counting flowWeight.
 //
 // Flows used to be placed by a hash of their addresses, so two downloads
 // could share one carrier while another stood idle. Since 2026-10-14 a
@@ -51,12 +61,10 @@ func (fp *flowPlacement) pick(top []*transportLink, p []byte, now time.Time) *tr
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
 	if fp.flows == nil {
-		// One carrier so far: there is no order to keep. Once there were
-		// several, flows are pinned even while one is left, so the ones
-		// that moved to it stay when the others return.
-		if len(top) == 1 {
-			return top[0]
-		}
+		// Flows are pinned even while one carrier carries them all: when
+		// the next priority joins the top group (topLinks spillover), the
+		// flows already here must stay on this carrier, and only new flows
+		// go to the added ones.
 		fp.flows = make(map[flowKeyBytes]flowPin)
 	}
 	key := extractFlowKeyBytes(p)
