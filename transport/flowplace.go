@@ -26,13 +26,14 @@ const maxPinnedFlows = 4096
 // does not pace, where the queue is counted in packets, not bytes.
 const backlogPacketBytes = 1500
 
-// spilloverBacklog is how many bytes may wait on the top-priority carriers
-// before new flows may also use the next priority. It is a full paced
-// queue: 16 KiB on cups.online, which at the 4-5 KB/s it carries over a
-// weak LTE link takes 3-4 s; a new flow behind that queue waits seconds for
-// its first site while mail.ru documents stand idle. Once the top queue
-// drains below this, new flows go back to the top alone; flows already
-// placed stay where they are until they pause (flowletGap).
+// spilloverBacklog is how many bytes may wait on a top-priority carrier
+// that does not pace before new flows may also use the next priority. A
+// paced carrier uses a flow's share of its own queue instead (half of
+// QueueBytes: 4 KiB on cups.online's 8 KiB queue, 12 KiB on a mail.ru
+// document's 24 KiB; see spillLimit), so the threshold follows the queue the
+// carrier really has. Once the top queue drains below it, new flows go back
+// to the top alone; flows already placed stay where they are until they
+// pause (flowletGap).
 const spilloverBacklog = 16 << 10
 
 // flowPlacement keeps each flow on the carrier it was placed on (pick). The
@@ -121,4 +122,14 @@ func (b *BatchedTransport) Backlog() int64 {
 		return b.pacing.queuedBytes()
 	}
 	return int64(len(b.queue)) * backlogPacketBytes
+}
+
+// spillLimit is how many bytes may wait on l before new flows spill to the
+// next priority: a flow's share (half) of the paced queue, or
+// spilloverBacklog over a carrier that does not pace.
+func (l *transportLink) spillLimit() int64 {
+	if n := l.batched.pacing.limit; n > 0 {
+		return n / 2
+	}
+	return spilloverBacklog
 }

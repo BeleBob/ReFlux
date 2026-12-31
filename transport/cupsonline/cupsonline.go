@@ -86,8 +86,9 @@ type CupsonlineConfig struct {
 	// drops the rest without a word.
 	RPCInterval time.Duration
 	// AckInterval is how often the receiver acks while data flows (0:
-	// ackInterval, 250 ms). Every ack is a call on one of its rooms, out of
-	// both the room's RPCInterval and the address's message budget.
+	// ackInterval, 110 ms). An ack rides in a data call when there is one;
+	// a pure ack is a call of its own and only goes on spare budget
+	// (budget.go), out of both the room's RPCInterval and that budget.
 	AckInterval time.Duration
 	// StreamResyncAfter gives up a packet whose rest has not come for this
 	// long: a message of the sender's batch was lost, and the stream would
@@ -140,10 +141,10 @@ type CupsonlineConfig struct {
 // half did and at 14.8 four in ten, each still answered "ok".
 const rpcInterval = 140 * time.Millisecond
 
-// ackInterval is how often a receiver acks while data flows. Every ack is a
-// call on one of the receiver's rooms, out of the room's RPCInterval and the
-// address's message budget (budget.go), which its own data also draws from.
-const ackInterval = 250 * time.Millisecond
+// ackInterval is how often a receiver acks while data flows. An ack rides in
+// a data call when there is one; a pure ack is a call of its own and only
+// goes when the address's message budget (budget.go) has a spare token.
+const ackInterval = 110 * time.Millisecond
 
 func DefaultCupsonlineConfig() CupsonlineConfig {
 	return CupsonlineConfig{
@@ -1082,6 +1083,8 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 	buf := make([]byte, 0, limit)
 	idle := time.NewTimer(time.Hour)
 	defer idle.Stop()
+	hasData := false
+	frames, nbytes := 0, 0
 	add := func(p []byte) bool {
 		if len(buf)+2+len(p) > limit {
 			return false
@@ -1089,9 +1092,28 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 		binary.BigEndian.PutUint16(hdr[:], uint16(len(p)))
 		buf = append(buf, hdr[:]...)
 		buf = append(buf, p...)
-		w.stats.packetsSent.Add(1)
-		w.stats.bytesSent.Add(uint64(len(p)))
+		if !transport.IsAckFrame(p) {
+			hasData = true
+		}
+		frames++
+		nbytes += len(p)
 		return true
+	}
+	fill := func() {
+		if next != nil && add(next) {
+			next = nil
+		}
+		for next == nil {
+			pieces := src(1)
+			if len(pieces) == 0 {
+				break
+			}
+			for _, p := range pieces {
+				if next != nil || !add(p) {
+					next = p
+				}
+			}
+		}
 	}
 	for w.ctx.Err() == nil {
 		if !w.connected.Load() {
@@ -1129,26 +1151,12 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 				return
 			}
 		}
-		// Taken before pulling, so what waits for the budget waits in the
-		// stripe's queue, and the message that leaves is as full as it gets.
-		if !msgBudget.take(w.ctx, w.config.MsgRate, w.config.MsgBurst) {
-			return
-		}
+		// Pull before the budget check: an ack with no data to ride on
+		// must not block for (or take) a token that data needs.
 		buf = buf[:0]
-		if next != nil && add(next) {
-			next = nil
-		}
-		for next == nil {
-			pieces := src(1)
-			if len(pieces) == 0 {
-				break
-			}
-			for _, p := range pieces {
-				if next != nil || !add(p) {
-					next = p
-				}
-			}
-		}
+		hasData = false
+		frames, nbytes = 0, 0
+		fill()
 		if len(buf) == 0 {
 			if next != nil {
 				// Bigger than a message: the stripe never cuts one so big.
@@ -1166,6 +1174,19 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 			idle.Stop()
 			continue
 		}
+		if hasData {
+			if !msgBudget.take(w.ctx, w.config.MsgRate, w.config.MsgBurst) {
+				return
+			}
+			// A call that waited for the budget still takes whatever
+			// arrived meanwhile into the room left in it.
+			fill()
+		} else if msgBudget.reserve(w.config.MsgRate, w.config.MsgBurst) > 0 {
+			// A pure ack (no data to ride on): cumulative, so skip it when
+			// the budget has no spare token now instead of taking one from
+			// data. The next ack carries the newer state.
+			continue
+		}
 		w.lastSend = time.Now()
 		id := w.nextID()
 		w.dataIDs.Store(id, struct{}{})
@@ -1177,6 +1198,8 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 			utils.Debugf("[CUPS] lane send (%s): %v", w.roomUUID, err)
 			continue
 		}
+		w.stats.packetsSent.Add(uint64(frames))
+		w.stats.bytesSent.Add(uint64(nbytes))
 		w.stats.batchesSent.Add(1)
 	}
 }
@@ -1730,8 +1753,8 @@ type roomSlot struct {
 	err  error     // why an earlier join failed
 }
 
-// roomJoinDeadline bounds how long Start waits for the listed rooms to be
-// entered. A room that answers later is picked up by run() on its own.
+// roomJoinDeadline bounds how long Start waits for the first listed room to
+// be entered. The remaining rooms join in the background.
 const roomJoinDeadline = 6 * time.Second
 
 // roomJoin is one room's first join outcome, reported to Start.
@@ -1772,11 +1795,12 @@ func (t *CupsonlineTransport) markStarted() {
 	go t.statsLoop()
 }
 
-// startListed enters the rooms from --url. Each room starts its own channel
-// as soon as its join succeeds instead of waiting for all the others; Start
-// waits for them only up to roomJoinDeadline and leaves the late ones to
-// run(). An exit whose saved rooms are all gone reports errCreateRooms so
-// Start makes new ones.
+// startListed enters the rooms from --url. Start returns as soon as the
+// first room is in (as upstream did); the other rooms keep joining in the
+// background and each starts its own channel as soon as it joins, so a slow
+// room no longer holds the handshake. Start waits for a first room only up
+// to roomJoinDeadline; an exit whose saved rooms are all gone reports
+// errCreateRooms so Start makes new ones.
 func (t *CupsonlineTransport) startListed() error {
 	slots := make([]roomSlot, len(t.roomIDs))
 	for i, id := range t.roomIDs {
@@ -1787,8 +1811,8 @@ func (t *CupsonlineTransport) startListed() error {
 	abort := make(chan struct{})
 	ok := false
 	defer func() {
-		cancelJoin()
 		if !ok {
+			cancelJoin()
 			cancelAttempt()
 			close(abort)
 			t.stopStripe()
@@ -1809,7 +1833,7 @@ func (t *CupsonlineTransport) startListed() error {
 
 	deadline := time.NewTimer(roomJoinDeadline)
 	defer deadline.Stop()
-	pending := len(wss)
+	outstanding := len(wss)
 	joined := 0
 	allGone := true
 	record := func(r roomJoin) {
@@ -1825,47 +1849,71 @@ func (t *CupsonlineTransport) startListed() error {
 			utils.Infof("[ERROR] Cups: не удалось зайти в комнату %s: %v", shortRoom(r.ws.roomUUID), r.err)
 		}
 	}
-	for pending > 0 {
+	// succeeded returns Start now that a room is in. The rooms whose joins
+	// are still in flight are left to finish in the background; cancelJoin
+	// runs once they have all reported, so their first join is not cut off.
+	succeeded := func(ws *cupsWS) error {
+		if outstanding > 0 {
+			go func(n int) {
+				for i := 0; i < n; i++ {
+					r := <-results
+					if r.err != nil && joinCtx.Err() == nil {
+						utils.Infof("[ERROR] Cups: не удалось зайти в комнату %s: %v", shortRoom(r.ws.roomUUID), r.err)
+					}
+				}
+				cancelJoin()
+			}(outstanding)
+		} else {
+			cancelJoin()
+		}
+		utils.Infof("[CUPS] Cups: зашли в комнату %s из %d, старт", shortRoom(ws.roomUUID), len(wss))
+		close(proceed)
+		ok = true
+		t.setRoomList(t.roomIDs)
+		return nil
+	}
+
+	for outstanding > 0 {
 		select {
 		case r := <-results:
-			pending--
+			outstanding--
 			record(r)
+			if r.err == nil {
+				return succeeded(r.ws)
+			}
 		case <-t.ctx.Done():
 			return errStopped
 		case <-deadline.C:
 			// Take any join that finished just at the deadline before
 			// giving up on the rest.
 		drain:
-			for pending > 0 {
+			for outstanding > 0 {
 				select {
 				case r := <-results:
-					pending--
+					outstanding--
 					record(r)
+					if r.err == nil {
+						return succeeded(r.ws)
+					}
 				default:
 					break drain
 				}
 			}
-			// The rooms still joining are left to run(); Start does not
-			// hold the app for their remaining HTTP timeout.
-			if pending > 0 {
+			// The rooms still joining are left to join in the background;
+			// Start does not hold the app for their remaining HTTP timeout.
+			if outstanding > 0 {
 				allGone = false
 			}
-			pending = 0
+			outstanding = 0
 		}
 	}
 	if t.ctx.Err() != nil {
 		return errStopped
 	}
-	utils.Infof("[CUPS] Cups: зашли в %d из %d комнат", joined, len(wss))
+	utils.Infof("[ERROR] Cups: ни одна из %d комнат не вошла", len(wss))
 	// The rooms that failed get a channel all the same and keep being
 	// retried. Dropping them left the peer's traffic in those rooms with
 	// nobody listening.
-	if joined > 0 {
-		close(proceed)
-		ok = true
-		t.setRoomList(t.roomIDs)
-		return nil
-	}
 	switch {
 	case t.isClient && allGone:
 		utils.Infof("[ERROR] Cups: все комнаты закрыты - пересоздайте комнаты на ноде (запуск без --url) и обновите строку в профиле")
