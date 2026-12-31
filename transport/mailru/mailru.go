@@ -50,9 +50,11 @@ const mailruMaxFrame = 3060
 // (since 2026-10-14: 20 a second were denied after 70 messages, 8 after
 // 133, 6 after 293; 5 a second were not in two minutes). It counts
 // messages, not bytes, and each connection on its own. A connection keeps
-// under it with room to spare; variables for tests.
+// to the five a second the server itself allows; its burst stays below the
+// server's, and rotation after rotateAfterMsgs events starts every
+// connection on a fresh allowance. Variables for tests.
 var (
-	sendRate  = 4.0
+	sendRate  = 5.0
 	sendBurst = 32.0
 )
 
@@ -121,8 +123,10 @@ var socketIOEvent = []byte("42")
 var (
 	rotateAfter int64 = 640 << 10
 	// rotateAfterMsgs is how many Socket.IO events a connection may write
-	// before it opens its successor (0: only the byte quota rotates).
-	rotateAfterMsgs int64 = 8
+	// before it opens its successor (0: only the byte quota rotates). Five
+	// leaves the successor time to be let in while the old connection still
+	// has events under connMaxMsgs to spend.
+	rotateAfterMsgs int64 = 5
 	// connMaxMsgs caps the Socket.IO events written on one connection: past
 	// it the writer holds data until a rotation has swapped in a fresh
 	// connection instead of sending the message the server drops with the
@@ -131,8 +135,9 @@ var (
 	// writeInterval is the minimum gap between data cursors written on the
 	// carrier. A fresh connection starts with a full message allowance, so
 	// without a pause a burst would spend a whole connection's message budget
-	// before its successor could take over; 200 ms (5/s) is the rate the
-	// document server itself allows, so it does not cap throughput.
+	// before its successor could take over; 200 ms matches sendRate (5/s),
+	// the rate the document server itself allows, so it does not cap
+	// throughput while keeping a connection from bursting.
 	writeInterval = 200 * time.Millisecond
 	// rotateRetry is how long a connection waits to try again after its
 	// successor failed to come up.

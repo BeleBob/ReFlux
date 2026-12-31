@@ -571,9 +571,18 @@ func TestBackupsBesideRooms(t *testing.T) {
 	if names := carrierNames(c.Docs()); strings.Join(names, ",") != "mailru,cupsonline,mailru-2" {
 		t.Errorf("carriers %v", names)
 	}
-	// A pool with plenty to spare: still no third document beside rooms.
+	// A pool with plenty to spare gives a third document beside rooms,
+	// but never a fourth.
+	changes, _, err = s.checkDocs(time.Now())
+	if err != nil || len(changes) != 1 || !changes[0].Backup || changes[0].Doc.URL != docC {
+		t.Fatalf("third document beside rooms: %+v %v", changes, err)
+	}
+	c, _ = s.Get("phone")
+	if names := carrierNames(c.Docs()); strings.Join(names, ",") != "mailru,cupsonline,mailru-2,mailru-3" {
+		t.Errorf("carriers %v", names)
+	}
 	if changes, _, _ := s.checkDocs(time.Now()); len(changes) != 0 {
-		t.Errorf("a third document beside rooms: %+v", changes)
+		t.Errorf("a fourth document beside rooms: %+v", changes)
 	}
 }
 
