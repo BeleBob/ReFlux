@@ -3,6 +3,7 @@ package yandex
 import (
 	"os"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/p1neappleXpress/OpenFlux/utils"
@@ -69,9 +70,34 @@ const (
 	// parkBusyRate is above the idle bound and the keepalive hum so idle
 	// chatter does not wake the lanes, and low enough that a small download
 	// wakes them at once (it was 64 KB/s, which a phone's trickle rarely
-	// reached).
+	// reached). Real IPv4 data wakes them below it too, via NotifyUsage.
 	parkBusyRate = 20 << 10
 )
+
+// parkTickEvery is how often watchIdlePark samples the lanes' counters and
+// judges the idle park, in nanoseconds; 0 means 5 s. It is atomic because a
+// test shortens it while an earlier group's watcher may still be starting.
+var parkTickEvery atomic.Int64
+
+func parkTickInterval() time.Duration {
+	if d := time.Duration(parkTickEvery.Load()); d > 0 {
+		return d
+	}
+	return 5 * time.Second
+}
+
+// NotifyUsage implements transport.UsageNotifier: the tunnel above carried
+// real IPv4 data (a Session packet, not a keepalive). Remember when, and wake
+// parked lanes at once instead of waiting for a rate a slow link never
+// reaches; while data keeps coming the park waits idleParkAfter after the
+// last packet.
+func (g *TelemostGroup) NotifyUsage() {
+	g.parkUsedAt.Store(time.Now().UnixNano())
+	select {
+	case g.parkUsed <- struct{}{}:
+	default:
+	}
+}
 
 // parkDecision reports whether the extra lanes should be parked now: the
 // tunnel has carried nothing worth counting for after. No activity recorded
@@ -84,18 +110,32 @@ func parkDecision(now, last time.Time, after time.Duration) bool {
 }
 
 // watchIdlePark parks every lane but the first once the tunnel has been idle
-// for idleParkAfter and wakes them when real traffic returns. One lane keeps
-// the tunnel usable while the rest are out of the room.
+// for idleParkAfter and wakes them when real traffic returns: on the rate
+// threshold, or at once when the Session above reports IPv4 data
+// (NotifyUsage), which a slow link may carry below any rate worth setting.
+// One lane keeps the tunnel usable while the rest are out of the room.
 func (g *TelemostGroup) watchIdlePark() {
-	tick := time.NewTicker(5 * time.Second)
+	tickEvery := parkTickInterval()
+	tick := time.NewTicker(tickEvery)
 	defer tick.Stop()
 	var prev uint64
 	lastBusy := time.Now()
+	lastUsed := g.parkUsedAt.Load()
 	parked := false
+	var parkedSet map[*TelemostTransport]bool
 	for {
 		select {
 		case <-g.done:
 			return
+		case <-g.parkUsed:
+			lastUsed, lastBusy = g.parkUsedAt.Load(), time.Now()
+			if !parked {
+				continue
+			}
+			woken := g.wakeParkedSet(parkedSet)
+			parked, parkedSet = false, nil
+			utils.Infof("[Telemost] data again: waking %d lanes", woken)
+			continue
 		case <-tick.C:
 		}
 		// The transport parameter reaches the group after the goroutine
@@ -126,36 +166,56 @@ func (g *TelemostGroup) watchIdlePark() {
 		if total >= prev {
 			delta = total - prev
 		}
-		rate := float64(delta) / 5 // bytes a second over the tick
+		rate := float64(delta) / tickEvery.Seconds()
 		utils.Debugf("[Telemost] park tick: %d lanes, rate %.0f B/s, parked=%v", len(lanes), rate, parked)
 		prev = total
 		now := time.Now()
+		used := g.parkUsedAt.Load()
+		usedNow := used != lastUsed
+		if usedNow {
+			lastUsed = used
+			lastBusy = now
+		}
 		if rate >= parkBusyRate {
 			lastBusy = now
 		}
 		switch {
-		case parked && rate >= parkBusyRate:
-			utils.Infof("[Telemost] data again (%.0f KB/s): waking %d lanes", rate/1024, len(lanes)-1)
-			parked = false
-			for i, l := range lanes {
-				if i == 0 || l.IsRunning() {
-					continue
-				}
-				g.wakeLane(i, l)
-			}
-		case !parked && rate < parkIdleRate && parkDecision(now, lastBusy, after):
+		case parked && (usedNow || rate >= parkBusyRate):
+			woken := g.wakeParkedSet(parkedSet)
+			parked, parkedSet = false, nil
+			utils.Infof("[Telemost] data again (%.0f KB/s): waking %d lanes", rate/1024, woken)
+		case !parked && !usedNow && rate < parkIdleRate && parkDecision(now, lastBusy, after):
 			utils.Infof("[Telemost] idle for %s: parking %d of %d lanes", after, len(lanes)-1, len(lanes))
 			parked = true
+			parkedSet = map[*TelemostTransport]bool{}
 			for i, l := range lanes {
 				if i == 0 || !l.IsRunning() {
 					continue
 				}
+				parkedSet[l] = true
 				go l.Stop()
 			}
 		default:
 			continue
 		}
 	}
+}
+
+// wakeParkedSet wakes every extra lane the park stopped: any stopped lane but
+// the first, and one still being stopped (tracked in parked).
+func (g *TelemostGroup) wakeParkedSet(parked map[*TelemostTransport]bool) int {
+	g.mu.Lock()
+	lanes := append([]*TelemostTransport(nil), g.lanes...)
+	g.mu.Unlock()
+	woken := 0
+	for i, l := range lanes {
+		if i == 0 || (l.IsRunning() && !parked[l]) {
+			continue
+		}
+		g.wakeLane(i, l)
+		woken++
+	}
+	return woken
 }
 
 // wakeLane puts a fresh participant into lane idx in place of old, which the
