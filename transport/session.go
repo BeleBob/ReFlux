@@ -88,6 +88,9 @@ type Session struct {
 	// peerHeard: the last time anything came from the peer on any carrier
 	// (PeerHeard). Not cleared when a carrier is marked stalled.
 	peerHeard time.Time
+	// usageAll: the whole session was announced as in use (UsageNotifier) at
+	// its first IPv4 packet, not only the carrier that packet went through.
+	usageAll bool
 	// otherSession: the last time a client got a frame from its exit for
 	// a session it is not in (challenge mismatch).
 	otherSession time.Time
@@ -926,6 +929,7 @@ func (s *Session) resetLocked() {
 	s.sequence, s.highest, s.window = 0, 0, replayWindow{}
 	s.peerKeepalive = false
 	s.keepaliveProbes = 0
+	s.usageAll = false
 	s.candidate = nil
 	if _, err := rand.Read(s.local[:]); err != nil {
 		utils.Debugf("[SESSION] new challenge: %v", err)
@@ -1374,6 +1378,9 @@ func (s *Session) Send(p []byte) error {
 		return err
 	}
 	notifyUsage(chosen)
+	if n == 1 {
+		s.noteFirstDataUsage()
+	}
 	return nil
 }
 
@@ -1382,6 +1389,35 @@ func (s *Session) Send(p []byte) error {
 func notifyUsage(link *transportLink) {
 	if u, ok := link.raw.(UsageNotifier); ok {
 		u.NotifyUsage()
+	}
+}
+
+// notifyUsageAll tells every carrier that the session is in use. A session
+// starts with carriers other than a parked one (a weak LTE link), and the
+// first IPv4 packet may go through another transport: the parked lanes must
+// still wake at session start and on the first packet, not wait for the
+// traffic to reach them or for a rate threshold they may never cross.
+func (s *Session) notifyUsageAll() {
+	s.mu.Lock()
+	links := make([]*transportLink, 0, len(s.links))
+	for _, l := range s.links {
+		links = append(links, l)
+	}
+	s.mu.Unlock()
+	for _, l := range links {
+		notifyUsage(l)
+	}
+}
+
+// noteFirstDataUsage announces the session to every carrier once its first
+// IPv4 packet is carried, whichever carrier carries it.
+func (s *Session) noteFirstDataUsage() {
+	s.mu.Lock()
+	first := !s.usageAll
+	s.usageAll = true
+	s.mu.Unlock()
+	if first {
+		s.notifyUsageAll()
 	}
 }
 
@@ -1555,6 +1591,9 @@ func (s *Session) sendClassic(link *transportLink, p []byte) error {
 		return err
 	}
 	notifyUsage(link)
+	if n == 1 {
+		s.noteFirstDataUsage()
+	}
 	return nil
 }
 
@@ -1598,7 +1637,10 @@ func (s *Session) receiveClassic(link *transportLink, p []byte) {
 	s.mu.Unlock()
 	notifyUsage(link)
 	n := s.cntClassicRecv.Add(1)
-	if n == 1 || n%500 == 0 {
+	if n == 1 {
+		s.noteFirstDataUsage()
+		utils.Debugf("[SESSION] classic recv #%d from %q size=%d", n, link.name, len(p))
+	} else if n%500 == 0 {
 		utils.Debugf("[SESSION] classic recv #%d from %q size=%d", n, link.name, len(p))
 	}
 	if cb != nil {
@@ -1717,6 +1759,7 @@ func (s *Session) receiveHello(link *transportLink, env *control.Envelope) {
 		}
 		s.ready = true
 	}
+	becameReady := !wasReady && s.ready
 	link.lastHeard = s.now()
 	s.peerHeard = link.lastHeard
 	var names []string
@@ -1731,6 +1774,11 @@ func (s *Session) receiveHello(link *transportLink, env *control.Envelope) {
 	s.mu.Unlock()
 
 	s.cntHelloAccept.Add(1)
+	if becameReady {
+		// A session that just came up wakes carriers with idle-parked lanes
+		// even if its first data goes through another transport.
+		s.notifyUsageAll()
+	}
 	if echo && !wasReady && !s.exit && (s.classicSeen || !s.classicSince.IsZero()) {
 		utils.Infof("[SESSION] the exit answered the Session handshake on %q: switching from classic to the Session", link.name)
 	}
@@ -1892,13 +1940,17 @@ func (s *Session) receiveIPv4(link *transportLink, p []byte, env *control.Envelo
 	cb := s.dataCallback
 	s.mu.Unlock()
 	notifyUsage(link)
-	if woke {
-		go s.pingQuiet(s.keepaliveInterval)
-	}
 	n := s.cntDataRecv.Add(1)
-	if n == 1 || n%100 == 0 {
+	if n == 1 {
+		s.noteFirstDataUsage()
 		utils.Debugf("[SESSION] recv IPv4 #%d seq=%d from %q size=%d proto=%d",
 			n, env.Data.Sequence, link.name, len(payload), payload[9])
+	} else if n%100 == 0 {
+		utils.Debugf("[SESSION] recv IPv4 #%d seq=%d from %q size=%d proto=%d",
+			n, env.Data.Sequence, link.name, len(payload), payload[9])
+	}
+	if woke {
+		go s.pingQuiet(s.keepaliveInterval)
 	}
 	if cb != nil {
 		cb(append([]byte(nil), payload...))
