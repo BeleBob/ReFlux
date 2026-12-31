@@ -1203,17 +1203,18 @@ func topLinks(links []*transportLink) []*transportLink {
 }
 
 // spillTop reports whether the top priority group is too busy or too lossy
-// to take new flows alone (spilloverBacklog). Caller holds s.mu.
+// to take new flows alone (spillLimit). Caller holds s.mu.
 func spillTop(top []*transportLink) bool {
-	var queued int64
+	var queued, limit int64
 	lossy := true
 	for _, l := range top {
 		queued += l.batched.Backlog()
+		limit += l.spillLimit()
 		if !l.lossy.excluded {
 			lossy = false
 		}
 	}
-	return queued >= spilloverBacklog || lossy
+	return queued >= limit || lossy
 }
 
 // LiveTransports names the carriers that currently reach the peer, highest
