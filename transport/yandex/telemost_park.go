@@ -66,9 +66,11 @@ const (
 	// 2026-12-06, an idle 6-lane tunnel moves ~7.4 KB/s of pings and acks,
 	// and a 4 KB/s bound never parked at all.
 	parkIdleRate = 16 << 10
-	// parkBusyRate is well above that hum so a download wakes the lanes
-	// without the idle chatter doing it.
-	parkBusyRate = 64 << 10
+	// parkBusyRate is above the idle bound and the keepalive hum so idle
+	// chatter does not wake the lanes, and low enough that a small download
+	// wakes them at once (it was 64 KB/s, which a phone's trickle rarely
+	// reached).
+	parkBusyRate = 20 << 10
 )
 
 // parkDecision reports whether the extra lanes should be parked now: the
@@ -162,10 +164,13 @@ func (g *TelemostGroup) watchIdlePark() {
 func (g *TelemostGroup) wakeLane(idx int, old *TelemostTransport) {
 	go func() {
 		for attempt := 1; attempt <= 5; attempt++ {
-			select {
-			case <-time.After(reconnectBackoff(attempt)):
-			case <-g.done:
-				return
+			if attempt > 1 {
+				// The first wake joins at once; retries back off.
+				select {
+				case <-time.After(reconnectBackoff(attempt - 1)):
+				case <-g.done:
+					return
+				}
 			}
 			nl := g.laneAt(idx)
 			if err := nl.Start(); err != nil {

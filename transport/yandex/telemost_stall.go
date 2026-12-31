@@ -30,7 +30,7 @@ const (
 	// laneStallCooldown is the least time between two such rejoins of one
 	// lane index: re-entering a room costs page loads, and a storm of those
 	// is how an IP gets rate-limited.
-	laneStallCooldown = 45 * time.Second
+	laneStallCooldown = 20 * time.Second
 )
 
 // SetStall tunes the media stall watchdog of the group (tests; the defaults

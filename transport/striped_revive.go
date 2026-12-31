@@ -49,15 +49,17 @@ var (
 	// laneQuietFor is the length of one silence window. Each window is
 	// judged one window later so acks for pieces sent at its end have a
 	// full window to arrive, so a one-way lane is revived between one and
-	// two windows after it goes quiet (45-90 s here, 450-900 ms in tests).
-	laneQuietFor = 45 * time.Second
+	// two windows after it goes quiet (15-30 s here, 450-900 ms in tests).
+	laneQuietFor = 15 * time.Second
 	// laneQuietCooldown is the least time between two revivals of one lane:
 	// re-entering a room costs page loads, and a storm of those is how an IP
 	// gets rate-limited.
-	laneQuietCooldown = 3 * time.Minute
+	laneQuietCooldown = time.Minute
 	// laneQuietBusy is the least number of pieces put on a lane during one
 	// window, or seen in flight on it during the window, for the peer
-	// hearing none of them to mean anything.
+	// hearing none of them to mean anything. When the far end has acked
+	// nothing at all for farSilentAfter, one piece is enough (see
+	// reviveLoop).
 	laneQuietBusy = uint64(8)
 )
 
@@ -124,6 +126,14 @@ func (q *sender) laneSendState(n int) (sent, flight []uint64) {
 		flight[i] = q.laneTx[i] - q.laneAck[i]
 	}
 	return sent, flight
+}
+
+// isFarSilent reports whether the far end has acked nothing at all for
+// farSilentAfter (see sender.farSilent).
+func (q *sender) isFarSilent(now time.Time) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.farSilent(now)
 }
 
 // reviveSettings is read where the stripe is started, not in the loop, so a
@@ -207,12 +217,22 @@ func (s *StripedTransport) reviveLoop(cfg reviveSettings) {
 		// a row) sees nothing (issue #121, 2026-11-30: an exit's lanes sat
 		// DEAD for hours while the peer reported none of them).
 		if havePrev {
+			busy := cfg.busy
+			if s.snd.isFarSilent(now) {
+				// The far end has acked nothing at all for farSilentAfter:
+				// the sender no longer resends and every lane's peer count
+				// stands still. A lane with even one piece put on it and
+				// none taken off is stuck, and a single piece is enough to
+				// ask its carrier to put it back up - without sending
+				// another byte on it.
+				busy = 1
+			}
 			for i := 0; i < n; i++ {
 				if prevCarried[i] || carried[i] {
 					continue // the peer took pieces off it: the lane carries
 				}
 				outstanding := max(prevPut[i], prevPeak[i])
-				if outstanding < cfg.busy {
+				if outstanding < busy {
 					continue
 				}
 				rev, ok := lanes[i].(LaneReviver)
