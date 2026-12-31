@@ -435,6 +435,11 @@ func (b *BatchedTransport) nextPacket() (pkt []byte, fromSmall, fromCtrl, ok boo
 		return pkt, true, false, true
 	}
 	select {
+	case pkt = <-b.pacing.urgent:
+		return pkt, false, false, true
+	default:
+	}
+	select {
 	case <-b.stopCh:
 		return nil, false, false, false
 	case pkt = <-b.ctrl:
