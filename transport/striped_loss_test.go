@@ -7,6 +7,79 @@ import (
 	"time"
 )
 
+// A striped carrier is only as bad as its best working lane: a dead or
+// very lossy lane must not mark the whole carrier lossy while another lane
+// delivers.
+func TestStripedDeliveryLossPerLane(t *testing.T) {
+	// lane0 loses 88%, lane1 is clean, lane2 is dead: the carrier works
+	// over lane1 and must not be reported lossy.
+	clean := NewStripedTransport(nil)
+	ss := senderStats{pieces: 100, rtx: 88}
+	ss.laneSent = [maxStripeLanes]uint64{100, 100, 100}
+	ss.laneLost = [maxStripeLanes]uint64{88, 0, 100}
+	clean.noteDeliveryLoss(ss)
+	loss, ok := clean.DeliveryLoss()
+	if !ok || loss > 0.05 {
+		t.Fatalf("lane0 88%%, lane1 clean, lane2 dead: loss %.2f (ok=%v), want about 0", loss, ok)
+	}
+
+	// Every lane that carries loses badly: the carrier is lossy (the best
+	// lane here is 70%).
+	bad := NewStripedTransport(nil)
+	ss = senderStats{pieces: 100, rtx: 88}
+	ss.laneSent = [maxStripeLanes]uint64{100, 100, 100}
+	ss.laneLost = [maxStripeLanes]uint64{88, 70, 100}
+	bad.noteDeliveryLoss(ss)
+	loss, ok = bad.DeliveryLoss()
+	if !ok || loss < 0.65 || loss > 0.75 {
+		t.Fatalf("all lanes losing badly: loss %.2f (ok=%v), want about 0.70", loss, ok)
+	}
+
+	// A lane with almost no sample (two keepalive pieces) cannot hide the
+	// loss of the lane that carries the traffic.
+	quiet := NewStripedTransport(nil)
+	ss = senderStats{pieces: 100, rtx: 88}
+	ss.laneSent = [maxStripeLanes]uint64{100, 1}
+	ss.laneLost = [maxStripeLanes]uint64{88, 0}
+	quiet.noteDeliveryLoss(ss)
+	loss, ok = quiet.DeliveryLoss()
+	if !ok || loss < 0.8 {
+		t.Fatalf("one bad lane and a one-piece lane: loss %.2f (ok=%v), want about 0.88", loss, ok)
+	}
+}
+
+// Replacing or waking a lane (Telemost's SwapLane) forgets the loss the old
+// lane accumulated: the new lane must not wait out a recovery window for
+// the old lane's retransmissions.
+func TestStripedSwapLaneResetsDeliveryLoss(t *testing.T) {
+	a, _ := newDelayPair(time.Millisecond)
+	s := NewStripedTransport([]Transport{a})
+	s.noteDeliveryLoss(senderStats{
+		pieces: 100, rtx: 88,
+		laneSent: [maxStripeLanes]uint64{100},
+		laneLost: [maxStripeLanes]uint64{88},
+	})
+	if loss, ok := s.DeliveryLoss(); !ok || loss < 0.5 {
+		t.Fatalf("before the swap: loss %.2f (ok=%v), want the lossy lane's figure", loss, ok)
+	}
+	na, _ := newDelayPair(time.Millisecond)
+	if err := na.Start(); err != nil {
+		t.Fatal(err)
+	}
+	s.SwapLane(0, na)
+	if _, ok := s.DeliveryLoss(); ok {
+		t.Fatal("the old lane's DeliveryLoss survived SwapLane")
+	}
+	// A fresh clean sample on the new lane stands on its own.
+	s.noteDeliveryLoss(senderStats{
+		laneSent: [maxStripeLanes]uint64{10},
+		laneLost: [maxStripeLanes]uint64{0},
+	})
+	if loss, ok := s.DeliveryLoss(); !ok || loss > 0.01 {
+		t.Fatalf("after the swap and a clean sample: loss %.2f (ok=%v), want 0", loss, ok)
+	}
+}
+
 // DeliveryLoss is what the Session reads to leave a carrier that is
 // reachable but carries little (session_loss.go): the share of the sends
 // that had to be repeated.

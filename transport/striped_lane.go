@@ -39,6 +39,7 @@ import (
 type laneState struct {
 	started              bool
 	sent, lost           uint64 // this second, for the stats
+	sentAll, lostAll     uint64 // since start, for DeliveryLoss per lane
 	loss                 float64
 	unanswered           int // pieces sent since the last delivery
 	deliveredAt, probeAt time.Time
@@ -210,6 +211,7 @@ func (l *laneState) sentN(n int, limited bool, now time.Time) {
 	}
 	l.tokens -= float64(n)
 	l.sent += uint64(n)
+	l.sentAll += uint64(n)
 	l.wSent += n
 	l.unanswered += n
 	if limited {
@@ -225,6 +227,7 @@ func (l *laneState) got(now time.Time) {
 
 func (l *laneState) lostOne() {
 	l.lost++
+	l.lostAll++
 	l.wLost++
 }
 

@@ -40,6 +40,11 @@ func (s *StripedTransport) SwapLane(idx int, l Transport) {
 	s.lanes, s.readyAt = lanes, readyAt
 	s.lanesMu.Unlock()
 
+	// The loss the old lane accumulated (its retransmissions and dead-lane
+	// retries) belongs to it: a clean new or woken lane must not have to
+	// wait out a recovery window for it.
+	s.resetDeliveryLoss()
+
 	if w, ok := old.(LaneWaker); ok {
 		s.pumpMu.Lock()
 		for i, x := range s.wakers {
