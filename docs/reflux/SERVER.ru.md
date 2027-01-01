@@ -125,6 +125,121 @@ git tag reflux-vX.Y.Z && git push origin reflux-vX.Y.Z
 
 GitHub соберёт утилиту и образы (`X.Y.Z` и `latest`) и опубликует релиз.
 
+## Несколько серверов из одной машины (fleet)
+
+`reflux` на рабочей машине может управлять несколькими серверами по ssh.
+Список хостов — `~/.config/reflux/fleet.json` (права `0600`, **без секретов**:
+ключи и настройки остаются на самих серверах):
+
+```json
+{
+  "default": "edge",
+  "hosts": [
+    {"name": "edge", "ssh": "ru-vps", "sudo_user": "reflux",
+     "bin": "/home/reflux/.local/bin/reflux", "home": "/home/reflux/reflux",
+     "role": "primary"},
+    {"name": "aeza", "ssh": "mesh", "role": "reserve"}
+  ]
+}
+```
+
+`ssh` — имя из `~/.ssh/config` (или адрес); `sudo_user`, `bin` и `home`
+можно опустить — по умолчанию `reflux`, `/home/reflux/.local/bin/reflux` и
+`/home/reflux/reflux`. Путь к файлу меняет `REFLUX_FLEET`; сам файл должен
+быть доступен только владельцу (`chmod 600`), иначе `reflux` откажется его
+читать.
+
+Выбор хоста: `--host <имя>`, `--all` (все хосты), `--local` (только эта
+машина, флот игнорируется), переменная `REFLUX_HOST` или поле `default`
+файла. `--host` и `--all` вместе, как и `--local` с любым из них, — ошибка.
+Глобальные флаги пишутся только **до** команды:
+
+```
+reflux [--host H | --all | --local] [--json] <команда> [аргументы]
+```
+
+У `list`, `status`, `doctor`, `version` и `hosts` `--json` можно писать и
+после команды. У остальных команд `--json` нет. Флаги, поставленные после
+команды, не считаются глобальными: `reflux status --host aeza` не уйдёт на
+`aeza` и не выполнится молча локально — команды без аргументов (`list`,
+`status`, `doctor`, `heal`, `version`) откажут с подсказкой «global flags go
+before the command». На сервере с cron `reflux heal`: если на нём лежит
+`fleet.json` с `default`, cron-команда без `--local` уйдёт по ssh — в cron и
+на самом сервере пишите `reflux --local heal` или не задавайте `default` в
+`fleet.json` на сервере.
+
+**Что выполняется на хосте.** По ssh (`BatchMode=yes`, `ConnectTimeout=8`,
+`StrictHostKeyChecking=yes`) запускается `sudo -n -u <sudo_user> env
+REFLUX_HOME=<home> <bin> <команда> '<аргумент>'…`. Аргументы проверяются
+локально до запуска (имена клиентов, числа, enum) и передаются в одинарных
+кавычках; URL и секреты в командную строку не попадают. Делегируются:
+
+- чтение: `list`, `status`, `doctor`, `version`;
+- изменения: `pause`, `resume`, `expire`, `rename`, `restart`, `heal`,
+  `apply`, `update`, `gateway`, `debug`, `cups on|off|add|remove <имя>`,
+  `telemost vp8 <имя> <kf|frame|auto>`, `docs remove <имя> <n>` (принимается и
+  привычный порядок `docs <имя> remove <n>`).
+
+Всё остальное — `setup`, `restore`, `revoke`, `bot`, `web`, `add`, `show`,
+`logs`, `client-logs`, `docs add`, `pool add`, `mailru`, `telemost
+login/create/renew`, `vkteams`, `invite`, `requests`, `board`, `backup`,
+`speedtest` и т. п. — выполняется только на этой машине: с выбранным хостом
+команда откажет и подскажет готовую ssh-команду (без аргументов, в которых
+могли бы быть ссылки).
+
+`--all` опрашивает все хосты **параллельно** и подходит для `list`, `status`,
+`doctor` и `version`. `reflux hosts [--json]` всегда читает локальный
+`fleet.json` и параллельно спрашивает у каждого хоста `reflux version
+--json`: показывает доступность и версию. Если на хосте старый бинарник без
+`version --json`, в строке будет `update reflux on the host` — сначала
+обновите `reflux` на этом хосте.
+
+### JSON
+
+JSON собран из отдельных структур: поля клиента вроде `url`, `key`,
+`context`, `backups`, `telegram`, `boards`, `channel_id` в вывод не попадают.
+
+```json
+// reflux list --json
+{"host": "edge", "ok": true, "error": "",
+ "clients": [{"name": "phone", "transport": "mailru", "docs": 3,
+              "access": "active", "node": "running", "client": "online",
+              "down_bytes": 1234, "up_bytes": 567, "note": "owner phone"}]}
+
+// reflux status --json: то же, что status, плюс метрики хоста и egress
+{"host": "edge", "ok": true, "error": "",
+ "host_metrics": {"cpu_percent": 2.1, "load1": 0.1, "cpus": 4,
+                  "mem_percent": 20, "mem_used_bytes": 800000000,
+                  "mem_total_bytes": 4000000000, "uptime_seconds": 3600,
+                  "disks": [{"mount": "/", "used_bytes": 5000000000,
+                             "total_bytes": 20000000000, "percent": 25}],
+                  "network": {"lan_rx_bps": 0, "lan_tx_bps": 0,
+                              "egress_rx_bps": 0, "egress_tx_bps": 0}},
+ "egress": {"container": "running (healthy)", "status": {"world": "world-1.conf", "world_ok": true}},
+ "clients": []}
+
+// reflux doctor --json (код выхода ненулевой, если есть FAIL)
+{"host": "edge", "ok": false, "warnings": 0, "problems": 1,
+ "findings": [{"key": "disk:/", "level": "FAIL", "text": "disk / 98% used", "sig": "FAIL"}]}
+
+// reflux version --json
+{"version": "v1.2.3", "commit": "abc1234", "json": 1}
+
+// reflux hosts --json
+{"hosts": [{"host": "edge", "ssh": "ru-vps", "role": "primary", "default": true,
+            "ok": true, "version": "v1.2.3", "commit": "abc1234"},
+           {"host": "aeza", "ssh": "mesh", "role": "reserve", "ok": false,
+            "error": "update reflux on the host"}]}
+```
+
+`reflux --all --json list|status|doctor|version` печатает `{"hosts":[…]}`:
+по элементу на хост в порядке из `fleet.json`. Недоступный хост (или старый
+бинарник без `--json`) даёт `{"host": "aeza", "ok": false, "error": "…"}`;
+`doctor` и здесь возвращает ненулевой код, если на каком-либо хосте есть
+`FAIL` или хост не ответил. Живая ssh-проверка в `go test` не идёт: без
+`REFLUX_LIVE_FLEET=1` тест `TestLiveFleetHosts` пропускается, остальные тесты
+используют фейковый ssh.
+
 ## Вход в mail.ru
 
 С 15 октября 2026 года mail.ru открывает документы только вошедшим
@@ -803,6 +918,7 @@ cron, место на диске и свежесть резервной копи
 | Команда | Что делает |
 |---|---|
 | `reflux doctor` | проверка сервера и всех нод с подсказками |
+| `reflux hosts [--json]` | хосты из `fleet.json`, их доступность и версия `reflux` (см. «Несколько серверов») |
 | `reflux speedtest` | скорость выхода через egress: Россия и мир |
 | `reflux gateway [...]` | мировой сервер и режим России (см. «Шлюз») |
 | `reflux rename <имя> <новое-имя>` | переименовать клиента (ссылка и ключ те же) |
