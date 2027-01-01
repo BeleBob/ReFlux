@@ -68,6 +68,16 @@ USAGE
                            Telemost VP8 framing: kf is the old keyframe wire
                            format, frame sends inter-frames (needs the new
                            app decoder), auto = role default (kf on an exit)
+  reflux vkteams [status [--probe] [<client>] | create [<client>]]
+                           VK Teams rooms (API stage): create makes a guest
+                           room (no account) and keeps it in the room pool
+                           (vkteams/rooms.json), status lists the pool and
+                           probes the rooms (--probe). The carrier itself is
+                           not in this build yet, so giving a room to a
+                           client (create <client>, renew, docs add) is
+                           refused; a gone link is replaced by the check
+                           itself, a live room rotates at 04:00-05:00 once
+                           the carrier lands
   reflux revoke <name> [--yes]
   reflux apply [--dry-run] render compose.yml and start/stop containers
   reflux update            pull new images, apply, remove old ReFlux images
@@ -258,6 +268,8 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		return cmdCups(s, rest, stdout)
 	case "telemost":
 		return cmdTelemost(s, rest, stdin, stdout)
+	case "vkteams":
+		return cmdVKTeams(s, rest, stdout)
 	case "board":
 		return cmdBoard(s, rest, stdout)
 	case "heal":
@@ -286,7 +298,7 @@ const imageSourceLabel = "org.opencontainers.image.source=https://github.com/Bel
 // changes are the commands that change the data directory or the
 // containers; they run one at a time (Store.Lock).
 var changes = map[string]bool{
-	"docs": true, "pool": true, "requests": true, "mailru": true, "cups": true, "telemost": true,
+	"docs": true, "pool": true, "requests": true, "mailru": true, "cups": true, "telemost": true, "vkteams": true,
 	"add": true, "pause": true, "resume": true, "expire": true, "revoke": true, "rename": true, "gateway": true,
 	"apply": true, "update": true, "restart": true, "heal": true, "backup": true, "restore": true,
 }

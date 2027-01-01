@@ -346,6 +346,9 @@ func TestKDFContextsRule(t *testing.T) {
 			{Type: "mailru", URL: "https://m", Priority: 10}, {Type: "vyandex", URL: "https://v", Priority: 100}}, "https://v"},
 		{"classic cups rooms as --url", "", "rooms", []ContextSource{{Type: "cupsonline", URL: "rooms"}}, ContextPlaceholder},
 		{"direct address", "", ContextPlaceholder, []ContextSource{{Type: "direct", URL: "1.2.3.4:9443"}}, ContextPlaceholder},
+		// A vkteams room link names the channel like a Telemost meeting: both
+		// peers have the same canonical link, so it is the KDF context.
+		{"vkteams room", "", ContextPlaceholder, []ContextSource{{Type: "vkteams", URL: "https://calls.myteam.mail.ru/join/AbCdEf123456", Priority: 50}}, "https://calls.myteam.mail.ru/join/AbCdEf123456"},
 	}
 	for _, c := range cases {
 		got, alts := KDFContexts(c.explicit, c.url, c.specs)

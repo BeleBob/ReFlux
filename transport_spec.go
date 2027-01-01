@@ -1,14 +1,17 @@
 package main
 
 import (
+	"errors"
 	"fmt"
-	"github.com/p1neappleXpress/OpenFlux/netbind"
+	"log"
 	"strconv"
 	"strings"
 
+	"github.com/p1neappleXpress/OpenFlux/netbind"
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/transport/control"
 	"github.com/p1neappleXpress/OpenFlux/transport/manager"
+	"github.com/p1neappleXpress/OpenFlux/transport/vkteams"
 )
 
 // transportSpec is one entry from --transports plus its per-type URL/params.
@@ -80,10 +83,20 @@ func makeRawTransport(spec transportSpec, baseCfg transport.TransportConfig, isE
 // calls Session.AddTransport with the shared secret/context so the handshake
 // can use any of them. Transports that learn their client address only when
 // running go into rooms by spec name, for --share.
+//
+// A type this build lists but cannot run yet (registry.New answers
+// vkteams.ErrCarrierNotReady while the vkteams carrier lands in its own
+// stage) is skipped with a log line: a node whose config carries such a
+// carrier keeps serving its other transports instead of crash-looping. Any
+// other build error stays fatal.
 func registerBootstrapTransports(m *manager.Manager, specs []transportSpec, baseCfg transport.TransportConfig, secret, ctx string, rooms map[string]roomLister) error {
 	isExit := m.Session().IsExit()
 	for _, spec := range specs {
 		raw, err := makeRawTransport(spec, baseCfg, isExit)
+		if errors.Is(err, vkteams.ErrCarrierNotReady) {
+			log.Printf("transport %s skipped: %v", spec.Name, err)
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("%s: %w", spec.Name, err)
 		}

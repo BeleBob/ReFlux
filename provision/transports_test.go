@@ -237,6 +237,35 @@ func TestCheckTransportsTelemost(t *testing.T) {
 	}
 }
 
+// A VK Teams room link is kept in its canonical form and nothing else is one.
+func TestCheckTransportsVKTeams(t *testing.T) {
+	const room = "https://calls.myteam.mail.ru/join/AbCdEfGhIjKlMnOpQrStUv"
+	for _, in := range []string{room, room + "/", room + "?x=1", " " + room + "#a "} {
+		got, err := CheckTransports([]ChannelTransport{{Type: "vkteams", URL: in}})
+		if err != nil || got[0].URL != room {
+			t.Errorf("%q: %v %v", in, got, err)
+		}
+	}
+	for _, in := range []string{
+		"https://myteam.mail.ru/webim/vkcalls.html?call_id=AbCdEfGhIjKlMnOpQrStUv",
+		"http://calls.myteam.mail.ru/join/AbCdEfGhIjKlMnOpQrStUv",
+		"https://calls.myteam.mail.ru/join/abc",
+		"https://example.com/join/AbCdEfGhIjKlMnOpQrStUv",
+		"",
+	} {
+		if _, err := CheckTransports([]ChannelTransport{{Type: "vkteams", URL: in}}); err == nil {
+			t.Errorf("%q accepted", in)
+		}
+	}
+	got, err := CheckTransports([]ChannelTransport{{Type: "mailru", URL: testMailru}, {Type: "vkteams", URL: room}})
+	if err != nil || got[0].Type != "mailru" || got[1].Type != "vkteams" {
+		t.Errorf("priority order = %+v, %v (vkteams stands by below mailru)", got, err)
+	}
+	if p := SessionContext([]ChannelTransport{{Type: "mailru", URL: testMailru}, {Type: "vkteams", URL: room}}); p != testMailru {
+		t.Errorf("SessionContext = %q, want mailru (vkteams is standby)", p)
+	}
+}
+
 func TestChannelMode(t *testing.T) {
 	for in, want := range map[string]string{"": "l4", "l4": "l4", " L3 ": "l3", "l3": "l3"} {
 		got, err := CheckMode(in)

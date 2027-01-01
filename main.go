@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -25,6 +26,7 @@ import (
 	"github.com/p1neappleXpress/OpenFlux/transport/phpbox"
 	"github.com/p1neappleXpress/OpenFlux/transport/registry"
 	"github.com/p1neappleXpress/OpenFlux/transport/script"
+	"github.com/p1neappleXpress/OpenFlux/transport/vkteams"
 	"github.com/p1neappleXpress/OpenFlux/tunnel"
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
@@ -1124,14 +1126,19 @@ DEPRECATED (removed in v2)
 		// Classic single-transport path without a Session: no key (the
 		// Session needs one), or a bench role.
 		// The types the classic path serves; the registry builds them.
+		// vkteams is listed for the apps and links, but its carrier is not
+		// in this build yet: the registry answers ErrCarrierNotReady below.
 		switch *transportType {
-		case "boards", "vyandex", "yandex", "oneme", "cupsonline", "avito", "mailru", "telemost", "mixed":
+		case "boards", "vyandex", "yandex", "oneme", "cupsonline", "avito", "mailru", "telemost", "mixed", "vkteams":
 		default:
 			log.Fatalf("Unknown transport type: %s", *transportType)
 		}
 		inner, err := registry.New(*transportType, globalDocUrl,
 			classicParams(maxToken, maxUid, isExit, *lanesFlag),
 			registry.Options{Base: config, IsExit: isExit, YandexCookiesFile: yandexCookiesFile, MailruCookiesFile: mailruCookiesFile, AvitoCookies: avitoCookiesStr})
+		if errors.Is(err, vkteams.ErrCarrierNotReady) {
+			log.Fatalf("%v", err)
+		}
 		if err != nil {
 			log.Fatalf("%s: %v", *transportType, err)
 		}

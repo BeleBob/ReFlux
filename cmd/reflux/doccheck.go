@@ -93,11 +93,14 @@ type docChange struct {
 	// Telemost: the client's Telemost meeting was replaced because its 24
 	// hours were over (telemost.go, renewTelemost).
 	Telemost bool
-	Doc      Doc
-	Reason   string // the check's answer
-	Client   string // "" for a pool document
-	New      *Doc   // the replacement, nil when none was free
-	Err      error  // the client could not be changed
+	// VKTeams: the client's VK Teams room was replaced because its link was
+	// gone or it was due for rotation (vkteams.go, renewVKTeams).
+	VKTeams bool
+	Doc     Doc
+	Reason  string // the check's answer
+	Client  string // "" for a pool document
+	New     *Doc   // the replacement, nil when none was free
+	Err     error  // the client could not be changed
 }
 
 // checkDocs checks the clients' documents and the pool's free ones once,
@@ -236,6 +239,21 @@ func (s Store) checkTargets(now time.Time, only []string) ([]docChange, bool, er
 		changed = changed || renewed[0].Err == nil
 	} else if err == nil && rerr != nil {
 		err = rerr
+	}
+	// VK Teams rooms: a gone link is replaced at any hour, a live room is
+	// rotated in the quiet hour; the probe and the cold tracking run here,
+	// in the full round only. The fast path (only != nil) checks the
+	// documents it names and leaves the rooms alone: it runs every minute
+	// and must not probe or create rooms on the way.
+	if only == nil {
+		if renewed, rerr := s.renewVKTeams(now); len(renewed) > 0 {
+			for _, ch := range renewed {
+				changes = append(changes, ch)
+				changed = changed || ch.Err == nil
+			}
+		} else if err == nil && rerr != nil {
+			err = rerr
+		}
 	}
 	if serr := s.saveDocsState(st); err == nil {
 		err = serr

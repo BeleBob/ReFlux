@@ -65,7 +65,7 @@ func (w *webServer) addForm(r *http.Request) (string, pageData, error) {
 		return "add", pageData{Title: tr(w.lang(), "web.add.title"), Active: "add", Body: d}, err
 	}
 	for _, p := range docs {
-		if p.User == "" && transports[p.Transport] && validURL(p.URL) == nil {
+		if p.User == "" && poolTransports(p.Transport) && validURL(p.URL) == nil {
 			d.Free = append(d.Free, poolChoice{URL: p.URL, Label: transportLabel(w.lang(), p.Transport) + " · " + shortDoc(p.URL), Transport: p.Transport})
 		}
 	}
@@ -143,7 +143,7 @@ func (w *webServer) add(r *http.Request) (string, error) {
 	}
 	free := 0
 	for _, p := range docs {
-		if p.User == "" && p.URL != main.URL && transports[p.Transport] {
+		if p.User == "" && p.URL != main.URL && poolTransports(p.Transport) {
 			free++
 		}
 	}

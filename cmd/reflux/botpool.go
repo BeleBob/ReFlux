@@ -106,6 +106,9 @@ func docChangeMessage(ch docChange) (string, []any) {
 	if ch.Telemost {
 		return telemostChangeMessage(ch)
 	}
+	if ch.VKTeams {
+		return vkteamsChangeMessage(ch)
+	}
 	if ch.Backup {
 		if ch.Err != nil {
 			return "docs.backup.failed", []any{e(ch.Client), e(ch.Err.Error())}

@@ -58,8 +58,11 @@ func isTelemost(d Doc) bool { return d.Transport == telemostType }
 // transportLabel returns the readable label for a telemost document in l,
 // leaving every other transport name unchanged.
 func transportLabel(l lang, transport string) string {
-	if transport == telemostType {
+	switch transport {
+	case telemostType:
 		return tr(l, "ui.doc.telemost")
+	case vkteamsType:
+		return tr(l, "ui.doc.vkteams")
 	}
 	return transport
 }

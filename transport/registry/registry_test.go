@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"github.com/p1neappleXpress/OpenFlux/transport/mailru"
 	"github.com/p1neappleXpress/OpenFlux/transport/oneme"
 	"github.com/p1neappleXpress/OpenFlux/transport/script"
+	"github.com/p1neappleXpress/OpenFlux/transport/vkteams"
 	"github.com/p1neappleXpress/OpenFlux/transport/yandex"
 )
 
@@ -148,6 +150,23 @@ func TestEveryListedTypeIsKnown(t *testing.T) {
 	}
 	if _, err := New("telegram", "x", nil, opts()); err == nil || !strings.Contains(err.Error(), "unknown transport type") {
 		t.Fatalf("an unknown type must be refused, got %v", err)
+	}
+}
+
+// vkteams is listed for the apps and the CLI docs already; the carrier is
+// not wired yet and New says so instead of unknown transport.
+func TestVKTeamsIsListedButNotWired(t *testing.T) {
+	found := false
+	for _, typ := range Types {
+		if typ == "vkteams" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("vkteams is missing from Types")
+	}
+	if _, err := New("vkteams", "https://calls.myteam.mail.ru/join/AbCdEf123456", nil, opts()); !errors.Is(err, vkteams.ErrCarrierNotReady) {
+		t.Fatalf("New(vkteams) = %v, want ErrCarrierNotReady", err)
 	}
 }
 
