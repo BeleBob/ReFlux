@@ -54,6 +54,23 @@ type packetClient struct {
 // next start (see SetLowMemory).
 var lowMemory atomic.Bool
 
+// telemostParkLast is the default "park_last" parameter (seconds) for
+// Telemost carriers started after SetTelemostParkLast; 0 leaves it off.
+var telemostParkLast atomic.Int64
+
+// SetTelemostParkLast sets the default "park_last" parameter for Telemost
+// carriers of the next starts: how many idle seconds a client waits before
+// parking its last lane too. 0 (the default) turns it off; a negative value
+// is treated as 0. With it set, the Session also wakes parked lanes from
+// Send (WakeOnData), so an idle tunnel comes back on the first packet. An
+// explicit park_last param in the profile still wins.
+func SetTelemostParkLast(seconds int) {
+	if seconds < 0 {
+		seconds = 0
+	}
+	telemostParkLast.Store(int64(seconds))
+}
+
 // SetLowMemory picks the resource profile for the next Start*: on, the
 // carriers use small queues and buffers (Volga's slim profile) - what an
 // iOS Network Extension (50 MB for the whole process) needs. The wire
@@ -335,6 +352,11 @@ func phoneParams(typ string, params map[string]interface{}) map[string]interface
 	}
 	if _, ok := out["idle_park"]; !ok {
 		out["idle_park"] = "300"
+	}
+	if _, ok := out["park_last"]; !ok {
+		if sec := telemostParkLast.Load(); sec > 0 {
+			out["park_last"] = strconv.FormatInt(sec, 10)
+		}
 	}
 	return out
 }
