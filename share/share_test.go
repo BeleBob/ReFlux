@@ -64,6 +64,26 @@ func TestTelemostLink(t *testing.T) {
 	}
 }
 
+// A VK Teams room link is shared like a Telemost meeting: both ends join as
+// guests, no account or token of the owner's travels in the link.
+func TestVKTeamsLink(t *testing.T) {
+	c := Config{Name: "VK Teams", Transports: []Transport{{Type: "vkteams", URL: "https://calls.myteam.mail.ru/join/AbCdEf123456"}}}
+	link, err := Encode(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Decode(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Transports) != 1 || got.Transports[0] != c.Transports[0] {
+		t.Fatalf("round trip changed the config: %+v", got)
+	}
+	if !Shareable("vkteams") {
+		t.Error("vkteams must be shareable")
+	}
+}
+
 func TestValidateRejects(t *testing.T) {
 	for name, mutate := range map[string]func(*Config){
 		"no transports":             func(c *Config) { c.Transports = nil },

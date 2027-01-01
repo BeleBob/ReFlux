@@ -124,6 +124,7 @@ type Config struct {
 var knownTypes = map[string]bool{
 	"yandex": true, "vyandex": true, "boards": true, "mailru": true,
 	"cupsonline": true, "avito": true, "direct": true, "telemost": true,
+	"vkteams": true,
 }
 
 // Shareable reports whether a link can carry a carrier of this type that
