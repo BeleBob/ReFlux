@@ -29,3 +29,27 @@ type PeerParameterProvider interface {
 // ControlHandler receives decoded control packets from the peer. It runs in
 // its own goroutine, so it may block without stalling the receive loop.
 type ControlHandler func(subtype control.Subtype, payload []byte)
+
+// InflightBytes implements WindowHinter: what the carriers data goes over now
+// (the live ones of the highest priority) can have in flight, the smallest
+// they declare. A carrier of that group that declares nothing may be a fast
+// one, so then there is no hint at all and the tunnel keeps its usual buffers.
+func (s *Session) InflightBytes() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	live := s.liveLinksLocked()
+	if len(live) == 0 {
+		return 0
+	}
+	n := 0
+	for _, l := range topLinks(live) {
+		w, ok := l.raw.(WindowHinter)
+		if !ok || w.InflightBytes() <= 0 {
+			return 0
+		}
+		if n == 0 || w.InflightBytes() < n {
+			n = w.InflightBytes()
+		}
+	}
+	return n
+}
