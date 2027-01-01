@@ -97,6 +97,7 @@ type Session struct {
 
 	candidate     *candidatePeer
 	candidateLast time.Time
+	nudgeLast     time.Time // the last hello an exit sent to a peer that spoke out of turn
 
 	links map[string]*transportLink
 	order []string
@@ -643,10 +644,14 @@ func (s *Session) diagnose() string {
 }
 
 func (s *Session) startLink(link *transportLink) error {
+	// Wire the receive chain before the carrier starts: a listener bound in
+	// Start can accept a peer at once, and a frame arriving before the chain
+	// is in place is dropped silently - the peer's first hello, on a fresh
+	// node, gone for good.
+	link.batched.Receive(func(p []byte) { s.receive(link, p) })
 	if err := link.batched.Start(); err != nil {
 		return err
 	}
-	link.batched.Receive(func(p []byte) { s.receive(link, p) })
 	if link.classicCodec != nil {
 		if err := link.classicCodec.Start(); err != nil {
 			utils.Debugf("[SESSION] %q classic pipeline: %v", link.name, err)
@@ -794,16 +799,29 @@ func (s *Session) keepaliveLoop() {
 		now := s.now()
 		s.sampleLossLocked(now)
 		ping, timeout := s.pacingLocked(now)
-		if !s.exit && s.ready && s.peerKeepalive && s.peerSilentLocked() {
-			s.resetLocked()
-			utils.Infof("[SESSION] exit silent on every carrier for %v: handshaking again", timeout)
-		} else if !s.exit && s.ready && s.otherSession.After(s.peerHeard) && s.peerSilentLocked() {
-			// The exit talks, only not to this session: the client took a
-			// challenge the exit had dropped (it came late). Silence alone
-			// would not tell a client that does not know yet whether its
-			// exit answers pings.
-			s.resetLocked()
-			utils.Infof("[SESSION] the exit answers for another session for %v: handshaking again", timeout)
+		if !s.exit && s.ready {
+			bound := timeout
+			if !s.peerKeepalive {
+				// A peer that has not answered a single ping either predates
+				// keepalive (its silence in idle is normal, so wait longer
+				// before giving up on it) or the session is too young to have
+				// pinged yet. Waiting forever is the one thing it must not
+				// mean: a node restarted under such a client used to leave it
+				// a zombie, helloing into a session the node would never
+				// answer, with no way out but a client restart.
+				bound = 6 * timeout
+			}
+			if s.peerSilentForLocked(now, bound) {
+				s.resetLocked()
+				utils.Infof("[SESSION] exit silent on every carrier for %v: handshaking again", bound)
+			} else if s.otherSession.After(s.peerHeard) && s.peerSilentForLocked(now, timeout) {
+				// The exit talks, only not to this session: the client took a
+				// challenge the exit had dropped (it came late). Silence alone
+				// would not tell a client that does not know yet whether its
+				// exit answers pings.
+				s.resetLocked()
+				utils.Infof("[SESSION] the exit answers for another session for %v: handshaking again", timeout)
+			}
 		} else if s.exit && s.ready && s.peerSilentForLocked(now, s.exitSilentAfter) {
 			// The client is gone (a phone that vanished keeps the exit
 			// sending pings into dead carriers for hours, each one a new
@@ -900,12 +918,6 @@ func (s *Session) markDataLocked(now time.Time) (woke bool) {
 	}
 	s.lastData = now
 	return woke
-}
-
-func (s *Session) peerSilentLocked() bool {
-	now := s.now()
-	_, timeout := s.pacingLocked(now)
-	return s.peerSilentForLocked(now, timeout)
 }
 
 // peerSilentForLocked reports whether the peer has been heard on no carrier
@@ -1765,7 +1777,10 @@ func (s *Session) receiveHello(link *transportLink, env *control.Envelope) {
 	link.lastHeard = s.now()
 	s.peerHeard = link.lastHeard
 	var names []string
-	if changed || (!wasReady && echo) || (wasReady && env.Hello.Ready == 0) {
+	// An initial hello (zero peer echo) gets an answer every time it is
+	// offered while the session is open: the client repeats it when our
+	// first reply was lost, and only the first one was ever answered.
+	if changed || (!wasReady && (echo || zero)) || (wasReady && env.Hello.Ready == 0) {
 		names = append(names, s.order...)
 	} else if zero {
 		// The peer has not heard our answer yet: it was lost (an exit sends
@@ -1797,6 +1812,13 @@ func (s *Session) receiveHello(link *transportLink, env *control.Envelope) {
 		}
 	}
 	if echo && !wasReady && !s.exit {
+		// Ask for the first pong at once instead of waiting for the
+		// keepalive tick: keepalive support is confirmed within a round
+		// trip, so a node restart that lands in the session's first
+		// seconds finds the client's reset armed - not a client that has
+		// no way to learn the exit is gone. Sent after the reply so the
+		// exit is already ready when the ping lands.
+		go func() { _ = s.sendControlVia(link, control.SubtypeLinkPing, nil) }()
 		// Learn soon whether the exit answers pings (keepaliveLoop): a node
 		// restarted in the first seconds strands a client that does not
 		// know.
@@ -1909,8 +1931,10 @@ func (s *Session) receiveIPv4(link *transportLink, p []byte, env *control.Envelo
 	}
 	if !s.ready || s.stopped {
 		s.cntDataDrop.Add(1)
+		nudge := s.nudgeLocked()
 		s.mu.Unlock()
 		utils.Debugf("[SESSION] IPv4 from %q dropped: session not ready/stopped", link.name)
+		s.nudge(link, nudge)
 		return
 	}
 	if env.Local != s.peer || env.Peer != s.local {
@@ -1967,8 +1991,10 @@ func (s *Session) receiveControl(link *transportLink, p []byte, env *control.Env
 	}
 	s.mu.Lock()
 	if !s.ready || s.stopped {
+		nudge := s.nudgeLocked()
 		s.mu.Unlock()
 		utils.Debugf("[SESSION] control from %q dropped: session not ready/stopped", link.name)
+		s.nudge(link, nudge)
 		return
 	}
 	if env.Local != s.peer || env.Peer != s.local {
@@ -2123,4 +2149,36 @@ func minInt(a, b int) int {
 
 func shortID(id [32]byte) string {
 	return hex.EncodeToString(id[:4])
+}
+
+// nudgeLocked reports whether this exit should say hello now to a peer that has just
+// spoken to it with a valid key but without a handshake: the exit has no client, so it
+// has restarted (or never met this one) while the client still believes in the old
+// session. The client re-handshakes only after its carriers have been silent for
+// linkTimeout (30 s), and not at all if it never learned that its exit answers
+// keepalives (a client younger than a keepalive interval). A hello at once makes it
+// take the new exit over through the candidate exchange in about a round trip.
+// Only an authenticated packet reaches here, and the answer is at most one per second,
+// so nobody can use it to make the exit talk. Caller holds s.mu.
+func (s *Session) nudgeLocked() bool {
+	if !s.exit || s.ready || s.stopped {
+		return false
+	}
+	now := time.Now()
+	if now.Sub(s.nudgeLast) < time.Second {
+		return false
+	}
+	s.nudgeLast = now
+	return true
+}
+
+// nudge sends the hello nudgeLocked asked for over the link the peer spoke on.
+func (s *Session) nudge(link *transportLink, send bool) {
+	if !send {
+		return
+	}
+	utils.Debugf("[SESSION] %q: a peer speaks without a handshake (this exit restarted?): saying hello", link.name)
+	if err := s.helloVia(link.name); err != nil {
+		utils.Debugf("[SESSION] hello nudge via %q: %v", link.name, err)
+	}
 }
