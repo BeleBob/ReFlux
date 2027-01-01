@@ -21,8 +21,9 @@ type ChannelTransport struct {
 	// Type is vyandex (a Yandex document), yandex (the same document
 	// through the older Yandex Docs transport), mailru (a Mail.ru public
 	// document), boards (a Yandex board open to guests), cupsonline
-	// (cups.online rooms), telemost (a Yandex Telemost conference), avito
-	// (Avito Code rooms) or script (a signed .flux JS transport).
+	// (cups.online rooms), telemost (a Yandex Telemost conference), vkteams
+	// (a VK Teams call room link), avito (Avito Code rooms) or script (a
+	// signed .flux JS transport).
 	Type string `json:"type"`
 	// URL is the document link, a packed room list (cupsonline, avito), or
 	// a script's primary parameter.
@@ -50,7 +51,10 @@ func (t ChannelTransport) String() string {
 // carrier, and so what the channel's link must say too. node-install.sh does
 // not set up Telemost yet: a channel with it is written by hand, with
 // Priority = 85. TODO: confirm Telemost's priority with the core's owner.
-var transportPriority = map[string]int{"vyandex": 100, "yandex": 95, "mailru": 90, "telemost": 85, "boards": 80, "avito": 75, "cupsonline": 70, "script": 60}
+// vkteams is 50 (standby, the same as direct) until the carrier lands:
+// node-install.sh does not write it yet, and the room has no priority above
+// the standing carriers before the 72 h room-lifetime test.
+var transportPriority = map[string]int{"vyandex": 100, "yandex": 95, "mailru": 90, "telemost": 85, "boards": 80, "avito": 75, "cupsonline": 70, "script": 60, "vkteams": 50}
 
 const directPriority = 50
 
@@ -62,6 +66,7 @@ var (
 	boardsURL    = regexp.MustCompile(`^https://boards\.yandex\.ru/whiteboard/\?hash=[0-9a-f]{32}$`)
 	cupsRoomList = regexp.MustCompile(`^[A-Za-z0-9_-]{8,}$`)
 	telemostURL  = regexp.MustCompile(`^https://telemost\.yandex\.ru/j/[0-9]{6,32}$`)
+	vkteamsURL   = regexp.MustCompile(`^https://calls\.myteam\.mail\.ru/join/[A-Za-z0-9_-]{6,128}$`)
 	scriptID     = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 	hexKey       = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	settingsLine = regexp.MustCompile(`^[A-Za-z0-9+/_=-]*$`)
@@ -120,6 +125,11 @@ func CheckTransports(ts []ChannelTransport) ([]ChannelTransport, error) {
 			t.URL = cleanLink(t.URL)
 			if !telemostURL.MatchString(t.URL) {
 				return nil, errors.New("нужна ссылка на конференцию Телемоста вида https://telemost.yandex.ru/j/…")
+			}
+		case "vkteams":
+			t.URL = cleanLink(t.URL)
+			if !vkteamsURL.MatchString(t.URL) {
+				return nil, errors.New("нужна ссылка на комнату VK Teams вида https://calls.myteam.mail.ru/join/…")
 			}
 		case "avito":
 			if !cupsRoomList.MatchString(t.URL) || len(t.URL) > 4096 {
