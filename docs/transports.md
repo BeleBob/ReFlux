@@ -15,6 +15,7 @@ engine for writing more without touching Go at all - see
 | `oneme` | MAX/OneMe (WebRTC DataChannel) | Needs `--maxToken` / `--maxUid`; cannot be shared via a link (the token belongs to one account). |
 | `cupsonline` | Cups.online (Centrifugo rooms) | The exit prints a base64 room list; pass it to the client via `--url`. |
 | `mailru` | Mail.ru Docs (WebSocket) | Accepts a bare weblink (`AbCdEfGh1/IjKlMnOp2`) or a full `https://cloud.mail.ru/public/...` URL. Since 2026-10-15 Mail.ru opens documents for signed-in accounts only: give each side a login, `--mailru-cookies-file` or the app's mail.ru sign-in (the transport asks for it with a `login` check). An exit never shares its account's cookies with clients and never asks them to sign in for it. |
+| `vkteams` | VK Teams call rooms (WebRTC video) | API stage only in this build: the carrier itself is not wired yet. Room links look like `https://calls.myteam.mail.ru/join/<hash>`; a guest creates one without an account (`reflux vkteams create`), both ends join it as guests. |
 | `direct` | Plain TCP to the exit | Sessions only; needs the exit's port reachable from the client. |
 | `script` | Signed JS (goja) transport | Sessions only (needs `--encryption-key-file`); see [scripted-transports.md](scripted-transports.md). |
 
