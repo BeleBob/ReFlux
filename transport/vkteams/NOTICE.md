@@ -23,7 +23,7 @@ are listed below.
   `rapi/okcalls/callLinkInfo`, fb.do `auth.anonymLogin`,
   `vchat.joinConversationByLink`), the room link forms and their canonical
   join form, the fb.do error mapping (1114 `link_unknown`, 960
-  `guests_refused`), the guest name list and the request-id/device-id helpers.
+  `guests_refused`) and the request-id/device-id helpers.
   Changes: exported API (`ParseRoom`, `NormalizeRoom`, `API`, `CreateRoom`,
   `Join`, `Reason`), HTTP client built on ReFlux's `outbound.TuneHTTP` and
   `netbind` instead of olcRTC's `protect`, no engine credentials in this
@@ -40,4 +40,6 @@ here so the attribution stays complete when they land):
 
 ReFlux keeps its own transport interface, session, batching, encryption
 (AES-256-GCM), framing and tests; olcRTC's OLC2 crypto, smux, SOCKS5 listener,
-`protect` and configuration/failover code are not used.
+`protect` and configuration/failover code are not used. Neither is olcRTC's
+guest name dictionary: `names.go` draws from ReFlux's own list of ordinary
+Russian first names.
