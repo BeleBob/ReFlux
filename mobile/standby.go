@@ -57,11 +57,22 @@ func Standby() {
 	if !running || trans == nil {
 		return
 	}
+	s := routeSession()
+	if s != nil {
+		// CONNECTING (handshake not done yet): freezing hellos here would
+		// stall the connection until the next Wake, so standby does not
+		// start while the session is not ready.
+		if _, ready := s.PeerParameters(); !ready {
+			return
+		}
+	} else if !trans.IsConnected() {
+		return
+	}
 	connected := trans.IsConnected()
 	standby.mu.Lock()
 	standby.active, standby.connected = true, connected
 	standby.mu.Unlock()
-	if s := routeSession(); s != nil {
+	if s != nil {
 		s.SetStandby(true)
 	}
 }
@@ -75,7 +86,7 @@ func Wake() {
 	standby.clear()
 	s := routeSession()
 	woke := false
-	if s != nil {
+	if s != nil && !s.Stopped() {
 		s.Wake()
 		woke = true
 	}
