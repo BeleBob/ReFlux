@@ -51,6 +51,21 @@ type BatchSizeHinter interface {
 	PreferredBatchBytes() int
 }
 
+// WindowHinter is an optional interface for a carrier that moves only a few
+// kilobytes a second (a document's cursor channel). InflightBytes is what it
+// can have in flight: its rate times its round trip, the round trip taken
+// generously. A tunnel's TCP buffers are otherwise sized for a path of
+// megabytes a second, thousands of times what such a carrier carries: a
+// sender fills them far faster than the carrier drains them, the queue
+// behind it grows by seconds and its head is dropped for standing - packets
+// the carrier would have delivered, each one a hole TCP waits seconds to
+// close. With the hint the tunnel sizes its buffers to the carrier (see
+// tunnel.TuneTCPWindow). A Session reports the smallest value over the
+// carriers data goes over, and none when one of them says nothing.
+type WindowHinter interface {
+	InflightBytes() int
+}
+
 // UsageNotifier is an optional interface a carrier implements when it can act
 // on a hint that real IPv4 data went through it (as opposed to keepalive or
 // control traffic): a carrier that parks extra lanes while idle wakes them at
