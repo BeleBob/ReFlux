@@ -34,7 +34,7 @@ with inline examples.
 | `--transports` | | | Session transports with priorities, e.g. `direct:100,yandex:50` |
 | `--direct-dial` | | | Exit address for `direct` (client) |
 | `--direct-listen` | | | Listen address for `direct` (exit) |
-| `--yandex-url`, `--vyandex-url`, `--boards-url`, `--mailru-url`, `--cupsonline-url` | | | Per-type document URL in a session |
+| `--yandex-url`, `--vyandex-url`, `--boards-url`, `--mailru-url`, `--cupsonline-url`, `--vkteams-url` | | | Per-type document (or VK Teams room) URL in a session |
 | `--yandex-cookies-file` | | | Netscape `cookies.txt` with a Yandex login, for `vyandex` |
 | `--mailru-cookies-file` | | | Cookies of a signed-in mail.ru account, for `mailru` (`.conf`: `MailruCookiesFile`): a `cookies.txt`, a `Cookie` header, a JSON object or the name/value lines browser developer tools copy. Needs `Mpop` and `sdcs`. Read again when the login is refused and the file changed; a file not there yet is waited for |
 | `--oneme-token`, `--oneme-uid` | | | MAX credentials in a session |

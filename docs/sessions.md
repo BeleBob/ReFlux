@@ -26,7 +26,8 @@ connection to the exit plus a Yandex document as the fallback:
   predate this keep the old behavior.
 - Transports are named after their type. Per-type document URLs:
   `--yandex-url`, `--vyandex-url`, `--boards-url`, `--mailru-url`,
-  `--cupsonline-url`; MAX takes `--oneme-token` / `--oneme-uid`. A script
+  `--cupsonline-url`, `--vkteams-url`; MAX takes `--oneme-token` /
+  `--oneme-uid`. A script
   transport takes `--script-path` / `--script-pubkey` / `--script-name` -
   see [scripted-transports.md](scripted-transports.md). `--url` is used for
   `yandex` when `--yandex-url` is empty.
