@@ -58,7 +58,7 @@ func StartExit(transportType, documentURL, encryptionSecret, codec, maxToken, ma
 		return msg
 	}
 	return startExitWith(func() (transport.Transport, error) {
-		return classicTransport(transportType, documentURL, encryptionSecret, codec, maxToken, maxUid, true)
+		return classicTransport(transportType, documentURL, encryptionSecret, codec, maxToken, maxUid, nil, true)
 	}, exitShareClassic(transportType, documentURL, encryptionSecret, codec))
 }
 
