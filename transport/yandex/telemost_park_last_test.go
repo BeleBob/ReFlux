@@ -189,7 +189,7 @@ func TestIdleParkWithoutParkLastKeepsFirstLane(t *testing.T) {
 	g, lanes, stops, _ := parkLanes(t, false, 2)
 	g.parkNow = clock.Now
 	st := parkState{lastBusy: clock.Now()}
-	g.parkTick(&st, clock.Now().Add(90*time.Second), 0, 90*time.Second, 0, 5*time.Second, lanes)
+	g.parkTick(&st, clock.Now().Add(91*time.Second), 0, 90*time.Second, 0, 5*time.Second, lanes)
 	if !lanes[0].IsRunning() {
 		t.Fatal("the first lane parked without park_last")
 	}
