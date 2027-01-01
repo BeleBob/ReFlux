@@ -250,6 +250,12 @@ func TestSessionAnswersRepeatedInitialHello(t *testing.T) {
 	var stranger [32]byte
 	_, _ = rand.Read(stranger[:])
 	link := exit.links["direct"]
+	// Start brings its carriers up in the background.
+	eventually(t, "the exit's carrier to start", func() bool {
+		exit.mu.Lock()
+		defer exit.mu.Unlock()
+		return link.started
+	})
 
 	for i := 1; i <= 3; i++ {
 		exit.receive(link, hello(t, stranger, [32]byte{}))
