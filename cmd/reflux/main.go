@@ -23,9 +23,14 @@ import (
 const usage = `reflux — manage ReFlux exit nodes (one per client) on this host.
 
 USAGE
+  reflux [--host H | --all | --local] [--json] <command> [args...]
+                           global flags go before the command; --json is also
+                           accepted after list, status, doctor, version, hosts
   reflux setup [--check]   install this server step by step (safe to run again;
                            --check only says what is missing)
   reflux version           the release, the commit and the images in use
+  reflux hosts [--json]    fleet hosts from fleet.json: reachability and the
+                           version of reflux on each
   reflux add <name> --transport <type> --url <document-url> [--expires <when>] [--note <text>]
   reflux list
   reflux show <name> [--png <file>]
@@ -123,6 +128,23 @@ ENVIRONMENT
                        :latest for a release build)
   REFLUX_EGRESS_IMAGE  egress image (default: ghcr.io/belebob/reflux-egress:main,
                        :latest for a release build)
+  REFLUX_HOST          run on this host from fleet.json (as --host)
+  REFLUX_FLEET         fleet.json path (default: ~/.config/reflux/fleet.json)
+
+FLEET
+  ~/.config/reflux/fleet.json (0600, no secrets) names the hosts:
+    {"default":"edge","hosts":[
+      {"name":"edge","ssh":"ru-vps","sudo_user":"reflux",
+       "bin":"/home/reflux/.local/bin/reflux",
+       "home":"/home/reflux/reflux","role":"primary"}]}
+  With a host selected (--host, REFLUX_HOST or default) reflux runs there over
+  ssh as sudo_user with REFLUX_HOME=home: list, status, doctor, version,
+  pause, resume, expire, rename, restart, heal, apply, update, gateway,
+  debug, cups on|off|add|remove, telemost vp8, docs remove. Other commands
+  run locally only and print the ssh command to use by hand. --all polls
+  every host (list, status, doctor, version); --local ignores the fleet.
+  JSON output: list, status, doctor, version, hosts; --all prints
+  {"hosts":[...]}; doctor exits non-zero when a check fails.
 
 Transports: %s. The link and the key printed by add/show give access to
 the channel: pass them to its client only.
@@ -147,22 +169,80 @@ func main() {
 }
 
 func run(args []string, stdin io.Reader, stdout io.Writer) error {
-	if len(args) == 1 && (args[0] == "version" || args[0] == "--version") {
-		o := options()
-		fmt.Fprintf(stdout, "reflux %s (commit %s, %s)\nnode image   %s\negress image %s\n",
-			version(), commit(), runtime.Version(), o.NodeImage, o.EgressImage)
-		return nil
+	ff, cmd, rest, err := takeFleetFlags(args)
+	if err != nil {
+		return err
 	}
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+	if cmd == "" || cmd == "-h" || cmd == "--help" || cmd == "help" {
 		fmt.Fprintf(stdout, usage, strings.Join(supportedTransports(), ", "))
 		return nil
+	}
+	if cmd == "--version" {
+		return printVersion(stdout)
+	}
+	wantJSON := ff.json
+	if jsonCommand[cmd] && len(rest) > 0 && rest[len(rest)-1] == "--json" {
+		wantJSON = true
+		rest = rest[:len(rest)-1]
+	}
+	if ff.json && !jsonCommand[cmd] {
+		return errors.New("--json is only for list, status, doctor, version and hosts")
+	}
+	if cmd == "hosts" {
+		if ff.host != "" || ff.all {
+			return errors.New("hosts lists every host; --host and --all are not used with it")
+		}
+		if len(rest) != 0 {
+			return errors.New("usage: reflux hosts [--json]")
+		}
+		return cmdFleetHosts(wantJSON, stdout)
+	}
+	target, err := resolveFleetTarget(ff)
+	if err != nil {
+		return err
+	}
+	if target.mode != targetLocal {
+		return runFleet(target, cmd, rest, wantJSON, stdout)
+	}
+	return runLocal(cmd, rest, wantJSON, stdin, stdout)
+}
+
+func printVersion(stdout io.Writer) error {
+	o := options()
+	fmt.Fprintf(stdout, "reflux %s (commit %s, %s)\nnode image   %s\negress image %s\n",
+		version(), commit(), runtime.Version(), o.NodeImage, o.EgressImage)
+	return nil
+}
+
+// runLocal runs a command on this machine (the fleet not selected).
+func runLocal(cmd string, rest []string, wantJSON bool, stdin io.Reader, stdout io.Writer) error {
+	if cmd == "version" {
+		if len(rest) != 0 {
+			return errors.New("usage: reflux version [--json]")
+		}
+		if wantJSON {
+			return cmdVersionJSON(stdout)
+		}
+		return printVersion(stdout)
 	}
 	root, err := dataDir()
 	if err != nil {
 		return err
 	}
 	s := Store{Root: root}
-	cmd, rest := args[0], args[1:]
+	if wantJSON {
+		if len(rest) != 0 {
+			return fmt.Errorf("%s takes no arguments", cmd)
+		}
+		switch cmd {
+		case "list":
+			return cmdListJSON(s, fleetLocalLabel, stdout)
+		case "status":
+			return cmdStatusJSON(s, fleetLocalLabel, stdout)
+		case "doctor":
+			return cmdDoctorJSON(s, fleetLocalLabel, stdout)
+		}
+	}
 	if changes[cmd] {
 		wait := lockWait
 		if cmd == "heal" {
