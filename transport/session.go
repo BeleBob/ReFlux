@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -53,6 +54,10 @@ type Session struct {
 	keepaliveIdle   time.Duration
 	linkTimeoutIdle time.Duration
 	lastData        time.Time // the last IPv4 sent or received
+	// idlePingActive (OPENFLUX_IDLE_PING_ACTIVE=1, off by default) narrows
+	// idle pings to the active carrier and one next instead of every
+	// carrier: see idlePingTargetsLocked. Data still wakes every carrier.
+	idlePingActive bool
 
 	// exitSilentAfter: a ready exit whose client has not been heard on any
 	// carrier for this long resets the session (keepaliveLoop), so it stops
@@ -313,6 +318,7 @@ func NewSession(p PeerParameters, exit bool) (*Session, error) {
 		idleAfter:       time.Minute,
 		keepaliveIdle:   25 * time.Second,
 		linkTimeoutIdle: 80 * time.Second,
+		idlePingActive:  os.Getenv("OPENFLUX_IDLE_PING_ACTIVE") == "1",
 
 		exitSilentAfter: 2 * time.Minute,
 		pingSilentCap:   5 * time.Minute,
@@ -853,24 +859,7 @@ func (s *Session) pingQuiet(quiet time.Duration) {
 	var links []*transportLink
 	s.mu.Lock()
 	if s.ready {
-		now := s.now()
-		for _, name := range s.order {
-			l := s.links[name]
-			// A carrier left for not answering (session_answer.go) is
-			// pinged too: only a pong brings it back.
-			if !l.started || l.dead || (now.Sub(l.lastHeard) < quiet && !s.unansweredLocked(l, now)) {
-				continue
-			}
-			// A carrier the peer has been silent on for a long time is
-			// not fed more pings: on a striped carrier each one is a new
-			// piece, and a far end that is gone gives each one up
-			// (gaveUp) for hours. The peer's own packets bring it back;
-			// a carrier never heard from yet is still probed.
-			if s.pingSilentCap > 0 && !l.lastHeard.IsZero() && now.Sub(l.lastHeard) >= s.pingSilentCap {
-				continue
-			}
-			links = append(links, l)
-		}
+		links = s.pingTargetsLocked(s.now(), quiet)
 	}
 	s.mu.Unlock()
 	for _, l := range links {
@@ -880,6 +869,68 @@ func (s *Session) pingQuiet(quiet time.Duration) {
 			utils.Debugf("[SESSION] LinkPing -> %q", l.name)
 		}
 	}
+}
+
+// pingTargetsLocked returns the carriers pingQuiet pings at now: every
+// started carrier the peer has not been heard on for quiet (or left for not
+// answering). In idle with idlePingActive on it narrows that set to the
+// active carrier and one next (idlePingTargetsLocked). Caller holds s.mu.
+func (s *Session) pingTargetsLocked(now time.Time, quiet time.Duration) []*transportLink {
+	var links []*transportLink
+	for _, name := range s.order {
+		l := s.links[name]
+		// A carrier left for not answering (session_answer.go) is
+		// pinged too: only a pong brings it back.
+		if !l.started || l.dead || (now.Sub(l.lastHeard) < quiet && !s.unansweredLocked(l, now)) {
+			continue
+		}
+		// A carrier the peer has been silent on for a long time is
+		// not fed more pings: on a striped carrier each one is a new
+		// piece, and a far end that is gone gives each one up
+		// (gaveUp) for hours. The peer's own packets bring it back;
+		// a carrier never heard from yet is still probed.
+		if s.pingSilentCap > 0 && !l.lastHeard.IsZero() && now.Sub(l.lastHeard) >= s.pingSilentCap {
+			continue
+		}
+		links = append(links, l)
+	}
+	if s.idlePingActive && quiet == s.keepaliveIdle && s.idleLocked(now) {
+		links = s.idlePingTargetsLocked(now, links)
+	}
+	return links
+}
+
+// idlePingTargetsLocked narrows the carriers of an idle ping. A phone's
+// radio wakes for every ping relayed to the peer, and pinging every carrier
+// of a striped set in idle is a constant trickle of frames for nothing. The
+// active carrier is the first one the peer was heard on within linkTimeout
+// (IPv4 or a pong) or, when none was, the first of the highest-priority
+// group; it and the next carrier in priority order are pinged, so a failover
+// target is already known to work when the active one fails. If the peer has
+// not been heard on any carrier for linkTimeoutIdle, every carrier is pinged
+// again until one answers. Caller holds s.mu.
+func (s *Session) idlePingTargetsLocked(now time.Time, links []*transportLink) []*transportLink {
+	if len(links) <= 2 {
+		return links
+	}
+	if s.linkTimeoutIdle > 0 && (s.peerHeard.IsZero() || now.Sub(s.peerHeard) >= s.linkTimeoutIdle) {
+		return links
+	}
+	active := 0
+	for i, l := range links {
+		if s.linkTimeout > 0 && now.Sub(l.lastHeard) < s.linkTimeout {
+			active = i
+			break
+		}
+	}
+	next := active + 1
+	if next >= len(links) {
+		next = 0
+	}
+	if next == active {
+		return links[:1]
+	}
+	return []*transportLink{links[active], links[next]}
 }
 
 // pacingLocked returns how long a carrier may stay quiet before it is
