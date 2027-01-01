@@ -74,6 +74,8 @@ type fakeCups struct {
 	// msgs counts every change_cursors message, accepted or refused: the
 	// budget tests keep their message rate under the address's limit.
 	msgs int
+	// pings counts every shared_editor_ping keep-alive RPC.
+	pings int
 	// onCall, when set, receives the payload bytes of every accepted
 	// change_cursors message.
 	onCall func([]byte)
@@ -298,6 +300,9 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 			}
 			c.send(fmt.Sprintf(`{"id":%d,"subscribe":{}}`, cmd.ID))
 		case cmd.RPC != nil:
+			if cmd.RPC.Method == "shared_editor_ping" {
+				f.locked(func() { f.pings++ })
+			}
 			if cmd.RPC.Method == "shared_editor_change_cursors" {
 				f.locked(func() { f.msgs++ })
 			}
@@ -448,6 +453,11 @@ func (f *fakeCups) subscribers(room string) (n int) {
 
 func (f *fakeCups) messages() (n int) {
 	f.locked(func() { n = f.msgs })
+	return
+}
+
+func (f *fakeCups) pingCount() (n int) {
+	f.locked(func() { n = f.pings })
 	return
 }
 

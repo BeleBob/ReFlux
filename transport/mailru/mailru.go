@@ -16,7 +16,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -909,11 +911,6 @@ func (t *MailruDocsTransport) WaitSend(stop <-chan struct{}) bool {
 // to 6 KB/s and three made new connections wait longer; two gave 9 KB/s.
 func (t *MailruDocsTransport) QueueBytes() int { return int(2 * t.limits.rate * mailruMaxFrame) }
 
-// keepAliveLoop writes a keep-alive only into a quiet connection: any
-// write (tunnel data, a Session ping, a Socket.IO pong) does its job. Each
-// keep-alive is relayed to every editor of the document, so one sent
-// regardless of traffic woke both peers' radios every interval: on a
-// phone the cellular modem then never went idle.
 // extendSessionLoop renews the current connection's session every interval
 // (see extendSessionMsg).
 func (t *MailruDocsTransport) extendSessionLoop(every time.Duration) {
@@ -942,8 +939,36 @@ func (t *MailruDocsTransport) extendSessionLoop(every time.Duration) {
 	}
 }
 
+// keepAliveInterval is how often a quiet connection writes a keep-alive:
+// the transport's configured KeepAliveInterval, unless MAILRU_KEEPALIVE_SEC
+// gives another one in seconds (fractions allowed). Unset or invalid values
+// keep the configured interval. A keep-alive is still a Socket.IO event, so
+// it counts against the connection's message allowance (rotateAfterMsgs,
+// connMaxMsgs) like data does: a shorter interval only rotates sooner.
+func keepAliveInterval(cfg time.Duration) time.Duration {
+	v := os.Getenv("MAILRU_KEEPALIVE_SEC")
+	if v == "" {
+		return cfg
+	}
+	sec, err := strconv.ParseFloat(v, 64)
+	if err != nil || sec <= 0 {
+		utils.Debugf("[M-DOCS] ignoring MAILRU_KEEPALIVE_SEC=%q", v)
+		return cfg
+	}
+	return time.Duration(sec * float64(time.Second))
+}
+
+// keepAliveLoop writes a keep-alive only into a quiet connection: any
+// write (tunnel data, a Session ping, a Socket.IO pong) does its job. Each
+// keep-alive is relayed to every editor of the document, so one sent
+// regardless of traffic woke both peers' radios every interval: on a
+// phone the cellular modem then never went idle. MAILRU_KEEPALIVE_SEC
+// overrides the quiet connection's interval (unset: the configured one).
 func (t *MailruDocsTransport) keepAliveLoop() {
-	interval := t.GetConfig().KeepAliveInterval
+	interval := keepAliveInterval(t.GetConfig().KeepAliveInterval)
+	if interval <= 0 {
+		return
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	keepAliveMsg := `42["message",{"type":"cursor","cursor":"` + keepAliveCursor + `"}]`
