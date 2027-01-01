@@ -8,6 +8,22 @@
 > and to manage access for several clients. The documentation below is the
 > upstream OpenFlux documentation.
 
+## ReFlux CLI: fleet and JSON
+
+The `reflux` utility (`cmd/reflux`) manages exit nodes on a Docker host and
+several hosts from one machine. `~/.config/reflux/fleet.json` (`0600`, no
+secrets) lists hosts (`name`, `ssh`, `sudo_user`, `bin`, `home`, `role`,
+`default`); `reflux [--host H | --all | --local] [--json] <command>` selects
+where it runs (`REFLUX_HOST` and `REFLUX_FLEET` also apply). Read commands and
+a safe subset of changes run on a host over ssh with locally checked
+arguments; everything else stays local and prints the ssh command to use.
+`reflux hosts [--json]` shows the configuration, reachability and the version
+of `reflux` on each host. `list`, `status`, `doctor`, `version` and `hosts`
+have JSON output (`--all --json` polls every host in parallel into
+`{"hosts":[...]}`, and `doctor` exits non-zero on FAIL); JSON never includes
+client URLs, keys, contexts, backups, Telegram accounts, boards or channel
+ids. Full guide (in Russian): [docs/reflux/SERVER.ru.md](docs/reflux/SERVER.ru.md).
+
 Network stack research tool. IPv4 TCP/UDP tunnel with pluggable transports
 (including a signed JS scripting engine for writing new ones), a batched +
 zstd codec, and two exit-node backends (L3 raw forward / L4 gVisor proxy).
