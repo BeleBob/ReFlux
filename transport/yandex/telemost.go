@@ -1769,11 +1769,13 @@ func (t *TelemostTransport) handlePublisherAnswer(ans map[string]interface{}) {
 		// so do it here - the SFU ingests our RTP (it answers with RR) but
 		// never promotes the stream to a slot without them.
 		go t.runPublisherRTCP()
-		time.Sleep(150 * time.Millisecond)
+		// The three signalling messages share one WebSocket, so the SFU gets
+		// them in this order anyway; the fixed 150+200+100 ms sleeps that used
+		// to sit between them only delayed the publisher's start and every
+		// rejoin by up to 0.45 s. The RTCP SDES above is on its own transport
+		// and runPublisherRTCP sends it without waiting for these.
 		_ = t.sendUpdatePublisherTrackDescription()
-		time.Sleep(200 * time.Millisecond)
 		_ = t.sendSetSlots()
-		time.Sleep(100 * time.Millisecond)
 		_ = t.sendSDKCodecsInfo()
 		// Pion's own counters are the only trustworthy answer to "did the SFU
 		// ever see our video": if remote-inbound-rtp never appears, it is
@@ -1954,6 +1956,7 @@ func (t *TelemostTransport) runPublisherKeepalive(stop <-chan struct{}) {
 	// fillerEvery ticks (see telemost_idle.go).
 	idleEvery := fillerEvery()
 	sent, tick := 0, 0
+	var lastData time.Time
 	lastLog := time.Now()
 	var lastKeyframe time.Time
 	done := t.Done()
@@ -1981,10 +1984,15 @@ func (t *TelemostTransport) runPublisherKeepalive(stop <-chan struct{}) {
 			}
 		}
 		if len(frames) == 0 {
-			if idleEvery > 1 && tick%idleEvery != 0 {
+			if !fillerDue(lastData, time.Now(), tick, idleEvery) {
 				continue
 			}
 			frames = [][]byte{filler(sent)}
+		} else {
+			// Real data just went out on this lane: it already keeps the
+			// stream alive, so filler stays off until it goes quiet again
+			// (see telemost_idle.go).
+			lastData = time.Now()
 		}
 		// Spread this tick's frames evenly across the tick instead of
 		// writing them back to back. Fragments carry a frameSeq
