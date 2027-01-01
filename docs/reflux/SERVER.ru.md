@@ -159,7 +159,14 @@ reflux [--host H | --all | --local] [--json] <команда> [аргумент�
 ```
 
 У `list`, `status`, `doctor`, `version` и `hosts` `--json` можно писать и
-после команды. У остальных команд `--json` нет.
+после команды. У остальных команд `--json` нет. Флаги, поставленные после
+команды, не считаются глобальными: `reflux status --host aeza` не уйдёт на
+`aeza` и не выполнится молча локально — команды без аргументов (`list`,
+`status`, `doctor`, `heal`, `version`) откажут с подсказкой «global flags go
+before the command». На сервере с cron `reflux heal`: если на нём лежит
+`fleet.json` с `default`, cron-команда без `--local` уйдёт по ssh — в cron и
+на самом сервере пишите `reflux --local heal` или не задавайте `default` в
+`fleet.json` на сервере.
 
 **Что выполняется на хосте.** По ssh (`BatchMode=yes`, `ConnectTimeout=8`,
 `StrictHostKeyChecking=yes`) запускается `sudo -n -u <sudo_user> env

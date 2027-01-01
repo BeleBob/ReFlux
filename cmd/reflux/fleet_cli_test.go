@@ -184,8 +184,9 @@ func TestFleetCLISelectionAndConflicts(t *testing.T) {
 
 	// Global flags after the command are not global.
 	callsBefore = rec.count()
-	if err := run([]string{"list", "--local"}, nil, io.Discard); err == nil {
-		t.Error("list --local was accepted as a global flag")
+	err := run([]string{"list", "--local"}, nil, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "global flags go before the command") {
+		t.Errorf("list --local: err = %v, want the global-flags hint", err)
 	}
 	if rec.count() != callsBefore {
 		t.Error("list --local reached ssh")
@@ -373,6 +374,66 @@ func TestFleetSingleHostJSON(t *testing.T) {
 	var unreachable jsonHostError
 	if jerr := json.Unmarshal(out.Bytes(), &unreachable); jerr != nil || unreachable.OK || !strings.Contains(unreachable.Error, "Connection refused") {
 		t.Errorf("unreachable JSON = %+v, %v", unreachable, jerr)
+	}
+
+	// A command that failed on the host for a real reason keeps that reason:
+	// sudo without NOPASSWD or missing permissions must not read as an old
+	// binary asking for an update.
+	for _, remoteErr := range []string{
+		"sudo: a password is required",
+		"mkdir: cannot create directory '/home/reflux/reflux': Permission denied",
+		"/bin/sh: 1: /home/reflux/.local/bin/reflux: Permission denied",
+	} {
+		fakeFleetSSH(t, func([]string) (string, string, error) {
+			return "", remoteErr + "\n", errors.New("exit status 1")
+		})
+		out.Reset()
+		err = run([]string{"--host", "edge", "--json", "list"}, nil, &out)
+		if err == nil || !strings.Contains(err.Error(), "host edge: "+remoteErr) {
+			t.Errorf("%q: err = %v, want host edge: %s", remoteErr, err, remoteErr)
+		}
+		if err != nil && strings.Contains(err.Error(), "update reflux") {
+			t.Errorf("%q: real cause hidden: %v", remoteErr, err)
+		}
+		var reported jsonHostError
+		if jerr := json.Unmarshal(out.Bytes(), &reported); jerr != nil || reported.OK || reported.Error != remoteErr {
+			t.Errorf("%q: JSON = %+v, %v\n%s", remoteErr, reported, jerr, out.String())
+		}
+	}
+}
+
+func TestLocalNoArgsCommandsRejectTrailingFlags(t *testing.T) {
+	// No fleet config and no REFLUX_HOST: a trailing flag must still be
+	// refused instead of being ignored and running the command locally.
+	t.Setenv("REFLUX_FLEET", filepath.Join(t.TempDir(), "missing.json"))
+	t.Setenv("REFLUX_HOST", "")
+	rec := fakeFleetSSH(t, func([]string) (string, string, error) { return "", "", nil })
+	cases := [][]string{
+		{"list", "--host", "aeza"},
+		{"status", "--host", "aeza"},
+		{"doctor", "--host", "edge"},
+		{"heal", "--local"},
+		{"heal", "--host", "edge"},
+		{"version", "--host", "edge"},
+		{"list", "--json", "--local"},
+		{"status", "--json", "--all"},
+	}
+	for _, args := range cases {
+		var out bytes.Buffer
+		err := run(args, nil, &out)
+		if err == nil {
+			t.Errorf("%q: accepted, trailing flag ignored", args)
+			continue
+		}
+		if !strings.Contains(err.Error(), "global flags go before the command") {
+			t.Errorf("%q: error lacks the hint: %v", args, err)
+		}
+		if out.Len() != 0 {
+			t.Errorf("%q: wrote output before failing: %q", args, out.String())
+		}
+	}
+	if rec.count() != 0 {
+		t.Errorf("trailing flags reached ssh: %d call(s)", rec.count())
 	}
 }
 
@@ -572,6 +633,29 @@ func TestFleetHostsCommand(t *testing.T) {
 	}
 	if err := run([]string{"hosts", "extra"}, nil, io.Discard); err == nil {
 		t.Error("hosts extra accepted")
+	}
+
+	// A real remote failure (sudo without NOPASSWD) is shown, not hidden
+	// behind the update advice.
+	fakeFleetSSH(t, func(args []string) (string, string, error) {
+		if sshHost(args) == "ru-vps" {
+			return `{"version":"v1.2.3","commit":"abc1234","json":1}` + "\n", "", nil
+		}
+		return "", "sudo: a password is required\n", errors.New("exit status 1")
+	})
+	text.Reset()
+	if err := run([]string{"hosts", "--json"}, nil, &text); err == nil {
+		t.Error("hosts with a sudo failure returned nil error")
+	}
+	var failed jsonHosts
+	if err := json.Unmarshal(text.Bytes(), &failed); err != nil {
+		t.Fatalf("%v\n%s", err, text.String())
+	}
+	if len(failed.Hosts) != 2 || failed.Hosts[1].OK || failed.Hosts[1].Error != "sudo: a password is required" {
+		t.Errorf("sudo failure host = %+v", failed.Hosts)
+	}
+	if strings.Contains(failed.Hosts[1].Error, "update reflux") {
+		t.Errorf("sudo failure hidden behind update advice: %+v", failed.Hosts[1])
 	}
 }
 

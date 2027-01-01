@@ -427,7 +427,8 @@ func validateDelegated(cmd string, args []string) error {
 	switch cmd {
 	case "list", "status", "doctor", "version":
 		if len(args) != 0 {
-			return fmt.Errorf("%s takes no arguments", cmd)
+			return fmt.Errorf("%s takes no arguments; global flags go before the command: reflux [--host H | --all | --local] [--json] %s",
+				cmd, cmd)
 		}
 		return nil
 	case "pause", "resume":
@@ -618,14 +619,13 @@ func firstLine(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// looksLikeSSHFailure says a remote failure came from ssh itself (no
-// route, authentication, timeout) rather than from the reflux binary.
-func looksLikeSSHFailure(detail string) bool {
+// looksLikeOldBinary says a remote stderr line is an old reflux refusing the
+// command or flags the fleet passes, rather than a remote command failing
+// for another reason (sudo without NOPASSWD, wrong permissions, ...).
+func looksLikeOldBinary(detail string) bool {
 	d := strings.ToLower(detail)
 	for _, s := range []string{
-		"ssh:", "connect to host", "connection", "timed out", "permission denied",
-		"host key", "could not resolve", "no route", "network is unreachable",
-		"exit status 255", "kex_exchange", "banner",
+		"unknown command", "flag provided but not defined", "no such flag", "usage: reflux",
 	} {
 		if strings.Contains(d, s) {
 			return true
@@ -634,19 +634,22 @@ func looksLikeSSHFailure(detail string) bool {
 	return false
 }
 
-// classifyRemoteFailure turns a failed remote run into a useful error: an
-// ssh failure keeps its own words, while an ssh that worked but produced
-// no JSON (or no version JSON) means the host runs an older reflux.
+// classifyRemoteFailure turns a failed remote run into a useful error: the
+// remote stderr keeps its own words (sudo failing, no permission on
+// REFLUX_HOME or bin, an ssh failure), and "update reflux on the host" is
+// kept for an old binary that takes no JSON or fails with an unknown
+// command/flag, and for a silent failure with no stderr at all.
 func classifyRemoteFailure(stderr []byte, err error, hadOutput bool) error {
 	detail := firstLine(strings.TrimSpace(string(stderr)))
-	if detail == "" && err != nil {
-		detail = err.Error()
+	if detail != "" {
+		if looksLikeOldBinary(detail) {
+			return errors.New("update reflux on the host")
+		}
+		return errors.New(detail)
 	}
 	if !hadOutput {
-		if detail != "" && looksLikeSSHFailure(detail) {
-			return errors.New(detail)
-		}
-		if detail == "" && err != nil {
+		var exit *exec.ExitError
+		if err != nil && !errors.As(err, &exit) {
 			return err
 		}
 	}

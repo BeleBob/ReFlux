@@ -214,12 +214,20 @@ func printVersion(stdout io.Writer) error {
 	return nil
 }
 
+// localNoArgs are local commands that take no arguments: trailing flags
+// are refused rather than silently ignored, so a global flag put after the
+// command cannot make it run locally by mistake.
+var localNoArgs = map[string]bool{
+	"list": true, "status": true, "doctor": true, "heal": true, "version": true,
+}
+
 // runLocal runs a command on this machine (the fleet not selected).
 func runLocal(cmd string, rest []string, wantJSON bool, stdin io.Reader, stdout io.Writer) error {
+	if len(rest) > 0 && localNoArgs[cmd] {
+		return fmt.Errorf("%s takes no arguments; global flags go before the command: reflux [--host H | --all | --local] [--json] %s",
+			cmd, cmd)
+	}
 	if cmd == "version" {
-		if len(rest) != 0 {
-			return errors.New("usage: reflux version [--json]")
-		}
 		if wantJSON {
 			return cmdVersionJSON(stdout)
 		}
@@ -231,9 +239,6 @@ func runLocal(cmd string, rest []string, wantJSON bool, stdin io.Reader, stdout 
 	}
 	s := Store{Root: root}
 	if wantJSON {
-		if len(rest) != 0 {
-			return fmt.Errorf("%s takes no arguments", cmd)
-		}
 		switch cmd {
 		case "list":
 			return cmdListJSON(s, fleetLocalLabel, stdout)

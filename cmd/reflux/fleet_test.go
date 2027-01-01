@@ -220,6 +220,37 @@ func TestResolveFleetTarget(t *testing.T) {
 	}
 }
 
+func TestClassifyRemoteFailure(t *testing.T) {
+	const sudoMsg = "sudo: a password is required"
+	cases := []struct {
+		name      string
+		stderr    string
+		err       error
+		hadOutput bool
+		want      string
+	}{
+		{"sudo needs a password", sudoMsg + "\n", errors.New("exit status 1"), false, sudoMsg},
+		{"no permission on home", "mkdir: cannot create directory '/home/reflux/reflux': Permission denied\n", errors.New("exit status 1"), false, "Permission denied"},
+		{"no permission on bin", "/bin/sh: 1: /home/reflux/.local/bin/reflux: Permission denied\n", errors.New("exit status 126"), false, "Permission denied"},
+		{"ssh failure", "ssh: connect to host mesh: Connection refused\n", errors.New("exit status 255"), false, "Connection refused"},
+		{"old binary prints text", "", nil, true, "update reflux on the host"},
+		{"old binary unknown command", "reflux: unknown command \"version\"\n", errors.New("exit status 1"), false, "update reflux on the host"},
+		{"old binary unknown flag", "flag provided but not defined: -json\n", errors.New("exit status 2"), false, "update reflux on the host"},
+		{"silent exit with no stderr", "", errors.New("exit status 1"), false, "update reflux on the host"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := classifyRemoteFailure([]byte(c.stderr), c.err, c.hadOutput)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Errorf("classifyRemoteFailure = %v, want %q", err, c.want)
+			}
+			if c.want != "update reflux on the host" && strings.Contains(err.Error(), "update reflux") {
+				t.Errorf("real cause hidden behind the update advice: %v", err)
+			}
+		})
+	}
+}
+
 func TestTakeFleetFlags(t *testing.T) {
 	eq := func(a, b []string) bool {
 		if len(a) == 0 && len(b) == 0 {
