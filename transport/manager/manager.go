@@ -90,6 +90,9 @@ func (m *Manager) Session() *transport.Session { return m.session }
 // InflightBytes forwards the session's window hint (transport.WindowHinter).
 func (m *Manager) InflightBytes() int { return m.session.InflightBytes() }
 
+// Wake forwards the wake to the session's carriers (transport.Waker).
+func (m *Manager) Wake() { m.session.Wake() }
+
 // Add attaches an already-built transport. Priority is used to order
 // transports for handshake and for control traffic.
 func (m *Manager) Add(name, typ string, raw transport.Transport, priority int, provider CookieProvider) error {
