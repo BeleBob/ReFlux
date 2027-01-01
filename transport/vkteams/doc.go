@@ -6,19 +6,12 @@
 // api.go and room.go; they are adapted from olcRTC (Apache-2.0), see
 // NOTICE.md.
 //
-// This package currently holds the API stage only: creating rooms
-// (CreateRoom) and the room link handling, used by `reflux vkteams create`
-// and the client's document list. The carrier itself (signalling, WebRTC
-// media track, VP8 lane) lands in a later stage; registry.New answers
-// ErrCarrierNotReady for the type until then.
+// The carrier itself (carrier.go) implements OpenFlux's transport.Transport:
+// the guest join yields the signalling endpoint and ICE servers, the ported
+// VK Calls engine (internal/engine/vkcalls) connects to the call's SFU over
+// WebRTC, and the ported VP8/KCP channel (internal/transport/vp8channel)
+// carries the byte stream inside the published and received video tracks.
 package vkteams
-
-import "errors"
 
 // Type is the carrier's name in client.json, share links and the registry.
 const Type = "vkteams"
-
-// ErrCarrierNotReady is returned by the registry until the carrier is wired:
-// rooms exist and can be stored for a client, but a node cannot run the
-// carrier yet.
-var ErrCarrierNotReady = errors.New("vkteams: carrier is not available in this build yet (room API only)")

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -26,7 +25,6 @@ import (
 	"github.com/p1neappleXpress/OpenFlux/transport/phpbox"
 	"github.com/p1neappleXpress/OpenFlux/transport/registry"
 	"github.com/p1neappleXpress/OpenFlux/transport/script"
-	"github.com/p1neappleXpress/OpenFlux/transport/vkteams"
 	"github.com/p1neappleXpress/OpenFlux/tunnel"
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
@@ -313,6 +311,7 @@ func main() {
 	flag.StringVar(&mailruCookiesFile, "mailru-cookies-file", "", "Cookies of a signed-in mail.ru account for mailru transports")
 	cupsonlineURL := flag.String("cupsonline-url", "", "URL for the cupsonline transport")
 	avitoURL := flag.String("avito-url", "", "URL for the avito transport")
+	vkteamsURL := flag.String("vkteams-url", "", "URL (VK Teams call join link) for the vkteams transport")
 	avitoCookies := flag.String("avito-cookies", "", "Raw cookie string for code.avito.ru (or path to Netscape cookies.txt)")
 	onemeToken := flag.String("oneme-token", "", "MAX token for the oneme transport")
 	onemeUID := flag.String("oneme-uid", "", "MAX uid for the oneme transport")
@@ -885,6 +884,7 @@ DEPRECATED (removed in v2)
 			"mailru":     *mailruURL,
 			"cupsonline": *cupsonlineURL,
 			"avito":      *avitoURL,
+			"vkteams":    *vkteamsURL,
 		}
 		specs = buildTransportSpecs(specs, urls, nil)
 	} else if *transportsFlag != "" {
@@ -899,6 +899,7 @@ DEPRECATED (removed in v2)
 			"mailru":     *mailruURL,
 			"cupsonline": *cupsonlineURL,
 			"avito":      *avitoURL,
+			"vkteams":    *vkteamsURL,
 		}
 		if globalDocUrl != "" && globalDocUrl != "http://#" && urls["yandex"] == "" {
 			urls["yandex"] = globalDocUrl
@@ -949,11 +950,12 @@ DEPRECATED (removed in v2)
 		}
 	}
 
-	// Telemost's media runs over WebRTC's own UDP sockets, which neither the
-	// macOS bypass routes (TCP only) nor the Windows interface binding cover:
-	// under the full tunnel they would loop into the tunnel they carry.
-	if *role == roleClient && *inbound == inboundTUN && hasTelemost(specs) {
-		log.Fatalf("Telemost does not work under --inbound=tun yet: use --inbound=socks5 (the apps' proxy mode)")
+	// The WebRTC carriers (Telemost, VK Teams) run their media over WebRTC's
+	// own UDP sockets, which neither the macOS bypass routes (TCP only) nor
+	// the Windows interface binding cover: under the full tunnel they would
+	// loop into the tunnel they carry.
+	if *role == roleClient && *inbound == inboundTUN && hasWebRTC(specs) {
+		log.Fatalf("Telemost and VK Teams do not work under --inbound=tun yet: use --inbound=socks5 (the apps' proxy mode)")
 	}
 
 	// Validate --codec with the multi-transport path. Session always uses
@@ -1126,8 +1128,6 @@ DEPRECATED (removed in v2)
 		// Classic single-transport path without a Session: no key (the
 		// Session needs one), or a bench role.
 		// The types the classic path serves; the registry builds them.
-		// vkteams is listed for the apps and links, but its carrier is not
-		// in this build yet: the registry answers ErrCarrierNotReady below.
 		switch *transportType {
 		case "boards", "vyandex", "yandex", "oneme", "cupsonline", "avito", "mailru", "telemost", "mixed", "vkteams":
 		default:
@@ -1136,9 +1136,6 @@ DEPRECATED (removed in v2)
 		inner, err := registry.New(*transportType, globalDocUrl,
 			classicParams(maxToken, maxUid, isExit, *lanesFlag),
 			registry.Options{Base: config, IsExit: isExit, YandexCookiesFile: yandexCookiesFile, MailruCookiesFile: mailruCookiesFile, AvitoCookies: avitoCookiesStr})
-		if errors.Is(err, vkteams.ErrCarrierNotReady) {
-			log.Fatalf("%v", err)
-		}
 		if err != nil {
 			log.Fatalf("%s: %v", *transportType, err)
 		}
@@ -1247,15 +1244,16 @@ DEPRECATED (removed in v2)
 		}
 	}
 
-	// A Telemost participant that vanishes without closing its socket lingers
-	// on the SFU as a ghost for ~50 s; stop cleanly on a signal so the lanes
-	// leave the room and a quick restart finds it empty.
-	if hasTelemost(specs) {
+	// A Telemost or VK Teams participant that vanishes without closing its
+	// socket lingers on the SFU as a ghost for ~50-90 s; stop cleanly on a
+	// signal so the carriers leave the room (and the WebRTC carriers send
+	// their hangup) and a quick restart finds it empty.
+	if hasWebRTC(specs) {
 		sigCh := make(chan os.Signal, 1)
 		notifySignals(sigCh)
 		go func() {
 			<-sigCh
-			log.Printf("Signal received, leaving Telemost room cleanly...")
+			log.Printf("Signal received, leaving the WebRTC carrier room cleanly...")
 			_ = trans.Stop()
 			os.Exit(0)
 		}()
@@ -1543,10 +1541,12 @@ func runClientTUN(trans transport.Transport) {
 	os.Exit(0)
 }
 
-// hasTelemost reports whether any configured transport is a Telemost one.
-func hasTelemost(specs []transportSpec) bool {
+// hasWebRTC reports whether any configured transport runs its media over
+// WebRTC's own UDP sockets (Telemost, VK Teams): those do not work under
+// --inbound=tun yet and linger on their SFU unless stopped cleanly.
+func hasWebRTC(specs []transportSpec) bool {
 	for _, sp := range specs {
-		if sp.Type == "telemost" {
+		if sp.Type == "telemost" || sp.Type == "vkteams" {
 			return true
 		}
 	}

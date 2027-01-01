@@ -68,16 +68,16 @@ USAGE
                            Telemost VP8 framing: kf is the old keyframe wire
                            format, frame sends inter-frames (needs the new
                            app decoder), auto = role default (kf on an exit)
-  reflux vkteams [status [--probe] [<client>] | create [<client>]]
-                           VK Teams rooms (API stage): create makes a guest
-                           room (no account) and keeps it in the room pool
-                           (vkteams/rooms.json), status lists the pool and
-                           probes the rooms (--probe). The carrier itself is
-                           not in this build yet, so giving a room to a
-                           client (create <client>, renew, docs add) is
-                           refused; a gone link is replaced by the check
-                           itself, a live room rotates at 04:00-05:00 once
-                           the carrier lands
+  reflux vkteams [status [--probe] [<client>] | create [<client>] |
+                 renew <client> [<n>]]
+                           VK Teams rooms (the vkteams carrier: the tunnel
+                           runs inside a call's VP8 video track, guests only):
+                           create makes a room for a client or, without a
+                           name, for the room pool (vkteams/rooms.json);
+                           renew replaces a client's room; status lists the
+                           rooms and probes them (--probe). A gone link is
+                           replaced by the check itself, a live room rotates
+                           at 04:00-05:00
   reflux revoke <name> [--yes]
   reflux apply [--dry-run] render compose.yml and start/stop containers
   reflux update            pull new images, apply, remove old ReFlux images

@@ -37,13 +37,22 @@ func withVKTeams(t *testing.T, create func(context.Context) (string, error), pro
 	t.Cleanup(func() { vkteamsCreateRoom, vkteamsProbeRoom = oldCreate, oldProbe })
 }
 
-// withVKTeamsReady pretends this build has the vkteams carrier (stage 2):
-// a room can be given to a client, node.conf and the share link carry it
-// and the cold check runs. Restored after the test.
+// withVKTeamsReady keeps this build's vkteams carrier enabled for the test
+// (the default; restored after it). Its opposite turns the gate off to
+// exercise the guards of a build without the carrier.
 func withVKTeamsReady(t *testing.T) {
 	t.Helper()
 	old := vkteamsCarrierReady
 	vkteamsCarrierReady = true
+	t.Cleanup(func() { vkteamsCarrierReady = old })
+}
+
+// withoutVKTeamsReady turns the carrier gate off for a test that exercises
+// what a build without the vkteams carrier does.
+func withoutVKTeamsReady(t *testing.T) {
+	t.Helper()
+	old := vkteamsCarrierReady
+	vkteamsCarrierReady = false
 	t.Cleanup(func() { vkteamsCarrierReady = old })
 }
 
@@ -52,6 +61,7 @@ func createReturning(url string) func(context.Context) (string, error) {
 }
 
 func TestVKTeamsNotReadyRefusesClients(t *testing.T) {
+	withoutVKTeamsReady(t)
 	home := t.TempDir()
 	t.Setenv("REFLUX_HOME", home)
 	fakeDocker(t, "")
@@ -65,14 +75,13 @@ func TestVKTeamsNotReadyRefusesClients(t *testing.T) {
 		func(context.Context, string) error { calls++; return nil })
 	var out strings.Builder
 
-	// Giving a room to a client is refused before any room is made: the
-	// node cannot run the carrier (bootstrap skips it), so a client must
-	// never get the document until stage 2.
+	// Without the carrier in the build, giving a room to a client is refused
+	// before any room is made.
 	if err := run([]string{"vkteams", "create", "phone"}, nil, &out); !errors.Is(err, errVKTeamsNotReady) {
 		t.Fatalf("vkteams create phone = %v, want errVKTeamsNotReady", err)
 	}
-	if !strings.Contains(errVKTeamsNotReady.Error(), "stage 2") {
-		t.Errorf("refusal does not name the stage: %q", errVKTeamsNotReady)
+	if !strings.Contains(errVKTeamsNotReady.Error(), "not available in this build") {
+		t.Errorf("refusal does not say the carrier is missing: %q", errVKTeamsNotReady)
 	}
 	if calls != 0 {
 		t.Errorf("create called the room API %d time(s) though refused", calls)
@@ -102,7 +111,10 @@ func TestVKTeamsNotReadyRefusesClients(t *testing.T) {
 }
 
 func TestVKTeamsCreateAndDocs(t *testing.T) {
-	withVKTeamsReady(t)
+	// The carrier is in this build by default: no test gate needed.
+	if !vkteamsCarrierReady {
+		t.Fatal("vkteamsCarrierReady is false in this build")
+	}
 	home := t.TempDir()
 	t.Setenv("REFLUX_HOME", home)
 	fakeDocker(t, "")
@@ -168,6 +180,20 @@ func TestVKTeamsCreateAndDocs(t *testing.T) {
 	}
 	if parsed, err := share.Decode(link); err != nil || len(parsed.Transports) != 2 || parsed.Transports[1].Type != "vkteams" {
 		t.Errorf("decoded link = %+v, err %v", parsed, err)
+	}
+	// The ConfigOffer the node hands its app carries the room too: create
+	// ran apply -> render -> writeOffer.
+	var off offer
+	if raw, err := os.ReadFile(s.offerPath("phone")); err != nil {
+		t.Fatalf("offer file: %v", err)
+	} else if err := json.Unmarshal(raw, &off); err != nil {
+		t.Fatalf("offer file json: %v", err)
+	}
+	offerLink := strings.Replace(off.Link, refluxPrefix, share.Prefix, 1)
+	if parsed, err := share.Decode(offerLink); err != nil {
+		t.Fatalf("offer link: %v", err)
+	} else if len(parsed.Transports) != 2 || parsed.Transports[1].Type != "vkteams" || parsed.Transports[1].URL != vkRoom {
+		t.Errorf("offer link transports = %+v, want the room as the second carrier", parsed.Transports)
 	}
 }
 
@@ -987,6 +1013,7 @@ func TestVKTeamsStatusProbe(t *testing.T) {
 // documents, the share link carries only those, and a room-only client is a
 // clear error instead of a node config that would crash-loop.
 func TestVKTeamsRoomIgnoredUntilCarrierReady(t *testing.T) {
+	withoutVKTeamsReady(t)
 	home := t.TempDir()
 	t.Setenv("REFLUX_HOME", home)
 	fakeDocker(t, "")
@@ -1044,20 +1071,20 @@ func TestVKTeamsRoomIgnoredUntilCarrierReady(t *testing.T) {
 	if err := s.Save(solo); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SyncConf(solo); err == nil || !strings.Contains(err.Error(), "stage 2") {
+	if err := s.SyncConf(solo); err == nil || !strings.Contains(err.Error(), "no vkteams carrier") {
 		t.Errorf("SyncConf of a room-only client: %v", err)
 	}
 	if conf := nodeConf(solo); strings.Contains(conf, "vkteams") {
 		t.Errorf("nodeConf of a room-only client: %q", conf)
 	}
-	if err := render(s); err == nil || !strings.Contains(err.Error(), "solo") || !strings.Contains(err.Error(), "stage 2") {
+	if err := render(s); err == nil || !strings.Contains(err.Error(), "solo") || !strings.Contains(err.Error(), "no vkteams carrier") {
 		t.Errorf("render with a room-only client: %v", err)
 	}
 	soloKey, err := s.Key("solo")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := shownLink(solo, soloKey); err == nil || !strings.Contains(err.Error(), "stage 2") {
+	if _, err := shownLink(solo, soloKey); err == nil || !strings.Contains(err.Error(), "no vkteams carrier") {
 		t.Errorf("shownLink of a room-only client: %v", err)
 	}
 }

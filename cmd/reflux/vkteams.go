@@ -15,23 +15,23 @@ import (
 	"github.com/p1neappleXpress/OpenFlux/transport/vkteams"
 )
 
-// VK Teams rooms (the vkteams carrier's API stage). A room is a guest-created
-// call invite (https://calls.myteam.mail.ru/join/<hash>): creating one needs
-// no account, cookies or VK login, and both ends join it as guests.
+// VK Teams rooms (the vkteams carrier). A room is a guest-created call
+// invite (https://calls.myteam.mail.ru/join/<hash>): creating one needs no
+// account, cookies or VK login, and both ends join it as guests.
 //
 //	reflux/vkteams/state.json  per-client room state (probe, cold tracking)
 //	reflux/vkteams/rooms.json  the room pool: rooms made without a client
 //
-// The carrier itself is not in this core build yet (vkteamsCarrierReady is
-// false), so a room is never given to a client: `reflux vkteams create`
-// without a name keeps it in the room pool, a named create/renew and
-// `reflux docs <client> add vkteams ...` are refused, and a room left in
-// client.json by hand is ignored by node.conf and the client's link
-// (usableDocs). A node skips the carrier with a warning (ErrCarrierNotReady
-// is not fatal). The client-room renewal and the doctor checks below are
-// ready for stage 2, when the carrier lands and vkteamsCarrierReady turns
-// on; the room sits in standby (priority 50) until the 72 h room-lifetime
-// test and the phone measurement pass.
+// The carrier itself lives in transport/vkteams (VK Calls signalling, WebRTC
+// media track, VP8/KCP channel; NOTICE.md). vkteamsCarrierReady is true:
+// `reflux vkteams create <client>`, `renew` and `reflux docs <client> add
+// vkteams ...` give a room to a client, node.conf and the client's link
+// (ConfigOffer) carry it, and renewVKTeams and the cold check run. The room
+// sits in standby (priority 50) until the 72 h room-lifetime test and the
+// phone measurement pass; an app that does not know the vkteams type yet
+// rejects the whole link and ConfigOffer, so give a room only to a client
+// whose app supports it. A room made without a client stays in the room
+// pool (vkteams/rooms.json), never docs-pool.txt.
 
 const (
 	vkteamsType = vkteams.Type
@@ -75,23 +75,21 @@ var (
 )
 
 // vkteamsCarrierReady says whether this core build runs the vkteams
-// carrier. The API stage ships rooms only: registry.New answers
-// vkteams.ErrCarrierNotReady and a node skips the carrier, so a room is
-// never given to a client yet (checkDoc refuses it, render leaves it out of
-// node.conf and the client's link, the cold check stays quiet). Stage 2
-// turns this on together with the carrier (signalling, WebRTC media track,
-// VP8 lane).
-var vkteamsCarrierReady = false
+// carrier (transport/vkteams.NewTransport, registered in registry.New).
+// True since the carrier landed; the gate stays so a build or a test
+// without it can turn the vkteams paths off: checkDoc refuses a room for a
+// client, render leaves it out of node.conf and the client's link
+// (usableDocs), and the cold check stays quiet.
+var vkteamsCarrierReady = true
 
 // errVKTeamsNotReady refuses what would put a vkteams room into a client
-// while this build cannot run the carrier.
-var errVKTeamsNotReady = errors.New("the vkteams carrier is not in this core build yet (stage 2): a room cannot be given to a client; `reflux vkteams create` without a name keeps one in the room pool")
+// while this build cannot run the carrier (vkteamsCarrierReady false).
+var errVKTeamsNotReady = errors.New("the vkteams carrier is not available in this build: a room cannot be given to a client; `reflux vkteams create` without a name keeps one in the room pool")
 
 // carrierReady says whether this build runs the transport type: a vkteams
 // document is left out of node.conf and the client's link while the carrier
-// is not in the build, so a client that has one (only possible by hand
-// until stage 2) keeps working over its other documents instead of taking
-// its node down.
+// is not in the build, so a client that has one keeps working over its other
+// documents instead of taking its node down.
 func carrierReady(transport string) bool {
 	return transport != vkteamsType || vkteamsCarrierReady
 }
@@ -112,7 +110,7 @@ func usableDocs(c Client) []Doc {
 // errNoUsableDocs says a client's documents are all vkteams rooms while this
 // build has no carrier for them: nothing can be rendered for its node.
 func errNoUsableDocs(c Client) error {
-	return fmt.Errorf("%s has only vkteams room(s), and this core build has no vkteams carrier yet (stage 2): give it another document first (reflux docs %s add <url>)", c.Name, c.Name)
+	return fmt.Errorf("%s has only vkteams room(s), and this build has no vkteams carrier: give it another document first (reflux docs %s add <url>)", c.Name, c.Name)
 }
 
 func isVKTeams(d Doc) bool { return d.Transport == vkteamsType }
@@ -210,8 +208,8 @@ func probeVKTeams(rs *vkteamsRoomState, url string, now time.Time) error {
 
 // vkteamsRoomPool is the room pool (vkteams/rooms.json): rooms made without
 // a client. They stay out of docs-pool.txt, whose documents are handed to
-// any client: a room is a carrier's own and goes to a client only once the
-// build runs the carrier (stage 2).
+// any client: a room is a carrier's own and is given to a client by hand
+// (reflux docs <client> add) or by renewVKTeams.
 type vkteamsRoomPool struct {
 	Rooms []vkteamsRoomState `json:"rooms,omitempty"`
 }
@@ -656,7 +654,7 @@ func cmdVKTeamsCreate(s Store, args []string, stdout io.Writer) error {
 			return err
 		}
 		fmt.Fprintf(stdout, "Created VK Teams room and saved to the room pool (%s): %s\n", s.vkteamsRoomsPath(), uri)
-		fmt.Fprintln(stdout, "Note: the vkteams carrier is not in this core build yet (stage 2): the room waits in the room pool and is not given to a client.")
+		fmt.Fprintf(stdout, "To give it to a client: reflux docs <client> add %s (or `reflux vkteams create <client>` for a fresh room).\n", uri)
 		return nil
 	}
 	c, err := s.AddDoc(name, d)

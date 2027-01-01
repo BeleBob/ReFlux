@@ -53,7 +53,7 @@ func observeDocs(c Client, st ipc.StatusPayload, up time.Duration, now time.Time
 	defer docWatch.Unlock()
 	for i, d := range docs {
 		if !carrierReady(d.Transport) {
-			// A carrier this build skips (a vkteams room before stage 2)
+			// A carrier this build cannot run (vkteamsCarrierReady false)
 			// is not in the node's config, so it is not watched as lost.
 			continue
 		}

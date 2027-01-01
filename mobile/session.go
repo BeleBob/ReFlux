@@ -2,7 +2,6 @@ package mobile
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -11,7 +10,6 @@ import (
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/transport/control"
 	"github.com/p1neappleXpress/OpenFlux/transport/manager"
-	"github.com/p1neappleXpress/OpenFlux/transport/vkteams"
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
 
@@ -129,41 +127,6 @@ func buildSessionWith(specsJSON, secret string, exit bool, opt sessionOptions) (
 	if err != nil {
 		return nil, nil, err
 	}
-	// A spec whose carrier this build does not have yet (registry.New
-	// answers vkteams.ErrCarrierNotReady while the vkteams carrier lands in
-	// its own stage) is skipped with a log line: the rest of the profile
-	// runs instead of the whole session failing.
-	built := make([]sessionSpec, 0, len(specs))
-	config := transport.DefaultConfig()
-	keys := make(map[string]string)
-	types := make(map[string]string)
-	m := manager.New(sess, nil, secret, context)
-	type builtCarrier struct {
-		spec     sessionSpec
-		raw      transport.Transport
-		provider bool
-	}
-	var carriers []builtCarrier
-	for _, spec := range specs {
-		specConfig := config
-		specConfig.Network = spec.Network
-		raw, err := buildCarrier(spec.Type, spec.URL, spec.Params, specConfig, exit)
-		if errors.Is(err, vkteams.ErrCarrierNotReady) {
-			appendLog(fmt.Sprintf("[ANDROID] Session: транспорт %s (%s) пропущен: %v", spec.Name, spec.Type, err))
-			continue
-		}
-		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", spec.Name, err)
-		}
-		provider, _ := raw.(manager.CookieProvider)
-		built = append(built, spec)
-		carriers = append(carriers, builtCarrier{spec: spec, raw: raw, provider: provider != nil})
-	}
-	if len(built) == 0 {
-		return nil, nil, fmt.Errorf("в профиле нет ни одного транспорта, доступного этой сборке")
-	}
-	specs = built
-
 	// A single-carrier client falls back to the classic layering while the
 	// exit does not answer the handshake (an exit that predates Session or
 	// runs classic) and upgrades once it does. A classic exit also serves
@@ -178,9 +141,18 @@ func buildSessionWith(specsJSON, secret string, exit bool, opt sessionOptions) (
 	appendLog(fmt.Sprintf("[ANDROID] Session: контекст шифрования sha256 %s (запасных: %d)",
 		utils.Sha256Short([]byte(context)), len(alternates)))
 
-	for _, bc := range carriers {
-		spec, raw := bc.spec, bc.raw
+	m := manager.New(sess, nil, secret, context)
+	config := transport.DefaultConfig()
+	keys := make(map[string]string)
+	types := make(map[string]string)
+	for _, spec := range specs {
 		types[spec.Name] = spec.Type
+		config := config
+		config.Network = spec.Network
+		raw, err := buildCarrier(spec.Type, spec.URL, spec.Params, config, exit)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", spec.Name, err)
+		}
 		if exit {
 			addExitRoom(spec.Name, raw)
 			// A cupsonline exit learns its rooms at start; older classic
@@ -203,7 +175,7 @@ func buildSessionWith(specsJSON, secret string, exit bool, opt sessionOptions) (
 		if spec.Type != "direct" && spec.Type != "oneme" {
 			m.SetURL(spec.Name, spec.URL)
 		}
-		if bc.provider {
+		if provider != nil {
 			keys[spec.Name] = spec.Type + " " + spec.URL
 			if spec.Type == "script" {
 				// What a script's setup page was given is kept like cookies; two scripts may share a URL.
@@ -349,15 +321,14 @@ func ApplyConfigOffer(offerJSON string) string {
 		return restart("mode_changed")
 	}
 
-	appliedSpecs, err := applyConfigSpecs(p, newSpecs, newSpecsJSON, alternates)
-	if err != nil {
+	if err := applyConfigSpecs(p, newSpecs, newSpecsJSON, alternates); err != nil {
 		return configOfferResult{
 			Status: "error", Error: err.Error(), Specs: newSpecsJSON,
 			Secret: cfg.Secret, Link: o.Link, Version: o.Version,
 		}.json()
 	}
 	return configOfferResult{
-		Status: "applied", Specs: appliedSpecs, Secret: cfg.Secret,
+		Status: "applied", Specs: newSpecsJSON, Secret: cfg.Secret,
 		Link: o.Link, Version: o.Version,
 	}.json()
 }
@@ -386,11 +357,8 @@ func cookieKeyFor(s sessionSpec) string {
 // applyConfigSpecs rebuilds the changed or new carriers first, then swaps
 // them into the Session and Manager, removes carriers no longer offered, and
 // saves the profile in memory. Carriers whose spec did not change keep
-// running untouched. A spec whose carrier this build does not have yet
-// (vkteams.ErrCarrierNotReady) is skipped with a log line and left out of the
-// saved profile, so one unknown carrier in an offer never breaks the live
-// session. It returns the specs JSON the profile was saved with.
-func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, alternates []string) (string, error) {
+// running untouched.
+func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, alternates []string) error {
 	old := make(map[string]sessionSpec, len(p.specs))
 	for _, s := range p.specs {
 		old[s.Name] = s
@@ -398,7 +366,7 @@ func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, a
 	next := make(map[string]sessionSpec, len(specs))
 	for _, s := range specs {
 		if _, dup := next[s.Name]; dup {
-			return specsJSON, fmt.Errorf("transport %q repeated in the offer", s.Name)
+			return fmt.Errorf("transport %q repeated in the offer", s.Name)
 		}
 		next[s.Name] = s
 	}
@@ -410,48 +378,22 @@ func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, a
 		replace  bool
 	}
 	var todo []carrierBuild
-	kept := make([]sessionSpec, 0, len(specs))
 	for _, s := range specs {
 		prev, ok := old[s.Name]
 		if ok && specEqual(prev, s) {
-			kept = append(kept, s)
 			continue
 		}
 		config := transport.DefaultConfig()
 		config.Network = s.Network
 		raw, err := buildCarrier(s.Type, s.URL, s.Params, config, false)
-		if errors.Is(err, vkteams.ErrCarrierNotReady) {
-			appendLog(fmt.Sprintf("[CONFIG] транспорт %s (%s) пропущен: %v", s.Name, s.Type, err))
-			continue
-		}
 		if err != nil {
 			for _, b := range todo {
 				_ = b.raw.Stop()
 			}
-			return specsJSON, fmt.Errorf("%s: %w", s.Name, err)
+			return fmt.Errorf("%s: %w", s.Name, err)
 		}
 		_, hasProvider := raw.(manager.CookieProvider)
 		todo = append(todo, carrierBuild{spec: s, raw: raw, provider: hasProvider, replace: ok})
-		kept = append(kept, s)
-	}
-	if len(kept) == 0 {
-		for _, b := range todo {
-			_ = b.raw.Stop()
-		}
-		return specsJSON, fmt.Errorf("в предложении нет ни одного транспорта, доступного этой сборке")
-	}
-	if len(kept) != len(specs) {
-		next = make(map[string]sessionSpec, len(kept))
-		for _, s := range kept {
-			next[s.Name] = s
-		}
-		b, jerr := json.Marshal(struct {
-			Context    string        `json:"context"`
-			Transports []sessionSpec `json:"transports"`
-		}{p.context, kept})
-		if jerr == nil {
-			specsJSON = string(b)
-		}
 	}
 
 	for _, b := range todo {
@@ -461,18 +403,18 @@ func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, a
 				return b.raw, nil
 			}); err != nil {
 				_ = b.raw.Stop()
-				return specsJSON, fmt.Errorf("%s: %w", s.Name, err)
+				return fmt.Errorf("%s: %w", s.Name, err)
 			}
 			continue
 		}
 		if err := p.sess.AddTransportPostStart(s.Name, b.raw, p.secret, p.context, s.Priority); err != nil {
 			_ = b.raw.Stop()
-			return specsJSON, fmt.Errorf("%s: %w", s.Name, err)
+			return fmt.Errorf("%s: %w", s.Name, err)
 		}
 		provider, _ := b.raw.(manager.CookieProvider)
 		if err := p.m.Add(s.Name, s.Type, b.raw, s.Priority, provider); err != nil {
 			_ = p.sess.RemoveTransport(s.Name)
-			return specsJSON, fmt.Errorf("%s: %w", s.Name, err)
+			return fmt.Errorf("%s: %w", s.Name, err)
 		}
 		if s.Type != "direct" && s.Type != "oneme" {
 			p.m.SetURL(s.Name, s.URL)
@@ -492,9 +434,9 @@ func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, a
 	for _, b := range todo {
 		changed[b.spec.Name] = b.provider
 	}
-	newTypes := make(map[string]string, len(kept))
+	newTypes := make(map[string]string, len(specs))
 	newKeys := make(map[string]string, len(p.keys))
-	for _, s := range kept {
+	for _, s := range specs {
 		newTypes[s.Name] = s.Type
 		if prov, isChanged := changed[s.Name]; isChanged {
 			if prov {
@@ -517,7 +459,7 @@ func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, a
 	}
 	captcha.mu.Unlock()
 	if store != nil {
-		for _, s := range kept {
+		for _, s := range specs {
 			if key, ok := newKeys[s.Name]; ok {
 				if err := p.m.UseCookieStore(store, s.Name, key); err != nil {
 					appendLog(fmt.Sprintf("[CONFIG] %s: сохранённые cookies не применились: %v", s.Name, err))
@@ -526,12 +468,12 @@ func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, a
 		}
 	}
 
-	p.specs = kept
+	p.specs = specs
 	p.specsJSON = specsJSON
 	p.alternates = alternates
 	p.types = newTypes
 	setSessionRoute(p.sess, newTypes)
 	setClientSession(p.m, newTypes)
-	appendLog(fmt.Sprintf("[CONFIG] профиль обновлён на живом канале: %d транспорт(ов)", len(kept)))
-	return specsJSON, nil
+	appendLog(fmt.Sprintf("[CONFIG] профиль обновлён на живом канале: %d транспорт(ов)", len(specs)))
+	return nil
 }
