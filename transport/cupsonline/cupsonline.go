@@ -52,6 +52,12 @@ type CupsonlineConfig struct {
 	ReconnectMultiplier float64
 	HTTPTimeout         time.Duration
 
+	// KeepAliveOnlyWhenIdle skips shared_editor_ping while the room sent or
+	// received data within KeepAliveInterval: data does the keep-alive's job
+	// (as writtenWithin does for the mail.ru document). Off by default;
+	// CUPS_IDLE_KEEPALIVE=1 turns it on.
+	KeepAliveOnlyWhenIdle bool
+
 	// Комнату, похожую на закрытую, проверяем не чаще этого: от Min с
 	// удвоением до Max. Каждая такая проверка может заставить cups выдать
 	// новую комнату, так что долбить её нельзя.
@@ -669,6 +675,10 @@ type cupsWS struct {
 
 	config CupsonlineConfig
 	conn   *websocket.Conn
+	// lastTraffic is when data last went out or came in on this room (unix
+	// nanos); control messages (keep-alives, ping replies, handshakes) do not
+	// count. See KeepAliveOnlyWhenIdle.
+	lastTraffic atomic.Int64
 
 	writeMu sync.Mutex
 	rpcID   atomic.Int64
@@ -857,6 +867,16 @@ func (w *cupsWS) markAlive() {
 	}
 }
 
+// noteTraffic records cursor data going out or coming in on this room.
+func (w *cupsWS) noteTraffic() { w.lastTraffic.Store(time.Now().UnixNano()) }
+
+// trafficWithin reports whether cursor data went out or came in during the
+// last d.
+func (w *cupsWS) trafficWithin(d time.Duration) bool {
+	last := w.lastTraffic.Load()
+	return last != 0 && time.Since(time.Unix(0, last)) < d
+}
+
 func (w *cupsWS) connectAndServe() error {
 	a := w.auth()
 	wsURL := strings.Replace(a.connURL, "https://", "wss://", 1)
@@ -956,6 +976,11 @@ func (w *cupsWS) keepAliveLoop(stop chan struct{}) {
 		case <-w.ctx.Done():
 			return
 		case <-t.C:
+			// KeepAliveOnlyWhenIdle: a room that sent or received data in
+			// the last interval is alive without the ping, so don't send it.
+			if w.config.KeepAliveOnlyWhenIdle && w.trafficWithin(w.config.KeepAliveInterval) {
+				continue
+			}
 			// A request like any other: it counts against the address's
 			// budget and waits out a pause.
 			if msgBudget.reserve(w.config.MsgRate, w.config.MsgBurst) > 0 {
@@ -1289,7 +1314,11 @@ func (w *cupsWS) sendChunkID(chunk []byte, id int64) error {
 		},
 		"id": id,
 	}
-	return w.writeJSON(msg)
+	if err := w.writeJSON(msg); err != nil {
+		return err
+	}
+	w.noteTraffic()
+	return nil
 }
 
 // cursorPacking is how a message packs its payload into cursor integers.
@@ -1481,6 +1510,7 @@ func (w *cupsWS) handleReply(raw []byte) {
 	if len(cursors) == 0 {
 		return
 	}
+	w.noteTraffic()
 	// Rebuild the blob from the cursor integers, two per cursor in order, the
 	// reverse of cursorsFromBytes.
 	nums := make([]uint64, 0, len(cursors)*2)
@@ -1718,6 +1748,10 @@ func NewCupsonlineTransport(rawURL string, cfg transport.TransportConfig, isClie
 	if n := envInt("CUPS_ROOMS"); n > 0 && n <= transport.MaxLanes() {
 		t.config.NumRooms = n
 	}
+	// CUPS_IDLE_KEEPALIVE=1 pings only a quiet room: no shared_editor_ping
+	// while it sent or received data within KeepAliveInterval (off by
+	// default: the ping goes every interval).
+	t.config.KeepAliveOnlyWhenIdle = os.Getenv("CUPS_IDLE_KEEPALIVE") == "1"
 	// Both roles accept a room list: the client always needs one, and an
 	// exit node given one re-joins those rooms instead of creating new
 	// ones, so a restart doesn't hand the phone a new string every time.
