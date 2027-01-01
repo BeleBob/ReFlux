@@ -556,6 +556,25 @@ func (s *StripedTransport) NotifyUsage() {
 	}
 }
 
+// Wake implements Waker: ask the lane source to bring parked lanes back now
+// (the Session calls it before Send can fail on a carrier with no live lane)
+// and nudge the lanes without a send clock.
+func (s *StripedTransport) Wake() {
+	if w, ok := s.src.(Waker); ok {
+		w.Wake()
+	}
+	s.wakePumps()
+}
+
+// WakeOnData implements WakeOnDataer: the lane source may park its last lane,
+// so Send has to wake it even when OPENFLUX_WAKE_ON_SEND is off.
+func (s *StripedTransport) WakeOnData() bool {
+	if w, ok := s.src.(WakeOnDataer); ok {
+		return w.WakeOnData()
+	}
+	return false
+}
+
 // eligible reports whether lane i may carry stripe traffic now: connected,
 // and watched by the far side (or, before the far side has said what it
 // watches, past its warmup).

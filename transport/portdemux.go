@@ -44,6 +44,13 @@ func (d *PortDemux) InflightBytes() int {
 	return 0
 }
 
+// Wake forwards the wake to the transport underneath (transport.Waker).
+func (d *PortDemux) Wake() {
+	if w, ok := d.Transport.(Waker); ok {
+		w.Wake()
+	}
+}
+
 // Side returns a Transport for the side stack: it sends through the inner
 // transport and receives only the reserved-port traffic.
 func (d *PortDemux) Side() Transport { return sideEnd{d} }

@@ -59,6 +59,24 @@ type Session struct {
 	// carrier: see idlePingTargetsLocked. Data still wakes every carrier.
 	idlePingActive bool
 
+	// wakeOnSend (OPENFLUX_WAKE_ON_SEND=1, off by default) makes Send ask
+	// the carriers below to come back (a Telemost group brings parked lanes
+	// into the room) before it checks whether the session is ready, so a
+	// packet that arrives while every lane is parked still wakes one. At
+	// most once per wakeEvery. Only IPv4 data wakes: control and pings do
+	// not.
+	wakeOnSend bool
+	lastWake   time.Time
+	// standby (SetStandby) pauses the idle keepalive, hellos and silence
+	// resets while the phone is in standby; Wake resumes them.
+	standby bool
+
+	// hello pace state (helloLoop), reset by Wake so a pending hello goes
+	// out at once instead of waiting out helloBackoff/helloSlow.
+	helloStarted  time.Time
+	helloLastSent time.Time
+	helloNow      chan struct{}
+
 	// exitSilentAfter: a ready exit whose client has not been heard on any
 	// carrier for this long resets the session (keepaliveLoop), so it stops
 	// pinging dead carriers and takes a fresh handshake; longer than the
@@ -319,6 +337,8 @@ func NewSession(p PeerParameters, exit bool) (*Session, error) {
 		keepaliveIdle:   25 * time.Second,
 		linkTimeoutIdle: 80 * time.Second,
 		idlePingActive:  os.Getenv("OPENFLUX_IDLE_PING_ACTIVE") == "1",
+		wakeOnSend:      os.Getenv("OPENFLUX_WAKE_ON_SEND") == "1",
+		helloNow:        make(chan struct{}, 1),
 
 		exitSilentAfter: 2 * time.Minute,
 		pingSilentCap:   5 * time.Minute,
@@ -389,6 +409,7 @@ func (s *Session) AddTransport(name string, raw Transport, secret, context strin
 	s.mu.Lock()
 	s.links[name] = link
 	s.order = insertByPriority(s.order, name, link.priority, s.links)
+	s.noteWakeCarrierLocked(raw)
 	s.mu.Unlock()
 	utils.Debugf("[SESSION] AddTransport name=%q type=%T priority=%d", name, raw, priority)
 	return nil
@@ -440,6 +461,7 @@ func (s *Session) ReplaceTransport(name string, raw Transport, secret, context s
 	s.links[name] = link
 	s.order = dropFromOrder(s.order, name)
 	s.order = insertByPriority(s.order, name, priority, s.links)
+	s.noteWakeCarrierLocked(raw)
 	s.mu.Unlock()
 
 	// Tear the old pipeline down after the new link is in place, so a packet
@@ -729,46 +751,33 @@ const (
 	helloClassic = 10 * time.Second
 )
 
+// sessionWakeEvery is the least gap between two wakes asked by Session.Send.
+const sessionWakeEvery = time.Second
+
 func (s *Session) helloLoop() {
 	defer s.wg.Done()
 	tick := time.NewTicker(s.helloInterval)
 	defer tick.Stop()
+	s.mu.Lock()
+	if s.helloStarted.IsZero() {
+		s.helloStarted = s.now()
+	}
+	s.mu.Unlock()
 	attempt := 0
-	started := s.now()
-	var lastSent time.Time
 	for {
-		s.mu.Lock()
-		ready := s.ready
-		pace := s.helloInterval
-		if s.now().Sub(started) > helloBackoff {
-			pace = max(pace, helloSlow)
+		select {
+		case <-s.done:
+			return
+		case <-tick.C:
+		case <-s.helloNow:
 		}
-		if s.classicSeen {
-			pace = max(pace, helloClassic)
-		}
-		var names []string
-		if !ready && s.now().Sub(lastSent) >= pace {
-			for _, name := range s.order {
-				if s.links[name].started {
-					names = append(names, name)
-				}
-			}
-		}
-		if ready {
-			started = s.now()
-		}
-		local := s.local
-		peer := s.peer
-		s.mu.Unlock()
+		names, ready, local, peer := s.helloOnce()
 		if !ready && len(names) > 0 {
 			attempt++
 			if attempt == 1 || attempt%20 == 0 {
 				utils.Debugf("[SESSION] hello #%d via %v (local=%s peer=%s)",
 					attempt, names, shortID(local), shortID(peer))
 			}
-		}
-		if len(names) > 0 {
-			lastSent = s.now()
 		}
 		for _, name := range names {
 			if err := s.helloVia(name); err != nil {
@@ -779,12 +788,154 @@ func (s *Session) helloLoop() {
 			attempt++
 			s.dumpDiagnostics("handshake-slow")
 		}
-		select {
-		case <-s.done:
-			return
-		case <-tick.C:
+	}
+}
+
+// helloOnce decides whether this tick sends hellos and updates the pace. A
+// wake reset helloStarted and helloLastSent, so a pending hello goes out on
+// the next call whatever the pace had backed off to; standby sends none.
+func (s *Session) helloOnce() (names []string, ready bool, local, peer [32]byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	if s.helloStarted.IsZero() {
+		s.helloStarted = now
+	}
+	ready = s.ready
+	local, peer = s.local, s.peer
+	if s.standby {
+		return nil, ready, local, peer
+	}
+	pace := s.helloInterval
+	if now.Sub(s.helloStarted) > helloBackoff {
+		pace = max(pace, helloSlow)
+	}
+	if s.classicSeen {
+		pace = max(pace, helloClassic)
+	}
+	if !ready && (s.helloLastSent.IsZero() || now.Sub(s.helloLastSent) >= pace) {
+		for _, name := range s.order {
+			if s.links[name].started {
+				names = append(names, name)
+			}
+		}
+		if len(names) > 0 {
+			s.helloLastSent = now
 		}
 	}
+	if ready {
+		s.helloStarted = now
+	}
+	return names, ready, local, peer
+}
+
+// Wake asks the session's carriers to come back now (a parked Telemost lane
+// rejoins the room) and resets the hello pace so a pending handshake goes
+// out at once. It also leaves standby. It does not block: a lane that has
+// to join again and the handshake take as long as they take, and the first
+// packets may be lost until then (TCP retries them).
+func (s *Session) Wake() {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	s.standby = false
+	s.resetHelloPaceLocked()
+	wakers := s.collectWakersLocked()
+	s.mu.Unlock()
+	for _, w := range wakers {
+		w.Wake()
+	}
+	s.pokeHello()
+}
+
+// SetStandby holds off idle keepalive pings, hellos and silence-timeout
+// resets while the phone is in standby (screen off, network asleep), so the
+// session does not fail over or reset on a silence it could not avoid and
+// the app can keep reporting CONNECTED. Wake (or SetStandby(false)) resumes
+// them; a silence longer than the timeout is then seen as usual and a fresh
+// handshake follows at once.
+func (s *Session) SetStandby(on bool) {
+	s.mu.Lock()
+	s.standby = on
+	s.mu.Unlock()
+}
+
+// wakeLocked collects the carriers that can be asked to wake. Caller holds s.mu.
+func (s *Session) collectWakersLocked() []Waker {
+	var out []Waker
+	for _, name := range s.order {
+		l := s.links[name]
+		if l == nil || !l.started {
+			continue
+		}
+		if w, ok := l.raw.(Waker); ok {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// resetHelloPaceLocked makes a pending hello due on the next helloLoop step.
+// Caller holds s.mu.
+func (s *Session) resetHelloPaceLocked() {
+	s.helloStarted = s.now()
+	s.helloLastSent = time.Time{}
+}
+
+func (s *Session) pokeHello() {
+	if s.helloNow == nil {
+		return
+	}
+	select {
+	case s.helloNow <- struct{}{}:
+	default:
+	}
+}
+
+// noteWakeCarrierLocked turns wake-on-send on for a carrier that says it may
+// park its last lane (WakeOnDataer): without a wake its parked tunnel would
+// refuse every packet forever with OPENFLUX_WAKE_ON_SEND off. Caller holds s.mu.
+func (s *Session) noteWakeCarrierLocked(raw Transport) {
+	if s.wakeOnSend {
+		return
+	}
+	if w, ok := raw.(WakeOnDataer); ok && w.WakeOnData() {
+		s.wakeOnSend = true
+		utils.Infof("[SESSION] %T may park its last lane: wake-on-send enabled", raw)
+	}
+}
+
+// Stopped reports whether Stop has run.
+func (s *Session) Stopped() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopped
+}
+
+// maybeWake wakes the carriers for an IPv4 Send at most once per
+// sessionWakeEvery. The rate limit keeps a burst of packets from waking the
+// lanes and resetting the hello pace on every one.
+func (s *Session) maybeWake() {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	now := s.now()
+	if !s.lastWake.IsZero() && now.Sub(s.lastWake) < sessionWakeEvery {
+		s.mu.Unlock()
+		return
+	}
+	s.lastWake = now
+	s.resetHelloPaceLocked()
+	wakers := s.collectWakersLocked()
+	s.mu.Unlock()
+	for _, w := range wakers {
+		w.Wake()
+	}
+	s.pokeHello()
 }
 
 // keepaliveProbeMax is how many keepalive ticks a client pings every carrier
@@ -802,6 +953,10 @@ func (s *Session) keepaliveLoop() {
 		case <-tick.C:
 		}
 		s.mu.Lock()
+		if s.standby {
+			s.mu.Unlock()
+			continue
+		}
 		now := s.now()
 		s.sampleLossLocked(now)
 		ping, timeout := s.pacingLocked(now)
@@ -1378,6 +1533,11 @@ func (s *Session) helloVia(name string) error {
 // ---- IPv4 data ----
 
 func (s *Session) Send(p []byte) error {
+	// Wake parked lanes before the ready check: with every lane parked the
+	// send below fails and NotifyUsage (after a successful send) never runs.
+	if s.wakeOnSend {
+		s.maybeWake()
+	}
 	s.mu.Lock()
 	if !s.stopped && s.classic != ClassicOff {
 		// A client whose exit has not answered the handshake, or an exit

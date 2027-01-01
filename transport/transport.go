@@ -74,6 +74,23 @@ type UsageNotifier interface {
 	NotifyUsage()
 }
 
+// Waker is an optional interface for a carrier whose lanes may be parked
+// while idle (Telemost): Wake asks them to come back into the room before a
+// frame goes out, because a parked carrier refuses Send and NotifyUsage
+// (called only after a successful Send) would come too late. It must not
+// block; the join and the Session handshake happen in the background.
+type Waker interface {
+	Wake()
+}
+
+// WakeOnDataer is an optional interface for a carrier that may park its last
+// lane while idle (Telemost with park_last set): true makes Session.Send
+// wake it even when OPENFLUX_WAKE_ON_SEND is off, because with every lane
+// parked Send fails and NotifyUsage (after a successful Send) never runs.
+type WakeOnDataer interface {
+	WakeOnData() bool
+}
+
 func DefaultConfig() TransportConfig {
 	return TransportConfig{
 		MaxReconnectAttempts: 999999,

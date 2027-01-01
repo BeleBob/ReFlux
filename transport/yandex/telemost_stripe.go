@@ -90,10 +90,14 @@ type TelemostGroup struct {
 	grow          func()
 	swap          func(int, transport.Transport) // SetSwapHook
 	growing       atomic.Bool
-	silent        map[string]time.Time // peers a lane watched and got nothing from
-	idlePark      time.Duration        // SetIdlePark; default for an exit, 0 falls back to TELEMOST_IDLE_PARK_SEC
-	parkUsed      chan struct{}        // NotifyUsage nudges watchIdlePark (buffered 1)
-	parkUsedAt    atomic.Int64         // unix nanos of the last IPv4 data, 0: none
+	silent        map[string]time.Time          // peers a lane watched and got nothing from
+	idlePark      time.Duration                 // SetIdlePark; default for an exit, 0 falls back to TELEMOST_IDLE_PARK_SEC
+	parkLast      time.Duration                 // SetParkLast; 0 falls back to TELEMOST_PARK_LAST_SEC; exit ignores it
+	parkUsed      chan struct{}                 // NotifyUsage/Wake nudges watchIdlePark (buffered 1)
+	parkUsedAt    atomic.Int64                  // unix nanos of the last IPv4 data or wake, 0: none
+	parkNow       func() time.Time              // park clock; nil is time.Now (tests)
+	parkStop      func(*TelemostTransport)      // stopping a parked lane; nil stops it for real (tests)
+	parkWake      func(int, *TelemostTransport) // waking a parked lane; nil wakeLane (tests)
 	stallMu       sync.Mutex
 	revived       map[int]time.Time // per lane index: when it last joined again (telemost_stall.go)
 	stallAfter    time.Duration     // SetStall; 0 when the watchdog is off

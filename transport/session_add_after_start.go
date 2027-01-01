@@ -64,6 +64,7 @@ func (s *Session) AddTransportPostStart(name string, raw Transport, secret, cont
 	link.started = true
 	s.links[name] = link
 	s.order = insertByPriority(s.order, name, priority, s.links)
+	s.noteWakeCarrierLocked(raw)
 	ready := s.ready
 	s.mu.Unlock()
 

@@ -179,6 +179,12 @@ func newTelemost(url string, params map[string]interface{}, o Options) transport
 		}
 		g.SetIdlePark(time.Duration(v) * time.Second)
 	}
+	if v, err := strconv.Atoi(str("park_last")); err == nil {
+		if v < 0 {
+			v = 0
+		}
+		g.SetParkLast(time.Duration(v) * time.Second)
+	}
 	stripe := transport.NewStripedTransportAuto(g.Lanes(), g, maxLanes, auto)
 	// A lane that drops joins the room again as a new participant in its
 	// place (TelemostGroup.rejoin), so the stripe never closes itself when
