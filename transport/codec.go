@@ -117,6 +117,14 @@ func codecName(batch bool) string {
 // Current names the framing frames are sent in now.
 func (c *CodecTransport) Current() string { return codecName(c.sendBatch()) }
 
+// Wake forwards a wake to the carrier underneath (transport.Waker), for a
+// classic profile without a Session around it.
+func (c *CodecTransport) Wake() {
+	if w, ok := c.Transport.(Waker); ok {
+		w.Wake()
+	}
+}
+
 func (c *CodecTransport) Start() error {
 	c.lifecycle.Lock()
 	defer c.lifecycle.Unlock()
