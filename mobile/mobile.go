@@ -356,6 +356,7 @@ func newRawTransport(typ, url string, params map[string]interface{}, config tran
 }
 
 func Stop() {
+	standby.clear()
 	client.mu.Lock()
 	trans := client.transport
 	wasRunning := client.running || trans != nil
@@ -384,6 +385,9 @@ func Stop() {
 }
 
 func IsConnected() bool {
+	if active, connected := standby.status(); active {
+		return connected
+	}
 	client.mu.Lock()
 	trans := client.transport
 	client.mu.Unlock()
