@@ -241,12 +241,19 @@ func (s Store) checkTargets(now time.Time, only []string) ([]docChange, bool, er
 		err = rerr
 	}
 	// VK Teams rooms: a gone link is replaced at any hour, a live room is
-	// rotated in the quiet hour; the probe and the cold tracking run here.
-	if renewed, rerr := s.renewVKTeams(now); len(renewed) > 0 {
-		changes = append(changes, renewed...)
-		changed = changed || renewed[0].Err == nil
-	} else if err == nil && rerr != nil {
-		err = rerr
+	// rotated in the quiet hour; the probe and the cold tracking run here,
+	// in the full round only. The fast path (only != nil) checks the
+	// documents it names and leaves the rooms alone: it runs every minute
+	// and must not probe or create rooms on the way.
+	if only == nil {
+		if renewed, rerr := s.renewVKTeams(now); len(renewed) > 0 {
+			for _, ch := range renewed {
+				changes = append(changes, ch)
+				changed = changed || ch.Err == nil
+			}
+		} else if err == nil && rerr != nil {
+			err = rerr
+		}
 	}
 	if serr := s.saveDocsState(st); err == nil {
 		err = serr

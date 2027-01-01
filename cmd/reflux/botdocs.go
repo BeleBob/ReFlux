@@ -170,7 +170,7 @@ func (s Store) freeCount() int {
 	}
 	n := 0
 	for _, d := range docs {
-		if d.free() && transports[d.Transport] {
+		if d.free() && poolTransports(d.Transport) {
 			n++
 		}
 	}

@@ -20,10 +20,18 @@ import (
 // no account, cookies or VK login, and both ends join it as guests.
 //
 //	reflux/vkteams/state.json  per-client room state (probe, cold tracking)
+//	reflux/vkteams/rooms.json  the room pool: rooms made without a client
 //
-// The carrier itself is not enabled in this core build yet, so the room sits
-// in standby (priority 50) until the 72 h room-lifetime test and the phone
-// measurement pass.
+// The carrier itself is not in this core build yet (vkteamsCarrierReady is
+// false), so a room is never given to a client: `reflux vkteams create`
+// without a name keeps it in the room pool, a named create/renew and
+// `reflux docs <client> add vkteams ...` are refused, and a room left in
+// client.json by hand is ignored by node.conf and the client's link
+// (usableDocs). A node skips the carrier with a warning (ErrCarrierNotReady
+// is not fatal). The client-room renewal and the doctor checks below are
+// ready for stage 2, when the carrier lands and vkteamsCarrierReady turns
+// on; the room sits in standby (priority 50) until the 72 h room-lifetime
+// test and the phone measurement pass.
 
 const (
 	vkteamsType = vkteams.Type
@@ -66,6 +74,47 @@ var (
 	}
 )
 
+// vkteamsCarrierReady says whether this core build runs the vkteams
+// carrier. The API stage ships rooms only: registry.New answers
+// vkteams.ErrCarrierNotReady and a node skips the carrier, so a room is
+// never given to a client yet (checkDoc refuses it, render leaves it out of
+// node.conf and the client's link, the cold check stays quiet). Stage 2
+// turns this on together with the carrier (signalling, WebRTC media track,
+// VP8 lane).
+var vkteamsCarrierReady = false
+
+// errVKTeamsNotReady refuses what would put a vkteams room into a client
+// while this build cannot run the carrier.
+var errVKTeamsNotReady = errors.New("the vkteams carrier is not in this core build yet (stage 2): a room cannot be given to a client; `reflux vkteams create` without a name keeps one in the room pool")
+
+// carrierReady says whether this build runs the transport type: a vkteams
+// document is left out of node.conf and the client's link while the carrier
+// is not in the build, so a client that has one (only possible by hand
+// until stage 2) keeps working over its other documents instead of taking
+// its node down.
+func carrierReady(transport string) bool {
+	return transport != vkteamsType || vkteamsCarrierReady
+}
+
+// usableDocs is c's documents this build runs, in order: vkteams rooms are
+// left out until the carrier is in the build (carrierReady).
+func usableDocs(c Client) []Doc {
+	docs := c.Docs()
+	out := make([]Doc, 0, len(docs))
+	for _, d := range docs {
+		if carrierReady(d.Transport) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// errNoUsableDocs says a client's documents are all vkteams rooms while this
+// build has no carrier for them: nothing can be rendered for its node.
+func errNoUsableDocs(c Client) error {
+	return fmt.Errorf("%s has only vkteams room(s), and this core build has no vkteams carrier yet (stage 2): give it another document first (reflux docs %s add <url>)", c.Name, c.Name)
+}
+
 func isVKTeams(d Doc) bool { return d.Transport == vkteamsType }
 
 // normalizeDoc puts a vkteams room link into its canonical join form; other
@@ -105,20 +154,66 @@ func (c *Client) replaceVKTeamsDoc(i int, url string) {
 	c.setDoc(i, Doc{Transport: vkteamsType, URL: url})
 }
 
-// vkteamsRoomState is what the check remembers about a client's room: when
-// it was made, the last probe, the last view of the client and since when an
-// online client's room carries nothing. It holds the room link (like
-// docs-state.json holds document links).
+// vkteamsRoomState is what reflux remembers about a room: when it was made,
+// the last probe, the retry time after a network failure, and for a client's
+// room the last view of the client and since when an online client's room
+// carries nothing. It holds the room link (like docs-state.json holds
+// document links). A room of the room pool (rooms.json) uses the same
+// fields without the client ones.
 type vkteamsRoomState struct {
 	URL       string    `json:"url,omitempty"`
 	Created   time.Time `json:"created,omitzero"`
 	Checked   time.Time `json:"checked,omitzero"`
+	RetryAt   time.Time `json:"retry_at,omitzero"`
 	Alive     bool      `json:"alive,omitempty"`
 	Reason    string    `json:"reason,omitempty"`
 	Online    bool      `json:"online,omitempty"`
 	Live      bool      `json:"live,omitempty"`
 	ColdSince time.Time `json:"cold_since,omitzero"`
 	RenewErr  string    `json:"renew_error,omitempty"`
+}
+
+// probeDue says whether a room is due for a guest-join probe: never probed,
+// vkteamsProbeEvery after the last probe, or the RetryAt of a network
+// failure. RetryAt is kept apart from Checked so the probe time shown by
+// `reflux vkteams status` stays the time of the last probe.
+func (rs vkteamsRoomState) probeDue(now time.Time) bool {
+	if rs.Checked.IsZero() {
+		return true
+	}
+	if !rs.RetryAt.IsZero() {
+		return !now.Before(rs.RetryAt)
+	}
+	return now.Sub(rs.Checked) >= vkteamsProbeEvery
+}
+
+// probeVKTeams runs one guest join for url at now and records the answer in
+// rs: the probe time, alive/reason, a retry time an hour ahead after a
+// network failure (not a service refusal).
+func probeVKTeams(rs *vkteamsRoomState, url string, now time.Time) error {
+	pctx, cancel := context.WithTimeout(context.Background(), vkteamsCallTimeout)
+	defer cancel()
+	perr := vkteamsProbeRoom(pctx, url)
+	rs.Checked = now
+	rs.RetryAt = time.Time{}
+	rs.RenewErr = ""
+	if perr == nil {
+		rs.Alive, rs.Reason = true, ""
+		return nil
+	}
+	rs.Alive, rs.Reason = false, vkteamsErrReason(perr)
+	if rs.Reason == vkteamsReasonNetwork {
+		rs.RetryAt = now.Add(time.Hour)
+	}
+	return perr
+}
+
+// vkteamsRoomPool is the room pool (vkteams/rooms.json): rooms made without
+// a client. They stay out of docs-pool.txt, whose documents are handed to
+// any client: a room is a carrier's own and goes to a client only once the
+// build runs the carrier (stage 2).
+type vkteamsRoomPool struct {
+	Rooms []vkteamsRoomState `json:"rooms,omitempty"`
 }
 
 type vkteamsState struct {
@@ -164,6 +259,40 @@ func (s Store) recordVKTeamsRoom(name, url string, now time.Time) error {
 	return s.saveVKTeamsState(st)
 }
 
+func (s Store) vkteamsRoomsPath() string { return filepath.Join(s.vkteamsDir(), "rooms.json") }
+
+func (s Store) loadVKTeamsRooms() (vkteamsRoomPool, error) {
+	var pool vkteamsRoomPool
+	b, err := os.ReadFile(s.vkteamsRoomsPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return pool, nil
+	}
+	if err != nil {
+		return pool, err
+	}
+	if err := json.Unmarshal(b, &pool); err != nil {
+		return pool, err
+	}
+	return pool, nil
+}
+
+func (s Store) saveVKTeamsRooms(pool vkteamsRoomPool) error {
+	if err := os.MkdirAll(s.vkteamsDir(), 0o700); err != nil {
+		return err
+	}
+	return writeJSON(s.vkteamsRoomsPath(), pool)
+}
+
+// addVKTeamsRoom appends a freshly made room to the room pool.
+func (s Store) addVKTeamsRoom(url string, now time.Time) error {
+	pool, err := s.loadVKTeamsRooms()
+	if err != nil {
+		return err
+	}
+	pool.Rooms = append(pool.Rooms, vkteamsRoomState{URL: url, Created: now})
+	return s.saveVKTeamsRooms(pool)
+}
+
 // vkteamsErrReason turns a probe/create error into the bounded state reason:
 // link_unknown, guests_refused, vk_error or network.
 func vkteamsErrReason(err error) string {
@@ -197,14 +326,18 @@ func (s Store) vkteamsOnline(c Client, docIdx int, now time.Time) (online, live,
 	return true, docIdx >= 0 && docIdx < len(statuses) && statuses[docIdx].live, true
 }
 
-// renewVKTeams replaces one client's room per round: a link that is gone
-// (link_unknown) at any hour, or a live room at the end of its rotation
-// period during the quiet hour. A client with a single document is not
-// moved: the app would lose the only link and never hear of the new one, so
-// doctor warns instead. Every round it also notes whether an online client
-// is heard over the room (doctor warns when that lasts vkteamsSilentAfter),
-// telling a client whose session never came up apart from one that is
-// online but not using the room.
+// renewVKTeams replaces the rooms due for a new link in one round: a room
+// whose link is gone (link_unknown) at any hour, and a live room older than
+// vkteamsRotateAfter during the quiet hour. Every due client is handled in
+// the same round (one create call each, bounded by vkteamsCallTimeout; the
+// round runs every docCheckEvery and the node restarts are one apply at the
+// end), so more than a handful of clients do not have to wait days for the
+// quiet hour. A client with a single document is not moved: the app would
+// lose the only link and never hear of the new one, so doctor warns instead.
+// Every round it also notes whether an online client is heard over the room
+// (doctor warns when that lasts vkteamsSilentAfter, once the carrier is in
+// the build), telling a client whose session never came up apart from one
+// that is online but not using the room.
 func (s Store) renewVKTeams(now time.Time) ([]docChange, error) {
 	return s.renewVKTeamsAt(now, vkteamsRenewHour)
 }
@@ -249,22 +382,10 @@ func (s Store) renewVKTeamsAt(now time.Time, hour int) ([]docChange, error) {
 		}
 
 		// Probe at most every vkteamsProbeEvery: one guest join tells a
-		// live room from a gone link. A network failure is retried in an
-		// hour rather than in six.
-		if rs.Checked.IsZero() || now.Sub(rs.Checked) >= vkteamsProbeEvery {
-			pctx, cancel := context.WithTimeout(context.Background(), vkteamsCallTimeout)
-			perr := vkteamsProbeRoom(pctx, doc.URL)
-			cancel()
-			rs.Checked = now
-			rs.RenewErr = ""
-			if perr == nil {
-				rs.Alive, rs.Reason = true, ""
-			} else {
-				rs.Alive, rs.Reason = false, vkteamsErrReason(perr)
-				if rs.Reason == vkteamsReasonNetwork {
-					rs.Checked = now.Add(time.Hour - vkteamsProbeEvery)
-				}
-			}
+		// live room from a gone link. A network failure sets a retry time
+		// an hour ahead (RetryAt), not a backdated probe time.
+		if rs.probeDue(now) {
+			_ = probeVKTeams(&rs, doc.URL, now)
 			changed = true
 		}
 
@@ -295,8 +416,6 @@ func (s Store) renewVKTeamsAt(now time.Time, hour int) ([]docChange, error) {
 			st.Clients[c.Name] = rs
 			continue
 		}
-		// One room per round: creating is several HTTP calls and the node
-		// restarts when the document changes.
 		if len(c.Docs()) < 2 {
 			rs.RenewErr = "single document: add another first"
 			st.Clients[c.Name] = rs
@@ -327,7 +446,6 @@ func (s Store) renewVKTeamsAt(now time.Time, hour int) ([]docChange, error) {
 		changed = true
 		nd := Doc{Transport: vkteamsType, URL: url}
 		out = append(out, docChange{VKTeams: true, Doc: old, Client: c.Name, New: &nd})
-		break
 	}
 	if changed {
 		if err := s.saveVKTeamsState(st); err != nil {
@@ -363,8 +481,37 @@ func cmdVKTeams(s Store, args []string, stdout io.Writer) error {
 	return errors.New("usage: reflux vkteams [status [--probe] [<client>] | create [--no-apply] [<client>] | renew [--no-apply] <client> [<n>]]")
 }
 
-// cmdVKTeamsStatus lists the clients with a VK Teams room, their age and the
-// last probe; --probe joins each room with a guest now and records the answer.
+// vkteamsAge is a room's age for status, "age unknown" without a creation
+// time.
+func vkteamsAge(rs vkteamsRoomState, now time.Time) string {
+	if rs.Created.IsZero() {
+		return "age unknown"
+	}
+	return "age " + durationIn(langEN, now.Sub(rs.Created))
+}
+
+// vkteamsLastProbe is the status phrase for the last probe. A network
+// failure's retry time (RetryAt) is shown apart, so the probe time stays
+// the time of the last probe.
+func vkteamsLastProbe(rs vkteamsRoomState) string {
+	if rs.Checked.IsZero() {
+		return "never probed"
+	}
+	state := "alive"
+	if !rs.Alive {
+		state = "not usable: " + rs.Reason
+	}
+	last := fmt.Sprintf("%s (%s)", state, rs.Checked.Local().Format("02.01 15:04"))
+	if !rs.RetryAt.IsZero() {
+		last += ", retry at " + rs.RetryAt.Local().Format("15:04")
+	}
+	return last
+}
+
+// cmdVKTeamsStatus lists the rooms: clients with a VK Teams room (a document
+// left in client.json by hand), then the room pool, each with its age and
+// last probe; --probe joins each room with a guest now and records the
+// answer.
 func cmdVKTeamsStatus(s Store, args []string, stdout io.Writer) error {
 	fs := newFlagSet("vkteams status")
 	probe := fs.Bool("probe", false, "probe the room links now (a guest join)")
@@ -390,6 +537,11 @@ func cmdVKTeamsStatus(s Store, args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	pool, err := s.loadVKTeamsRooms()
+	if err != nil {
+		return err
+	}
+	now := time.Now()
 	any := false
 	for _, c := range clients {
 		if len(pos) == 1 && c.Name != pos[0] {
@@ -404,55 +556,56 @@ func cmdVKTeamsStatus(s Store, args []string, stdout io.Writer) error {
 			if rs.URL != d.URL {
 				rs = vkteamsRoomState{}
 			}
-			age := "age unknown"
-			if !rs.Created.IsZero() {
-				age = "age " + durationIn(langEN, time.Since(rs.Created))
-			}
-			last := "never probed"
-			if !rs.Checked.IsZero() {
-				state := "alive"
-				if !rs.Alive {
-					state = "not usable: " + rs.Reason
-				}
-				last = fmt.Sprintf("%s (%s)", state, rs.Checked.Local().Format("02.01 15:04"))
-			}
-			fmt.Fprintf(stdout, "%s  document %d  %s  %s  last probe: %s\n", c.Name, i+1, d.URL, age, last)
+			fmt.Fprintf(stdout, "%s  document %d  %s  %s  last probe: %s\n", c.Name, i+1, d.URL, vkteamsAge(rs, now), vkteamsLastProbe(rs))
 			if !*probe {
 				continue
 			}
-			pctx, cancel := context.WithTimeout(context.Background(), vkteamsCallTimeout)
-			perr := vkteamsProbeRoom(pctx, d.URL)
-			cancel()
-			now := time.Now()
 			if rs.URL != d.URL {
 				rs = vkteamsRoomState{URL: d.URL, Created: now}
 			}
-			rs.Checked = now
-			rs.RenewErr = ""
-			if perr == nil {
-				rs.Alive, rs.Reason = true, ""
+			if perr := probeVKTeams(&rs, d.URL, now); perr == nil {
 				fmt.Fprintln(stdout, "  probe: alive")
 			} else {
-				rs.Alive, rs.Reason = false, vkteamsErrReason(perr)
 				fmt.Fprintf(stdout, "  probe: not usable (%s)\n", rs.Reason)
 			}
 			st.Clients[c.Name] = rs
 		}
 	}
+	if len(pos) == 0 {
+		for i := range pool.Rooms {
+			r := &pool.Rooms[i]
+			any = true
+			fmt.Fprintf(stdout, "room pool  %s  %s  last probe: %s\n", r.URL, vkteamsAge(*r, now), vkteamsLastProbe(*r))
+			if !*probe {
+				continue
+			}
+			if perr := probeVKTeams(r, r.URL, now); perr == nil {
+				fmt.Fprintln(stdout, "  probe: alive")
+			} else {
+				fmt.Fprintf(stdout, "  probe: not usable (%s)\n", r.Reason)
+			}
+		}
+	}
 	if !any {
-		fmt.Fprintln(stdout, "Clients with vkteams: none.")
+		fmt.Fprintln(stdout, "No vkteams rooms: no client has one and the room pool is empty.")
 		return nil
 	}
 	if *probe {
 		if err := s.saveVKTeamsState(st); err != nil {
 			return err
 		}
+		if err := s.saveVKTeamsRooms(pool); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// cmdVKTeamsCreate creates a room (a guest-created call invite) and adds it
-// to a client or, without a name, to the documents pool.
+// cmdVKTeamsCreate creates a room (a guest-created call invite). Without a
+// client name the room goes to the room pool (vkteams/rooms.json), never to
+// docs-pool.txt: that pool hands documents to any client, and a room is a
+// carrier's own. With a name it would be added to a client, which is
+// refused until the carrier is in the build (vkteamsCarrierReady).
 func cmdVKTeamsCreate(s Store, args []string, stdout io.Writer) error {
 	fs := newFlagSet("vkteams create")
 	noApply := fs.Bool("no-apply", false, "do not restart the node")
@@ -477,6 +630,9 @@ func cmdVKTeamsCreate(s Store, args []string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
+		if !vkteamsCarrierReady {
+			return errVKTeamsNotReady
+		}
 		if len(c.Docs()) >= maxDocs {
 			return fmt.Errorf("%s has %d documents already, the most a client gets", name, maxDocs)
 		}
@@ -496,10 +652,11 @@ func cmdVKTeamsCreate(s Store, args []string, stdout io.Writer) error {
 		if err := s.Init(); err != nil {
 			return err
 		}
-		if _, err := s.addToPool([]Doc{d}); err != nil {
+		if err := s.addVKTeamsRoom(uri, time.Now()); err != nil {
 			return err
 		}
-		fmt.Fprintf(stdout, "Created VK Teams room and added to %s: %s\n", s.poolPath(), uri)
+		fmt.Fprintf(stdout, "Created VK Teams room and saved to the room pool (%s): %s\n", s.vkteamsRoomsPath(), uri)
+		fmt.Fprintln(stdout, "Note: the vkteams carrier is not in this core build yet (stage 2): the room waits in the room pool and is not given to a client.")
 		return nil
 	}
 	c, err := s.AddDoc(name, d)
@@ -510,7 +667,6 @@ func cmdVKTeamsCreate(s Store, args []string, stdout io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(stdout, "%s: vkteams room added as document %d (priority %d, standby): %s\n", c.Name, len(c.Docs()), docPriority(c.Docs(), len(c.Docs())-1), uri)
-	fmt.Fprintln(stdout, "Note: the vkteams carrier is not enabled in this core build yet (rooms and CLI only). An app that does not know the type yet rejects the whole link, and with it ConfigOffer, until it is updated — add the room only to a client whose app supports it.")
 	if !*noApply && c.Active(time.Now()) {
 		if err := apply(s, stdout); err != nil {
 			return fmt.Errorf("changed, but restarting the node failed: %w", err)
@@ -523,9 +679,10 @@ func cmdVKTeamsCreate(s Store, args []string, stdout io.Writer) error {
 }
 
 // cmdVKTeamsRenew replaces a client's room with a fresh one at the same place
-// (order and priority stay, the old link never reaches the pool). A client
-// with a single document is refused: the app would lose its only link and
-// never hear of the new room.
+// (order and priority stay, the old link never reaches the pool). It is
+// refused until the carrier is in the build (vkteamsCarrierReady), like the
+// named create. A client with a single document is refused: the app would
+// lose its only link and never hear of the new room.
 func cmdVKTeamsRenew(s Store, args []string, stdout io.Writer) error {
 	fs := newFlagSet("vkteams renew")
 	noApply := fs.Bool("no-apply", false, "do not restart the node")
@@ -542,6 +699,9 @@ func cmdVKTeamsRenew(s Store, args []string, stdout io.Writer) error {
 	}
 	if len(pos) < 1 || len(pos) > 2 {
 		return errors.New("usage: reflux vkteams renew [--no-apply] <client> [<n>]")
+	}
+	if !vkteamsCarrierReady {
+		return errVKTeamsNotReady
 	}
 	name := pos[0]
 	c, err := s.Get(name)
@@ -585,7 +745,6 @@ func cmdVKTeamsRenew(s Store, args []string, stdout io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(stdout, "%s: new vkteams room as document %d (priority %d): %s\n", c.Name, idx+1, docPriority(c.Docs(), idx), uri)
-	fmt.Fprintln(stdout, "Note: the vkteams carrier is not enabled in this core build yet (rooms and CLI only); an app without support for the type rejects the whole link and ConfigOffer.")
 	if !*noApply && c.Active(time.Now()) {
 		if err := apply(s, stdout); err != nil {
 			return fmt.Errorf("changed, but restarting the node failed: %w", err)
@@ -599,9 +758,11 @@ func cmdVKTeamsRenew(s Store, args []string, stdout io.Writer) error {
 
 // vkteams reports the clients with a VK Teams room, a room link whose last
 // probe failed, a failed replacement, and a room an online client does not
-// use for vkteamsSilentAfter hours (an app newer than the carrier, or a dead
-// room). A client whose session never came up is told apart and stays
-// silent.
+// use for vkteamsSilentAfter hours (an app that does not know the carrier,
+// or a dead room). The last check is gated by vkteamsCarrierReady: without
+// the carrier in this build there is never traffic over a room, so it would
+// fire for every online client with one. A client whose session never came
+// up is told apart and stays silent.
 func (d *doctor) vkteams(s Store) {
 	clients, err := s.List()
 	if err != nil {
@@ -635,7 +796,7 @@ func (d *doctor) vkteams(s Store) {
 			d.warn("vkteams:"+c.Name, "clients.vkteams.dead", c.Name, c.Name)
 		case !rs.Checked.IsZero() && !rs.Alive && rs.Reason != "" && rs.Reason != vkteamsReasonNetwork:
 			d.warn("vkteams:"+c.Name, "clients.vkteams.refused", c.Name, rs.Reason)
-		case !rs.ColdSince.IsZero() && now.Sub(rs.ColdSince) >= vkteamsSilentAfter:
+		case vkteamsCarrierReady && !rs.ColdSince.IsZero() && now.Sub(rs.ColdSince) >= vkteamsSilentAfter:
 			d.warn("vkteams-usage:"+c.Name, "clients.vkteams.cold", c.Name, durationPhrase(now.Sub(rs.ColdSince)), c.Name)
 		case !rs.Online:
 			d.silent(levelOK, "vkteams-usage:"+c.Name, "clients.vkteams.offline", c.Name)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,7 @@ const (
 	vkRoom  = "https://calls.myteam.mail.ru/join/AbCdEfGhIjKlMnOpQrStUv"
 	vkRoom2 = "https://calls.myteam.mail.ru/join/ZyXwVuTsRqPoNmLkJiHgFe"
 	vkRoom3 = "https://calls.myteam.mail.ru/join/AnotherRoomHash0123456789"
+	vkRoom4 = "https://calls.myteam.mail.ru/join/FourthRoomHash0123456789"
 )
 
 // withVKTeams replaces the two room network calls for a test.
@@ -35,11 +37,72 @@ func withVKTeams(t *testing.T, create func(context.Context) (string, error), pro
 	t.Cleanup(func() { vkteamsCreateRoom, vkteamsProbeRoom = oldCreate, oldProbe })
 }
 
+// withVKTeamsReady pretends this build has the vkteams carrier (stage 2):
+// a room can be given to a client, node.conf and the share link carry it
+// and the cold check runs. Restored after the test.
+func withVKTeamsReady(t *testing.T) {
+	t.Helper()
+	old := vkteamsCarrierReady
+	vkteamsCarrierReady = true
+	t.Cleanup(func() { vkteamsCarrierReady = old })
+}
+
 func createReturning(url string) func(context.Context) (string, error) {
 	return func(context.Context) (string, error) { return url, nil }
 }
 
+func TestVKTeamsNotReadyRefusesClients(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("REFLUX_HOME", home)
+	fakeDocker(t, "")
+	s := Store{Root: home}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	withVKTeams(t,
+		func(context.Context) (string, error) { calls++; return vkRoom, nil },
+		func(context.Context, string) error { calls++; return nil })
+	var out strings.Builder
+
+	// Giving a room to a client is refused before any room is made: the
+	// node cannot run the carrier (bootstrap skips it), so a client must
+	// never get the document until stage 2.
+	if err := run([]string{"vkteams", "create", "phone"}, nil, &out); !errors.Is(err, errVKTeamsNotReady) {
+		t.Fatalf("vkteams create phone = %v, want errVKTeamsNotReady", err)
+	}
+	if !strings.Contains(errVKTeamsNotReady.Error(), "stage 2") {
+		t.Errorf("refusal does not name the stage: %q", errVKTeamsNotReady)
+	}
+	if calls != 0 {
+		t.Errorf("create called the room API %d time(s) though refused", calls)
+	}
+	if err := run([]string{"vkteams", "renew", "phone"}, nil, &out); !errors.Is(err, errVKTeamsNotReady) {
+		t.Fatalf("vkteams renew = %v, want errVKTeamsNotReady", err)
+	}
+	if calls != 0 {
+		t.Errorf("renew called the room API %d time(s) though refused", calls)
+	}
+	if err := run([]string{"docs", "phone", "add", vkRoom}, nil, &out); !errors.Is(err, errVKTeamsNotReady) {
+		t.Errorf("docs add vkteams = %v, want errVKTeamsNotReady", err)
+	}
+	if _, err := s.AddDoc("phone", Doc{"vkteams", vkRoom}); !errors.Is(err, errVKTeamsNotReady) {
+		t.Errorf("AddDoc(vkteams) = %v, want errVKTeamsNotReady", err)
+	}
+	if _, err := s.Add("tablet", "vkteams", vkRoom2); !errors.Is(err, errVKTeamsNotReady) {
+		t.Errorf("Add(vkteams) = %v, want errVKTeamsNotReady", err)
+	}
+	c, err := s.Get("phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Docs()) != 1 {
+		t.Errorf("client docs changed: %+v", c.Docs())
+	}
+}
+
 func TestVKTeamsCreateAndDocs(t *testing.T) {
+	withVKTeamsReady(t)
 	home := t.TempDir()
 	t.Setenv("REFLUX_HOME", home)
 	fakeDocker(t, "")
@@ -54,7 +117,7 @@ func TestVKTeamsCreateAndDocs(t *testing.T) {
 		t.Fatalf("vkteams create: %v\n%s", err, out.String())
 	}
 	if !strings.Contains(out.String(), "vkteams room added as document 2 (priority 50, standby)") ||
-		!strings.Contains(out.String(), vkRoom) || !strings.Contains(out.String(), "not enabled in this core build yet") {
+		!strings.Contains(out.String(), vkRoom) {
 		t.Errorf("unexpected create output:\n%s", out.String())
 	}
 	c, err := s.Get("phone")
@@ -106,26 +169,75 @@ func TestVKTeamsCreateAndDocs(t *testing.T) {
 	if parsed, err := share.Decode(link); err != nil || len(parsed.Transports) != 2 || parsed.Transports[1].Type != "vkteams" {
 		t.Errorf("decoded link = %+v, err %v", parsed, err)
 	}
+}
 
-	// Without a client name the room goes to the pool.
-	withVKTeams(t, createReturning(vkRoom2), nil)
-	out.Reset()
-	if err := run([]string{"vkteams", "create"}, nil, &out); err != nil {
-		t.Fatalf("vkteams create pool: %v\n%s", err, out.String())
+func TestVKTeamsRoomsStayOutOfDocsPool(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("REFLUX_HOME", home)
+	fakeDocker(t, "")
+	s := Store{Root: home}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
 	}
-	poolRaw, err := os.ReadFile(s.poolPath())
+	// A room line someone put into docs-pool.txt by hand is never handed
+	// to a client.
+	if err := os.WriteFile(s.poolPath(), []byte("vkteams "+vkRoom+"\nmailru https://cloud.mail.ru/public/DD/dd\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A room made without a client goes to the room pool, not docs-pool.txt.
+	withVKTeams(t, createReturning(vkRoom2), nil)
+	var out strings.Builder
+	if err := run([]string{"vkteams", "create"}, nil, &out); err != nil {
+		t.Fatalf("vkteams create: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "room pool") || !strings.Contains(out.String(), s.vkteamsRoomsPath()) {
+		t.Errorf("unexpected pool create output:\n%s", out.String())
+	}
+	pool, err := s.loadVKTeamsRooms()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(poolRaw), "vkteams "+vkRoom2+"\n") {
-		t.Errorf("docs-pool.txt = %q", string(poolRaw))
+	if len(pool.Rooms) != 1 || pool.Rooms[0].URL != vkRoom2 || pool.Rooms[0].Created.IsZero() {
+		t.Fatalf("room pool = %+v", pool.Rooms)
 	}
-	if docs, err := s.pool(); err != nil || len(docs) != 1 || docs[0] != (Doc{Transport: "vkteams", URL: vkRoom2}) {
-		t.Errorf("pool() = %+v, %v", docs, err)
+	if st, err := os.Stat(s.vkteamsRoomsPath()); err != nil || st.Mode().Perm() != 0o600 {
+		t.Errorf("rooms.json stat = %v, %v, want 0600", st, err)
+	}
+	if raw, err := os.ReadFile(s.poolPath()); err != nil {
+		t.Fatal(err)
+	} else if strings.Contains(string(raw), vkRoom2) {
+		t.Errorf("docs-pool.txt got the room: %q", raw)
+	}
+	// The pool commands refuse rooms too.
+	if err := run([]string{"pool", "add", vkRoom3}, nil, &out); err == nil || !strings.Contains(err.Error(), "room pool") {
+		t.Errorf("pool add of a room: %v", err)
+	}
+	if _, err := s.addToPool([]Doc{{Transport: "vkteams", URL: vkRoom3}}); err == nil || !strings.Contains(err.Error(), "room pool") {
+		t.Errorf("addToPool(vkteams) = %v, want the room pool refusal", err)
+	}
+	// freeDoc hands out the mailru document, never the room.
+	c, err := s.Get("phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.freeDoc(c)
+	if err != nil || d.URL != "https://cloud.mail.ru/public/DD/dd" {
+		t.Errorf("freeDoc = %+v, %v", d, err)
+	}
+	// With only rooms in the pool no document is offered.
+	if err := os.WriteFile(s.poolPath(), []byte("vkteams "+vkRoom+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := s.freeDoc(c); err == nil {
+		t.Errorf("freeDoc handed out a room: %+v", d)
+	}
+	if n, err := s.freeDocs(nil); err != nil || n != 0 {
+		t.Errorf("freeDocs = %d, %v, want 0", n, err)
 	}
 }
 
 func TestVKTeamsDocAddNormalizesAndValidates(t *testing.T) {
+	withVKTeamsReady(t)
 	home := t.TempDir()
 	t.Setenv("REFLUX_HOME", home)
 	fakeDocker(t, "")
@@ -188,6 +300,7 @@ func TestVKTeamsDocAddNormalizesAndValidates(t *testing.T) {
 }
 
 func TestVKTeamsRenewPreservesContext(t *testing.T) {
+	withVKTeamsReady(t)
 	home := t.TempDir()
 	t.Setenv("REFLUX_HOME", home)
 	fakeDocker(t, "")
@@ -284,6 +397,7 @@ func TestVKTeamsDocPriority(t *testing.T) {
 }
 
 func TestVKTeamsAutoRenewDeadLink(t *testing.T) {
+	withVKTeamsReady(t)
 	s := Store{Root: t.TempDir()}
 	if _, err := s.Add("phone", "mailru", testURL); err != nil {
 		t.Fatal(err)
@@ -327,12 +441,13 @@ func TestVKTeamsAutoRenewDeadLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rs := state.Clients["phone"]; rs.URL != vkRoom2 || !rs.Alive || rs.Checked.IsZero() || rs.RenewErr != "" {
+	if rs := state.Clients["phone"]; rs.URL != vkRoom2 || !rs.Alive || rs.Checked.IsZero() || !rs.RetryAt.IsZero() || rs.RenewErr != "" {
 		t.Errorf("state after renewal = %+v", rs)
 	}
 }
 
 func TestVKTeamsAutoRenewSchedule(t *testing.T) {
+	withVKTeamsReady(t)
 	s := Store{Root: t.TempDir()}
 	if _, err := s.Add("phone", "mailru", testURL); err != nil {
 		t.Fatal(err)
@@ -342,10 +457,9 @@ func TestVKTeamsAutoRenewSchedule(t *testing.T) {
 	}
 	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.Local)
 	probes := 0
-	var probeErr error
 	withVKTeams(t, createReturning(vkRoom2), func(context.Context, string) error {
 		probes++
-		return probeErr
+		return nil
 	})
 
 	// Alive room: no renewal, state remembers the probe.
@@ -361,7 +475,7 @@ func TestVKTeamsAutoRenewSchedule(t *testing.T) {
 	}
 	state, _ := s.loadVKTeamsState()
 	rs := state.Clients["phone"]
-	if !rs.Alive || !rs.Checked.Equal(now) || rs.Reason != "" {
+	if !rs.Alive || !rs.Checked.Equal(now) || rs.Reason != "" || !rs.RetryAt.IsZero() {
 		t.Errorf("state after probe = %+v", rs)
 	}
 	// Within the probe interval the link is not probed again.
@@ -401,6 +515,7 @@ func TestVKTeamsAutoRenewSchedule(t *testing.T) {
 func TestVKTeamsAutoRenewRefusals(t *testing.T) {
 	setup := func(t *testing.T) (Store, time.Time) {
 		t.Helper()
+		withVKTeamsReady(t)
 		s := Store{Root: t.TempDir()}
 		if _, err := s.Add("phone", "mailru", testURL); err != nil {
 			t.Fatal(err)
@@ -419,7 +534,8 @@ func TestVKTeamsAutoRenewRefusals(t *testing.T) {
 			t.Fatalf("changes=%+v err=%v", changes, err)
 		}
 		state, _ := s.loadVKTeamsState()
-		if rs := state.Clients["phone"]; rs.Alive || rs.Reason != vkteams.ReasonGuestsRefused {
+		rs := state.Clients["phone"]
+		if rs.Alive || rs.Reason != vkteams.ReasonGuestsRefused || !rs.Checked.Equal(now) || !rs.RetryAt.IsZero() {
 			t.Errorf("state = %+v", rs)
 		}
 		c, _ := s.Get("phone")
@@ -428,9 +544,13 @@ func TestVKTeamsAutoRenewRefusals(t *testing.T) {
 		}
 	})
 
-	t.Run("network failure is retried sooner and not renewed", func(t *testing.T) {
+	t.Run("network failure is retried in an hour", func(t *testing.T) {
 		s, now := setup(t)
-		withVKTeams(t, createReturning(vkRoom2), func(context.Context, string) error { return errors.New("dial vk failed") })
+		probes := 0
+		withVKTeams(t, createReturning(vkRoom2), func(context.Context, string) error {
+			probes++
+			return errors.New("dial vk failed")
+		})
 		changes, err := s.renewVKTeamsAt(now, 4)
 		if err != nil || len(changes) != 0 {
 			t.Fatalf("changes=%+v err=%v", changes, err)
@@ -440,8 +560,24 @@ func TestVKTeamsAutoRenewRefusals(t *testing.T) {
 		if rs.Alive || rs.Reason != "network" {
 			t.Errorf("state = %+v", rs)
 		}
-		if want := now.Add(time.Hour - vkteamsProbeEvery); !rs.Checked.Equal(want) {
-			t.Errorf("Checked = %v, want %v (retry in an hour)", rs.Checked, want)
+		// Checked stays the real probe time; RetryAt carries the backoff.
+		if !rs.Checked.Equal(now) {
+			t.Errorf("Checked = %v, want the probe time %v", rs.Checked, now)
+		}
+		if want := now.Add(time.Hour); !rs.RetryAt.Equal(want) {
+			t.Errorf("RetryAt = %v, want %v (retry in an hour)", rs.RetryAt, want)
+		}
+		if _, err := s.renewVKTeamsAt(now.Add(30*time.Minute), 4); err != nil {
+			t.Fatal(err)
+		}
+		if probes != 1 {
+			t.Errorf("probes after 30 min = %d, want 1", probes)
+		}
+		if _, err := s.renewVKTeamsAt(now.Add(time.Hour), 4); err != nil {
+			t.Fatal(err)
+		}
+		if probes != 2 {
+			t.Errorf("probes after an hour = %d, want 2", probes)
 		}
 	})
 
@@ -464,6 +600,7 @@ func TestVKTeamsAutoRenewRefusals(t *testing.T) {
 	})
 
 	t.Run("single document is not moved", func(t *testing.T) {
+		withVKTeamsReady(t)
 		s := Store{Root: t.TempDir()}
 		if _, err := s.Add("solo", "vkteams", vkRoom); err != nil {
 			t.Fatal(err)
@@ -501,6 +638,56 @@ func TestVKTeamsAutoRenewRefusals(t *testing.T) {
 	})
 }
 
+// Every due room is renewed in one round: the quiet hour is not limited to
+// one room per round (the rounds are 15 minutes apart, so a break would cap
+// the night at about four clients).
+func TestVKTeamsRenewsEveryDueRoomInOneRound(t *testing.T) {
+	withVKTeamsReady(t)
+	s := Store{Root: t.TempDir()}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Add("tablet", "mailru", "https://cloud.mail.ru/public/BB/bb"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddDoc("phone", Doc{"vkteams", vkRoom}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddDoc("tablet", Doc{"vkteams", vkRoom3}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.Local)
+	if err := s.recordVKTeamsRoom("phone", vkRoom, now.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.recordVKTeamsRoom("tablet", vkRoom3, now.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	fresh := []string{vkRoom2, vkRoom4}
+	calls := 0
+	withVKTeams(t, func(context.Context) (string, error) {
+		if calls >= len(fresh) {
+			return "", errors.New("too many create calls")
+		}
+		u := fresh[calls]
+		calls++
+		return u, nil
+	}, func(context.Context, string) error { return vkteams.ErrLinkUnknown })
+
+	changes, err := s.renewVKTeamsAt(now, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || len(changes) != 2 {
+		t.Fatalf("calls=%d changes=%+v, want both rooms renewed in one round", calls, changes)
+	}
+	phone, _ := s.Get("phone")
+	tablet, _ := s.Get("tablet")
+	if phone.Docs()[1].URL != vkRoom2 || tablet.Docs()[1].URL != vkRoom4 {
+		t.Errorf("rooms after the round: phone %q, tablet %q", phone.Docs()[1].URL, tablet.Docs()[1].URL)
+	}
+}
+
 // fakeNode answers a node's IPC socket with a status the test can change.
 type fakeNode struct {
 	mu sync.Mutex
@@ -533,6 +720,7 @@ func serveFakeNode(t *testing.T, s Store, name string) *fakeNode {
 }
 
 func TestVKTeamsColdTracking(t *testing.T) {
+	withVKTeamsReady(t)
 	s := Store{Root: t.TempDir()}
 	if _, err := s.Add("phone", "mailru", testURL); err != nil {
 		t.Fatal(err)
@@ -602,6 +790,7 @@ func TestVKTeamsColdTracking(t *testing.T) {
 }
 
 func TestVKTeamsDoctor(t *testing.T) {
+	withVKTeamsReady(t)
 	newStore := func(t *testing.T) Store {
 		t.Helper()
 		s := Store{Root: t.TempDir()}
@@ -687,6 +876,19 @@ func TestVKTeamsDoctor(t *testing.T) {
 		t.Errorf("cold finding = %+v (text %q)", f, f.text(langEN))
 	}
 
+	// Without the carrier in the build there is never traffic over a room:
+	// the cold check stays quiet instead of always firing.
+	vkteamsCarrierReady = false
+	d = &doctor{}
+	d.vkteams(s)
+	vkteamsCarrierReady = true
+	if f := find(d, "vkteams-usage:phone"); f != nil {
+		t.Errorf("cold check fired without the carrier: %+v", f)
+	}
+	if warns, fails := count(d.findings); warns != 0 || fails != 0 {
+		t.Errorf("cold without carrier: warns=%d fails=%d, want 0/0", warns, fails)
+	}
+
 	// The client is not online: told apart, silent.
 	save(vkteamsRoomState{Checked: now, Alive: true, Online: false})
 	d = &doctor{}
@@ -714,6 +916,7 @@ func TestVKTeamsDoctor(t *testing.T) {
 }
 
 func TestVKTeamsStatusProbe(t *testing.T) {
+	withVKTeamsReady(t)
 	home := t.TempDir()
 	t.Setenv("REFLUX_HOME", home)
 	s := Store{Root: home}
@@ -722,7 +925,7 @@ func TestVKTeamsStatusProbe(t *testing.T) {
 	if err := run([]string{"vkteams"}, nil, &out); err != nil {
 		t.Fatalf("status without rooms: %v\n%s", err, out.String())
 	}
-	if !strings.Contains(out.String(), "Clients with vkteams: none.") {
+	if !strings.Contains(out.String(), "No vkteams rooms") {
 		t.Errorf("empty status:\n%s", out.String())
 	}
 	if _, err := s.Add("phone", "mailru", testURL); err != nil {
@@ -735,18 +938,27 @@ func TestVKTeamsStatusProbe(t *testing.T) {
 	if err := s.recordVKTeamsRoom("phone", vkRoom, now.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.addVKTeamsRoom(vkRoom2, now.Add(-30*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
 
 	withVKTeams(t, nil, func(context.Context, string) error { return nil })
 	out.Reset()
 	if err := run([]string{"vkteams", "status", "--probe"}, nil, &out); err != nil {
 		t.Fatalf("status --probe: %v\n%s", err, out.String())
 	}
-	if !strings.Contains(out.String(), "phone  document 2  "+vkRoom) || !strings.Contains(out.String(), "probe: alive") {
+	if !strings.Contains(out.String(), "phone  document 2  "+vkRoom) ||
+		!strings.Contains(out.String(), "room pool  "+vkRoom2) ||
+		strings.Count(out.String(), "probe: alive") != 2 {
 		t.Errorf("status after a live probe:\n%s", out.String())
 	}
 	state, _ := s.loadVKTeamsState()
-	if rs := state.Clients["phone"]; !rs.Alive || rs.Checked.IsZero() {
+	if rs := state.Clients["phone"]; !rs.Alive || rs.Checked.IsZero() || !rs.RetryAt.IsZero() {
 		t.Errorf("state after a live probe = %+v", rs)
+	}
+	pool, _ := s.loadVKTeamsRooms()
+	if len(pool.Rooms) != 1 || !pool.Rooms[0].Alive || pool.Rooms[0].Checked.IsZero() {
+		t.Errorf("room pool after a live probe = %+v", pool.Rooms)
 	}
 
 	withVKTeams(t, nil, func(context.Context, string) error { return vkteams.ErrGuestsRefused })
@@ -754,19 +966,104 @@ func TestVKTeamsStatusProbe(t *testing.T) {
 	if err := run([]string{"vkteams", "status", "--probe"}, nil, &out); err != nil {
 		t.Fatalf("status --probe (refused): %v\n%s", err, out.String())
 	}
-	if !strings.Contains(out.String(), "probe: not usable (guests_refused)") {
+	if strings.Count(out.String(), "probe: not usable (guests_refused)") != 2 {
 		t.Errorf("status after a refused probe:\n%s", out.String())
 	}
 	state, _ = s.loadVKTeamsState()
 	if rs := state.Clients["phone"]; rs.Alive || rs.Reason != vkteams.ReasonGuestsRefused {
 		t.Errorf("state after a refused probe = %+v", rs)
 	}
+	pool, _ = s.loadVKTeamsRooms()
+	if pool.Rooms[0].Alive || pool.Rooms[0].Reason != vkteams.ReasonGuestsRefused {
+		t.Errorf("room pool after a refused probe = %+v", pool.Rooms[0])
+	}
 	if err := run([]string{"vkteams", "bogus"}, nil, &out); err == nil || !strings.Contains(err.Error(), "usage: reflux vkteams") {
 		t.Errorf("unknown subcommand: %v", err)
 	}
 }
 
+// A vkteams room left in client.json by hand (or by a build with the
+// carrier) does not break the client in this build: the node keeps its other
+// documents, the share link carries only those, and a room-only client is a
+// clear error instead of a node config that would crash-loop.
+func TestVKTeamsRoomIgnoredUntilCarrierReady(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("REFLUX_HOME", home)
+	fakeDocker(t, "")
+	s := Store{Root: home}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.Get("phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Backups = append(c.Backups, Doc{Transport: "vkteams", URL: vkRoom})
+	if err := s.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	conf := nodeConf(c)
+	if strings.Contains(conf, "vkteams") {
+		t.Errorf("node.conf carries a carrier this build cannot run:\n%s", conf)
+	}
+	if !strings.Contains(conf, "[Transport \"mailru\"]\nType = mailru\nPriority = 100\nURL = "+testURL+"\n") {
+		t.Errorf("node.conf lost the mailru carrier:\n%s", conf)
+	}
+	key, err := s.Key("phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := shareConfig(c, key)
+	if len(cfg.Transports) != 1 || cfg.Transports[0].Type != "mailru" {
+		t.Errorf("shareConfig carries the vkteams room: %+v", cfg)
+	}
+	if link, err := shownLink(c, key); err != nil || strings.Contains(link, "vkteams") {
+		t.Errorf("shownLink = %q, %v", link, err)
+	}
+	if err := s.SyncConf(c); err != nil {
+		t.Fatalf("SyncConf: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(s.clientDir("phone"), "node.conf"))
+	if err != nil || strings.Contains(string(raw), "vkteams") {
+		t.Errorf("node.conf on disk = %q, err %v", raw, err)
+	}
+	if err := render(s); err != nil {
+		t.Fatalf("render: %v", err)
+	}
+
+	// A client whose only document is a room cannot run at all: render and
+	// the share link refuse with a clear message.
+	if _, err := s.Add("solo", "mailru", "https://cloud.mail.ru/public/CC/cc"); err != nil {
+		t.Fatal(err)
+	}
+	solo, err := s.Get("solo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	solo.Transport, solo.URL, solo.Backups = "vkteams", vkRoom3, nil
+	if err := s.Save(solo); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SyncConf(solo); err == nil || !strings.Contains(err.Error(), "stage 2") {
+		t.Errorf("SyncConf of a room-only client: %v", err)
+	}
+	if conf := nodeConf(solo); strings.Contains(conf, "vkteams") {
+		t.Errorf("nodeConf of a room-only client: %q", conf)
+	}
+	if err := render(s); err == nil || !strings.Contains(err.Error(), "solo") || !strings.Contains(err.Error(), "stage 2") {
+		t.Errorf("render with a room-only client: %v", err)
+	}
+	soloKey, err := s.Key("solo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shownLink(solo, soloKey); err == nil || !strings.Contains(err.Error(), "stage 2") {
+		t.Errorf("shownLink of a room-only client: %v", err)
+	}
+}
+
 func TestVKTeamsCheckDocsRenews(t *testing.T) {
+	withVKTeamsReady(t)
 	home := t.TempDir()
 	t.Setenv("REFLUX_HOME", home)
 	fakeDocker(t, "")
@@ -814,6 +1111,63 @@ func TestVKTeamsCheckDocsRenews(t *testing.T) {
 	c, _ := s.Get("phone")
 	if c.Docs()[1].URL != vkRoom2 {
 		t.Errorf("client room after checkDocs = %q", c.Docs()[1].URL)
+	}
+}
+
+// The fast path (checkClientDocs, only != nil) runs every minute for the
+// documents a node lost: it must not probe or create rooms on the way. The
+// full round does the room work.
+func TestVKTeamsFastPathLeavesRoomsAlone(t *testing.T) {
+	withVKTeamsReady(t)
+	home := t.TempDir()
+	t.Setenv("REFLUX_HOME", home)
+	fakeDocker(t, "")
+	s := Store{Root: home}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddDoc("phone", Doc{"vkteams", vkRoom}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.setCupsOff(true); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.Local)
+	if err := s.recordVKTeamsRoom("phone", vkRoom, now.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	probes, creates := 0, 0
+	withVKTeams(t,
+		func(context.Context) (string, error) { creates++; return vkRoom2, nil },
+		func(context.Context, string) error { probes++; return vkteams.ErrLinkUnknown })
+	oldIn := runDockerIn
+	runDockerIn = func(stdin io.Reader, stdout io.Writer, args ...string) error {
+		enc := json.NewEncoder(stdout)
+		_ = enc.Encode(map[string]any{"line": 1, "state": "unknown", "error": "no check for mailru documents"})
+		return nil
+	}
+	t.Cleanup(func() { runDockerIn = oldIn })
+
+	if _, _, err := s.checkClientDocs(now, []string{testURL}); err != nil {
+		t.Fatal(err)
+	}
+	if probes != 0 || creates != 0 {
+		t.Fatalf("fast path touched the room: probes=%d creates=%d", probes, creates)
+	}
+	state, _ := s.loadVKTeamsState()
+	if !state.Clients["phone"].Checked.IsZero() {
+		t.Errorf("fast path probed the room: %+v", state.Clients["phone"])
+	}
+
+	if _, _, err := s.checkDocs(now); err != nil {
+		t.Fatal(err)
+	}
+	if probes != 1 || creates != 1 {
+		t.Errorf("full round: probes=%d creates=%d, want 1/1", probes, creates)
+	}
+	c, _ := s.Get("phone")
+	if c.Docs()[1].URL != vkRoom2 {
+		t.Errorf("client room after the full round = %q, want %q", c.Docs()[1].URL, vkRoom2)
 	}
 }
 

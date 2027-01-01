@@ -160,11 +160,16 @@ func (s Store) docUsers() (map[string]string, error) {
 	return users, nil
 }
 
-// checkDoc: d is a document a client can be given — a known transport, a
-// URL the node's .conf keeps intact, no other client's.
+// checkDoc: d is a document a client can be given — a known transport,
+// a URL the node's .conf keeps intact, no other client's. A vkteams room is
+// refused while this build has no carrier for it: a node skips the carrier,
+// so the room would do nothing, and before that guard it stopped the node.
 func (s Store) checkDoc(d Doc) error {
 	if !transports[d.Transport] {
 		return fmt.Errorf("unsupported transport %q (supported: %s)", d.Transport, strings.Join(supportedTransports(), ", "))
+	}
+	if d.Transport == vkteamsType && !vkteamsCarrierReady {
+		return errVKTeamsNotReady
 	}
 	if err := validURL(d.URL); err != nil {
 		return err
@@ -342,10 +347,19 @@ func (s Store) poolStatus() ([]poolDoc, error) {
 // type first (the pool's Yandex documents may hit SmartCaptcha).
 func (s Store) freeDoc(c Client) (Doc, error) { return s.freeDocExcept(c, nil) }
 
-// usable says whether d may be handed out: free, of a known transport, a
-// valid link and not one skip names.
+// usable says whether d may be handed out: free, of a known transport
+// this build runs (a vkteams room never goes through the documents pool: it
+// is kept in the room pool, vkteams.go), a valid link and not one skip names.
 func (d poolDoc) usable(skip func(url string) bool) bool {
-	return d.free() && transports[d.Transport] && validURL(d.URL) == nil && (skip == nil || !skip(d.URL))
+	return d.free() && poolTransports(d.Transport) && validURL(d.URL) == nil && (skip == nil || !skip(d.URL))
+}
+
+// poolTransports says whether a pool document of this transport may be
+// handed to a client: a known type, and not a vkteams room — rooms live in
+// the room pool (vkteams/rooms.json) and are never given to a client while
+// the carrier is not in the build.
+func poolTransports(transport string) bool {
+	return transports[transport] && transport != vkteamsType
 }
 
 // freeDocs counts the pool documents freeDocExcept may hand out.
@@ -401,6 +415,9 @@ func (s Store) addToPool(docs []Doc) (int, error) {
 	}
 	var b strings.Builder
 	for _, d := range docs {
+		if d.Transport == vkteamsType {
+			return 0, errors.New("vkteams rooms are kept in the room pool (reflux vkteams create), not in docs-pool.txt")
+		}
 		if !transports[d.Transport] {
 			return 0, fmt.Errorf("unsupported transport %q for %s", d.Transport, d.URL)
 		}

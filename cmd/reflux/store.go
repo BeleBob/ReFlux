@@ -118,7 +118,9 @@ func (a TGAccount) String() string {
 // file) and cupsonline creates its rooms at start: both need more than a
 // URL, so they are left out for now. telemost meetings and vkteams rooms
 // join anonymously once created (`reflux telemost create`, `reflux vkteams
-// create`).
+// create`). vkteams is listed for the room commands and links, but its
+// carrier is not in this build yet: checkDoc refuses a room for a client
+// until vkteamsCarrierReady (vkteams.go).
 var transports = map[string]bool{"mailru": true, "yandex": true, "boards": true, "telemost": true, "vkteams": true}
 
 var nameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
@@ -245,6 +247,9 @@ func (s Store) write(c Client, key string) error {
 // renders, as after an update that adds a setting. A running node read its
 // config at start: apply recreates the nodes whose config is newer.
 func (s Store) SyncConf(c Client) error {
+	if len(usableDocs(c)) == 0 {
+		return errNoUsableDocs(c)
+	}
 	path := filepath.Join(s.clientDir(c.Name), "node.conf")
 	want := []byte(nodeConf(c))
 	have, err := os.ReadFile(path)
