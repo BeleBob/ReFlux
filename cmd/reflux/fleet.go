@@ -647,12 +647,8 @@ func classifyRemoteFailure(stderr []byte, err error, hadOutput bool) error {
 		}
 		return errors.New(detail)
 	}
-	if !hadOutput {
-		var exit *exec.ExitError
-		if err != nil && !errors.As(err, &exit) {
-			return err
-		}
-	}
+	// No stderr: an old binary that printed text instead of JSON or failed
+	// with an unknown flag, or a silent failure.
 	return errors.New("update reflux on the host")
 }
 
