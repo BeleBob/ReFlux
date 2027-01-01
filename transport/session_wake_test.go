@@ -206,3 +206,49 @@ func TestWakeThenHelloDataFlows(t *testing.T) {
 		t.Fatal("data did not arrive after Wake and hello")
 	}
 }
+
+// parkLastWire is a carrier that may park its last lane, like a Telemost
+// stripe with park_last set.
+type parkLastWire struct {
+	*wakerWire
+	parkLast bool
+}
+
+func (w *parkLastWire) WakeOnData() bool { return w.parkLast }
+
+var _ WakeOnDataer = (*parkLastWire)(nil)
+
+// A carrier that may park its last lane turns wake-on-send on at
+// AddTransport without OPENFLUX_WAKE_ON_SEND, so a parked tunnel is woken by
+// Send instead of staying dead.
+func TestParkLastCarrierEnablesWakeOnSend(t *testing.T) {
+	t.Setenv("OPENFLUX_WAKE_ON_SEND", "")
+	w := &parkLastWire{wakerWire: newWakerWire(false), parkLast: true}
+	s, err := NewSession(testParams, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := newFakeClock(time.Unix(1_700_000_000, 0))
+	s.clock = clock.Now
+	if s.wakeOnSend {
+		t.Fatal("wakeOnSend is on before the park_last carrier is added")
+	}
+	if err := s.AddTransport("telemost", w, testSessionSecret, testSessionCtx, 100); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.ready = true
+	s.remote = testParams
+	s.links["telemost"].started = true
+	on := s.wakeOnSend
+	s.mu.Unlock()
+	if !on {
+		t.Fatal("park_last carrier did not enable wakeOnSend")
+	}
+	if err := s.Send(testIPv4(40, 6)); err == nil {
+		t.Fatal("Send succeeded with no live lane")
+	}
+	if got := w.wakes.Load(); got != 1 {
+		t.Fatalf("Wake calls = %d, want 1 without OPENFLUX_WAKE_ON_SEND", got)
+	}
+}

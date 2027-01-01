@@ -409,6 +409,7 @@ func (s *Session) AddTransport(name string, raw Transport, secret, context strin
 	s.mu.Lock()
 	s.links[name] = link
 	s.order = insertByPriority(s.order, name, link.priority, s.links)
+	s.noteWakeCarrierLocked(raw)
 	s.mu.Unlock()
 	utils.Debugf("[SESSION] AddTransport name=%q type=%T priority=%d", name, raw, priority)
 	return nil
@@ -460,6 +461,7 @@ func (s *Session) ReplaceTransport(name string, raw Transport, secret, context s
 	s.links[name] = link
 	s.order = dropFromOrder(s.order, name)
 	s.order = insertByPriority(s.order, name, priority, s.links)
+	s.noteWakeCarrierLocked(raw)
 	s.mu.Unlock()
 
 	// Tear the old pipeline down after the new link is in place, so a packet
@@ -890,6 +892,26 @@ func (s *Session) pokeHello() {
 	case s.helloNow <- struct{}{}:
 	default:
 	}
+}
+
+// noteWakeCarrierLocked turns wake-on-send on for a carrier that says it may
+// park its last lane (WakeOnDataer): without a wake its parked tunnel would
+// refuse every packet forever with OPENFLUX_WAKE_ON_SEND off. Caller holds s.mu.
+func (s *Session) noteWakeCarrierLocked(raw Transport) {
+	if s.wakeOnSend {
+		return
+	}
+	if w, ok := raw.(WakeOnDataer); ok && w.WakeOnData() {
+		s.wakeOnSend = true
+		utils.Infof("[SESSION] %T may park its last lane: wake-on-send enabled", raw)
+	}
+}
+
+// Stopped reports whether Stop has run.
+func (s *Session) Stopped() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopped
 }
 
 // maybeWake wakes the carriers for an IPv4 Send at most once per

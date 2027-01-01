@@ -83,6 +83,14 @@ type Waker interface {
 	Wake()
 }
 
+// WakeOnDataer is an optional interface for a carrier that may park its last
+// lane while idle (Telemost with park_last set): true makes Session.Send
+// wake it even when OPENFLUX_WAKE_ON_SEND is off, because with every lane
+// parked Send fails and NotifyUsage (after a successful Send) never runs.
+type WakeOnDataer interface {
+	WakeOnData() bool
+}
+
 func DefaultConfig() TransportConfig {
 	return TransportConfig{
 		MaxReconnectAttempts: 999999,

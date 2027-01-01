@@ -69,6 +69,21 @@ func (g *TelemostGroup) SetParkLast(d time.Duration) {
 	g.mu.Unlock()
 }
 
+// WakeOnData implements transport.WakeOnDataer: when park_last is set (by
+// parameter or TELEMOST_PARK_LAST_SEC) a client's last lane may park, so the
+// Session above must wake this carrier from Send even without
+// OPENFLUX_WAKE_ON_SEND — otherwise a parked tunnel refuses every packet and
+// nothing ever wakes it. An exit never parks its last lane, so it says no.
+func (g *TelemostGroup) WakeOnData() bool {
+	if g.isExit {
+		return false
+	}
+	g.mu.Lock()
+	d := g.parkLast
+	g.mu.Unlock()
+	return d > 0 || parkLastAfter() > 0
+}
+
 // exitIdlePark is how long an exit node keeps its extra lanes before the idle
 // park stops them. The exit runs on a single core and pays CPU for every
 // lane's peer connections and publish clock even while the tunnel is idle; a
@@ -246,7 +261,12 @@ func (g *TelemostGroup) parkTick(st *parkState, now time.Time, total uint64, aft
 		st.lastBusy = now
 	}
 	utils.Debugf("[Telemost] park tick: %d lanes, rate %.0f B/s, parked=%v", len(lanes), rate, st.parked)
+	// Waking uses the upper bound, parking the lower one: a rate between them
+	// keeps the current state, as it always did for the extra lanes. Parking
+	// on parkBusyRate instead would park at 16-20 KB/s where the exit's
+	// five-minute idle park (and a client's idle_park) never did.
 	busy := usedNow || rate >= parkBusyRate
+	idle := !usedNow && rate < parkIdleRate
 	switch {
 	case st.parked && busy:
 		woken := g.wakeParkedSet(st.parkedSet)
@@ -258,11 +278,11 @@ func (g *TelemostGroup) parkTick(st *parkState, now time.Time, total uint64, aft
 			utils.Infof("[Telemost] data again: waking %d lanes", woken)
 		}
 		return true
-	case st.parked && !st.allParked && !busy && lastAfter > 0 && parkDecision(now, st.lastBusy, lastAfter):
+	case st.parked && !st.allParked && idle && lastAfter > 0 && parkDecision(now, st.lastBusy, lastAfter):
 		n := g.parkAll(st, lanes)
 		utils.Infof("[Telemost] idle for %s: parking the last lane too (%d of %d)", lastAfter, n, len(lanes))
 		return true
-	case !st.parked && !busy:
+	case !st.parked && idle:
 		if lastAfter > 0 && parkDecision(now, st.lastBusy, lastAfter) {
 			n := g.parkAll(st, lanes)
 			utils.Infof("[Telemost] idle for %s: parking all %d lanes", lastAfter, n)

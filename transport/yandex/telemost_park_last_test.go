@@ -200,3 +200,85 @@ func TestIdleParkWithoutParkLastKeepsFirstLane(t *testing.T) {
 		t.Fatalf("stopped lanes %v, want [1]", *stops)
 	}
 }
+
+// The hysteresis stays as before: a rate in the 16-20 KB/s band neither
+// parks an unparked tunnel nor wakes a parked one; parking uses
+// parkIdleRate (16 KB/s), waking parkBusyRate (20 KB/s).
+func TestParkRateBetweenBoundsKeepsState(t *testing.T) {
+	t.Setenv("TELEMOST_PARK_LAST_SEC", "")
+	t0 := time.Unix(1_700_000_000, 0)
+	const minuteBytes = int64(60)
+
+	// 18 KB/s while unparked: past idle_park, but not idle enough to park.
+	g, lanes, stops, _ := parkLanes(t, false, 2)
+	st := parkState{lastSample: t0, lastBusy: t0}
+	g.parkTick(&st, t0.Add(time.Minute), uint64(18*1024*minuteBytes), 30*time.Second, 0, time.Minute, lanes)
+	if st.parked || len(*stops) != 0 {
+		t.Fatalf("parked at 18 KB/s (want between 16 and 20 KB/s to keep state): stops=%v st=%+v", *stops, st)
+	}
+	for i, l := range lanes {
+		if !l.IsRunning() {
+			t.Fatalf("lane %d stopped at 18 KB/s", i)
+		}
+	}
+
+	// 15 KB/s is below parkIdleRate: extra lanes park, the first stays.
+	g2, lanes2, stops2, _ := parkLanes(t, false, 2)
+	st2 := parkState{lastSample: t0, lastBusy: t0}
+	g2.parkTick(&st2, t0.Add(time.Minute), uint64(15*1024*minuteBytes), 30*time.Second, 0, time.Minute, lanes2)
+	if !st2.parked || len(*stops2) != 1 || (*stops2)[0] != 1 {
+		t.Fatalf("15 KB/s did not park the extra lane: stops=%v st=%+v", *stops2, st2)
+	}
+	if !lanes2[0].IsRunning() {
+		t.Fatal("the first lane stopped at 15 KB/s without park_last")
+	}
+
+	// Parked extra lane at 18 KB/s: below parkBusyRate, so it stays parked.
+	g3, lanes3, _, wakes := parkLanes(t, false, 2)
+	_ = lanes3[1].BaseTransport.Stop()
+	st3 := parkState{lastSample: t0, lastBusy: t0, parked: true, parkedSet: map[*TelemostTransport]bool{lanes3[1]: true}}
+	g3.parkTick(&st3, t0.Add(time.Minute), uint64(18*1024*minuteBytes), 0, 0, time.Minute, lanes3)
+	if len(*wakes) != 0 || lanes3[1].IsRunning() || !st3.parked {
+		t.Fatalf("18 KB/s woke a parked lane: wakes=%v st=%+v", *wakes, st3)
+	}
+	// 21 KB/s is above parkBusyRate: it wakes.
+	st3.lastSample, st3.total, st3.lastBusy = t0, 0, t0
+	g3.parkTick(&st3, t0.Add(time.Minute), uint64(21*1024*minuteBytes), 0, 0, time.Minute, lanes3)
+	if len(*wakes) != 1 || (*wakes)[0] != 1 || !lanes3[1].IsRunning() || st3.parked {
+		t.Fatalf("21 KB/s did not wake the parked lane: wakes=%v running=%v st=%+v", *wakes, lanes3[1].IsRunning(), st3)
+	}
+}
+
+// park_last (parameter or TELEMOST_PARK_LAST_SEC) makes a client carrier say
+// it may park its last lane, so Session.Send wakes it without
+// OPENFLUX_WAKE_ON_SEND; an exit never does.
+func TestWakeOnDataFollowsParkLast(t *testing.T) {
+	t.Setenv("TELEMOST_PARK_LAST_SEC", "")
+	g := &TelemostGroup{done: make(chan struct{})}
+	if g.WakeOnData() {
+		t.Fatal("WakeOnData is on without park_last")
+	}
+	g.SetParkLast(60 * time.Second)
+	if !g.WakeOnData() {
+		t.Fatal("park_last parameter did not enable WakeOnData")
+	}
+	st := transport.NewStripedTransportAuto(nil, g, 1, false)
+	if !st.WakeOnData() {
+		t.Fatal("StripedTransport did not forward WakeOnData")
+	}
+	g.mu.Lock()
+	g.parkLast = 0
+	g.mu.Unlock()
+	if g.WakeOnData() {
+		t.Fatal("WakeOnData is on with park_last cleared")
+	}
+	t.Setenv("TELEMOST_PARK_LAST_SEC", "60")
+	if !g.WakeOnData() {
+		t.Fatal("TELEMOST_PARK_LAST_SEC did not enable WakeOnData")
+	}
+	ex := &TelemostGroup{isExit: true, done: make(chan struct{})}
+	ex.SetParkLast(60 * time.Second)
+	if ex.WakeOnData() {
+		t.Fatal("exit said WakeOnData with park_last")
+	}
+}

@@ -566,6 +566,15 @@ func (s *StripedTransport) Wake() {
 	s.wakePumps()
 }
 
+// WakeOnData implements WakeOnDataer: the lane source may park its last lane,
+// so Send has to wake it even when OPENFLUX_WAKE_ON_SEND is off.
+func (s *StripedTransport) WakeOnData() bool {
+	if w, ok := s.src.(WakeOnDataer); ok {
+		return w.WakeOnData()
+	}
+	return false
+}
+
 // eligible reports whether lane i may carry stripe traffic now: connected,
 // and watched by the far side (or, before the far side has said what it
 // watches, past its warmup).
