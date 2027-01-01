@@ -93,11 +93,14 @@ type docChange struct {
 	// Telemost: the client's Telemost meeting was replaced because its 24
 	// hours were over (telemost.go, renewTelemost).
 	Telemost bool
-	Doc      Doc
-	Reason   string // the check's answer
-	Client   string // "" for a pool document
-	New      *Doc   // the replacement, nil when none was free
-	Err      error  // the client could not be changed
+	// VKTeams: the client's VK Teams room was replaced because its link was
+	// gone or it was due for rotation (vkteams.go, renewVKTeams).
+	VKTeams bool
+	Doc     Doc
+	Reason  string // the check's answer
+	Client  string // "" for a pool document
+	New     *Doc   // the replacement, nil when none was free
+	Err     error  // the client could not be changed
 }
 
 // checkDocs checks the clients' documents and the pool's free ones once,
@@ -232,6 +235,14 @@ func (s Store) checkTargets(now time.Time, only []string) ([]docChange, bool, er
 	// A Telemost meeting lasts 24 h and nothing extends it: a fresh one
 	// keeps the carrier alive without the owner.
 	if renewed, rerr := s.renewTelemost(now); len(renewed) > 0 {
+		changes = append(changes, renewed...)
+		changed = changed || renewed[0].Err == nil
+	} else if err == nil && rerr != nil {
+		err = rerr
+	}
+	// VK Teams rooms: a gone link is replaced at any hour, a live room is
+	// rotated in the quiet hour; the probe and the cold tracking run here.
+	if renewed, rerr := s.renewVKTeams(now); len(renewed) > 0 {
 		changes = append(changes, renewed...)
 		changed = changed || renewed[0].Err == nil
 	} else if err == nil && rerr != nil {

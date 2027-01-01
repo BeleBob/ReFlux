@@ -746,4 +746,16 @@ var Messages = map[string][2]string{
 	"ui.server.lan":      {"Home network: ↓ %s · ↑ %s", "Домашняя сеть: ↓ %s · ↑ %s"},
 	"ui.server.disks":    {"💾 <b>Disks</b>", "💾 <b>Диски</b>"},
 	"ui.server.top":      {"🔥 <b>Busiest processes</b>", "🔥 <b>Самые загруженные процессы</b>"},
+
+	// vkteams
+	"ui.doc.vkteams":              {"📞 VK Teams", "📞 VK Teams"},
+	"docs.vkteams.renewed":        {"%s: new VK Teams room — the old one stopped working or was due for replacement", "%s: новая комната VK Teams — старая перестала работать или подошёл срок замены"},
+	"docs.vkteams.failed":         {"%s: could not replace the VK Teams room: %s", "%s: не удалось заменить комнату VK Teams: %s"},
+	"clients.vkteams":             {"vkteams: %d client(s) with a room", "vkteams: клиентов с комнатой: %d"},
+	"clients.vkteams.none":        {"vkteams: no clients with a room", "vkteams: нет клиентов с комнатой"},
+	"clients.vkteams.offline":     {"vkteams: %s: the client is not online — the room is not judged", "vkteams: %s: клиент не онлайн — комната не оценивается"},
+	"clients.vkteams.cold":        {"vkteams: %s: the client is online, but the room carries no traffic for %s — the app may not know this carrier yet, or the room is dead; check: reflux vkteams status --probe %s", "vkteams: %s: клиент онлайн, а комната не несёт трафик %s — приложение может ещё не знать этот носитель или комната мертва; проверьте: reflux vkteams status --probe %s"},
+	"clients.vkteams.dead":        {"vkteams: %s's room is gone (link_unknown) — reflux vkteams renew %s", "vkteams: комната %s исчезла (link_unknown) — reflux vkteams renew %s"},
+	"clients.vkteams.refused":     {"vkteams: %s's room cannot be joined (%s) — the service refuses rooms or guests; it has to let guests in again", "vkteams: в комнату %s не пускают (%s) — сервис отказывает в комнатах или гостях; нужно, чтобы гостей снова пускали"},
+	"clients.vkteams.renewfailed": {"vkteams: could not replace %s's room: %s", "vkteams: не удалось заменить комнату %s: %s"},
 }

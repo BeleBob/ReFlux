@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/p1neappleXpress/OpenFlux/transport/vkteams"
 )
 
 // Several documents per client. The client's own document stays the main
@@ -88,8 +90,17 @@ func docPriority(docs []Doc, i int) int {
 	if isCups(docs[i]) {
 		return cupsPriority
 	}
+	if isVKTeams(docs[i]) {
+		return vkteamsPriority
+	}
 	for _, d := range docs {
 		if isTelemost(d) || isCups(d) {
+			return docsPriority
+		}
+		// A vkteams room pushes the rest to standby only once it stands
+		// above them itself (vkteamsPriority > docsPriority): in standby
+		// (50) it leaves the documents where they are.
+		if isVKTeams(d) && vkteamsPriority > docsPriority {
 			return docsPriority
 		}
 	}
@@ -158,6 +169,15 @@ func (s Store) checkDoc(d Doc) error {
 	if err := validURL(d.URL); err != nil {
 		return err
 	}
+	if d.Transport == vkteamsType {
+		canon, err := vkteams.NormalizeRoom(d.URL)
+		if err != nil {
+			return err
+		}
+		if canon != d.URL {
+			return fmt.Errorf("vkteams: room link must be the canonical form %s", canon)
+		}
+	}
 	clients, err := s.List()
 	if err != nil {
 		return err
@@ -180,6 +200,9 @@ func (s Store) AddDoc(name string, d Doc) (Client, error) {
 	}
 	if len(c.Docs()) >= maxDocs {
 		return Client{}, fmt.Errorf("%s has %d documents already, the most a client gets", name, maxDocs)
+	}
+	if d, err = normalizeDoc(d); err != nil {
+		return Client{}, err
 	}
 	if err := s.checkDoc(d); err != nil {
 		return Client{}, err
@@ -268,13 +291,16 @@ func (s Store) pool() ([]Doc, error) {
 
 // parseDoc reads "type url" or "url" (the type from the link).
 func parseDoc(f []string) (Doc, error) {
+	var d Doc
 	switch len(f) {
 	case 1:
-		return Doc{Transport: transportOf(f[0]), URL: f[0]}, nil
+		d = Doc{Transport: transportOf(f[0]), URL: f[0]}
 	case 2:
-		return Doc{Transport: f[0], URL: f[1]}, nil
+		d = Doc{Transport: f[0], URL: f[1]}
+	default:
+		return Doc{}, errors.New(`expected "type url" or "url"`)
 	}
-	return Doc{}, errors.New(`expected "type url" or "url"`)
+	return normalizeDoc(d)
 }
 
 // poolDoc is a pool document and who uses it ("" when free), or why it

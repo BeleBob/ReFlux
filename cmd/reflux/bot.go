@@ -319,7 +319,7 @@ func category(key string) string {
 		return "nodes"
 	case key == "world", key == "russia", key == "egress", key == "egress-error", key == "kill-switch", key == "carrier":
 		return "tunnels"
-	case strings.HasPrefix(key, "node:"), strings.HasPrefix(key, "doc:"), strings.HasPrefix(key, "docs:"), key == "clients", key == "telemost", strings.HasPrefix(key, "telemost:"):
+	case strings.HasPrefix(key, "node:"), strings.HasPrefix(key, "doc:"), strings.HasPrefix(key, "docs:"), key == "clients", key == "telemost", strings.HasPrefix(key, "telemost:"), key == "vkteams", strings.HasPrefix(key, "vkteams:"), strings.HasPrefix(key, "vkteams-usage:"):
 		return "nodes"
 	case strings.HasPrefix(key, "image:"):
 		return "updates"

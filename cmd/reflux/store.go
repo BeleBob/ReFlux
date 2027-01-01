@@ -116,9 +116,10 @@ func (a TGAccount) String() string {
 
 // Transports a channel can use. vyandex needs a Yandex login (a cookies
 // file) and cupsonline creates its rooms at start: both need more than a
-// URL, so they are left out for now. telemost meetings join anonymously
-// once created (`reflux telemost create`).
-var transports = map[string]bool{"mailru": true, "yandex": true, "boards": true, "telemost": true}
+// URL, so they are left out for now. telemost meetings and vkteams rooms
+// join anonymously once created (`reflux telemost create`, `reflux vkteams
+// create`).
+var transports = map[string]bool{"mailru": true, "yandex": true, "boards": true, "telemost": true, "vkteams": true}
 
 var nameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
 
@@ -175,6 +176,11 @@ func (s Store) Add(name, transport, url string) (Client, error) {
 	}
 	if !transports[transport] {
 		return Client{}, fmt.Errorf("unsupported transport %q (supported: %s)", transport, strings.Join(supportedTransports(), ", "))
+	}
+	if d, err := normalizeDoc(Doc{Transport: transport, URL: url}); err != nil {
+		return Client{}, err
+	} else {
+		url = d.URL
 	}
 	if err := s.checkDoc(Doc{Transport: transport, URL: url}); err != nil {
 		return Client{}, err
