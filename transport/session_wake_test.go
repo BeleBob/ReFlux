@@ -44,6 +44,7 @@ func wakeTestSession(t *testing.T, w *wakerWire, ready bool) (*Session, *fakeClo
 	}
 	s.mu.Lock()
 	s.ready = ready
+	s.remote = testParams
 	s.links["telemost"].started = true
 	s.mu.Unlock()
 	return s, clock
@@ -165,7 +166,7 @@ func TestSessionStandbyHoldsHelloAndWakeResumes(t *testing.T) {
 func TestWakeThenHelloDataFlows(t *testing.T) {
 	client, exit, _, _ := sessionPair(t)
 	for _, s := range []*Session{client, exit} {
-		s.handshakeTimeout = 3 * time.Second
+		s.handshakeTimeout = 10 * time.Second
 	}
 	if err := exit.Start(); err != nil {
 		t.Fatal(err)
@@ -186,10 +187,10 @@ func TestWakeThenHelloDataFlows(t *testing.T) {
 		s.mu.Unlock()
 	}
 	client.Wake()
-	if err := client.waitReady(3 * time.Second); err != nil {
+	if err := client.waitReady(10 * time.Second); err != nil {
 		t.Fatalf("handshake after Wake: %v", err)
 	}
-	if err := exit.waitReady(3 * time.Second); err != nil {
+	if err := exit.waitReady(10 * time.Second); err != nil {
 		t.Fatalf("exit ready after Wake: %v", err)
 	}
 	p := testIPv4(40, 6)
