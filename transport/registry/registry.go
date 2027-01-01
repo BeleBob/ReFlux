@@ -22,6 +22,7 @@ import (
 	"github.com/p1neappleXpress/OpenFlux/transport/mailru"
 	"github.com/p1neappleXpress/OpenFlux/transport/oneme"
 	"github.com/p1neappleXpress/OpenFlux/transport/script"
+	"github.com/p1neappleXpress/OpenFlux/transport/vkteams"
 	"github.com/p1neappleXpress/OpenFlux/transport/yandex"
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
@@ -55,7 +56,7 @@ type Options struct {
 // existed; moving every user-facing word out of the core is a separate step.
 
 // Types are the transport types New accepts, in the order the apps list them.
-var Types = []string{"yandex", "vyandex", "boards", "mailru", "cupsonline", "avito", "telemost", "bitrix24", "oneme", "direct", "script"}
+var Types = []string{"yandex", "vyandex", "boards", "mailru", "cupsonline", "avito", "telemost", "bitrix24", "oneme", "direct", "script", "vkteams"}
 
 // New builds the raw carrier of the given type. params carries what a type
 // needs beyond its url: "token"/"uid" (and "exit") for oneme, "dial"/"listen"
@@ -122,6 +123,11 @@ func New(typ, url string, params map[string]interface{}, o Options) (transport.T
 		return newScript(url, params, o)
 	case "direct":
 		return newDirect(params, o)
+	case "vkteams":
+		// Room links and the CLI live in transport/vkteams already (API
+		// stage); the carrier itself (signalling, WebRTC media track, VP8
+		// lane) is not wired yet.
+		return nil, vkteams.ErrCarrierNotReady
 	case "mixed":
 		// A mixed group is recognised by its url ("type:link ..."), above.
 		return nil, errors.New("mixed: в url нужны ссылки вида тип:ссылка (cupsonline:... avito:... mailru:...)")
