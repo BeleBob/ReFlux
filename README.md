@@ -26,7 +26,8 @@ ids. On a terminal plain `reflux` (or `reflux menu`) opens an interactive
 menu in the ss14 «пепел» style: host picker (fleet hosts or all), list,
 status, doctor, pause/resume, restart, heal, update, backup and link/QR
 (after confirmation only); arrows/Enter, digit keys, Russian layout, `q`/Esc
-back, `0` exit. Full guide (in Russian):
+back, `0` exit. The fork's carriers (`telemost`, `cupsonline`, `vkteams`,
+`jitsi` rooms and others) and their commands are described in
 [docs/reflux/SERVER.ru.md](docs/reflux/SERVER.ru.md).
 
 Network stack research tool. IPv4 TCP/UDP tunnel with pluggable transports

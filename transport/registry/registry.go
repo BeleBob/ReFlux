@@ -19,6 +19,7 @@ import (
 	"github.com/p1neappleXpress/OpenFlux/transport/avito"
 	"github.com/p1neappleXpress/OpenFlux/transport/bitrix24"
 	"github.com/p1neappleXpress/OpenFlux/transport/cupsonline"
+	"github.com/p1neappleXpress/OpenFlux/transport/jitsi"
 	"github.com/p1neappleXpress/OpenFlux/transport/mailru"
 	"github.com/p1neappleXpress/OpenFlux/transport/oneme"
 	"github.com/p1neappleXpress/OpenFlux/transport/script"
@@ -56,7 +57,7 @@ type Options struct {
 // existed; moving every user-facing word out of the core is a separate step.
 
 // Types are the transport types New accepts, in the order the apps list them.
-var Types = []string{"yandex", "vyandex", "boards", "mailru", "cupsonline", "avito", "telemost", "bitrix24", "oneme", "direct", "script", "vkteams"}
+var Types = []string{"yandex", "vyandex", "boards", "mailru", "cupsonline", "avito", "telemost", "bitrix24", "oneme", "direct", "script", "vkteams", "jitsi"}
 
 // New builds the raw carrier of the given type. params carries what a type
 // needs beyond its url: "token"/"uid" (and "exit") for oneme, "dial"/"listen"
@@ -127,6 +128,10 @@ func New(typ, url string, params map[string]interface{}, o Options) (transport.T
 		// A VK Teams call room: the carrier joins it as a guest and carries
 		// the tunnel inside the call's VP8 video track.
 		return vkteams.NewTransport(url, params, o.Base)
+	case "jitsi":
+		// A Jitsi Meet room: the carrier joins it as a guest and carries the
+		// tunnel over the JVB data channel.
+		return jitsi.NewTransport(url, params, o.Base)
 	case "mixed":
 		// A mixed group is recognised by its url ("type:link ..."), above.
 		return nil, errors.New("mixed: в url нужны ссылки вида тип:ссылка (cupsonline:... avito:... mailru:...)")

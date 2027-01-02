@@ -349,6 +349,9 @@ func TestKDFContextsRule(t *testing.T) {
 		// A vkteams room link names the channel like a Telemost meeting: both
 		// peers have the same canonical link, so it is the KDF context.
 		{"vkteams room", "", ContextPlaceholder, []ContextSource{{Type: "vkteams", URL: "https://calls.myteam.mail.ru/join/AbCdEf123456", Priority: 50}}, "https://calls.myteam.mail.ru/join/AbCdEf123456"},
+		// A jitsi room link names the channel the same way: both peers hold
+		// the same canonical link.
+		{"jitsi room", "", ContextPlaceholder, []ContextSource{{Type: "jitsi", URL: "https://meet.mirox.chat/room-0123456789abcdef0123456789abcdef", Priority: 50}}, "https://meet.mirox.chat/room-0123456789abcdef0123456789abcdef"},
 	}
 	for _, c := range cases {
 		got, alts := KDFContexts(c.explicit, c.url, c.specs)

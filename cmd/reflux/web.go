@@ -637,6 +637,8 @@ func transportOf(docURL string) string {
 		return "telemost"
 	case strings.Contains(docURL, "calls.myteam.mail.ru/join/"), strings.Contains(docURL, "myteam.mail.ru/webim/vkcalls.html"):
 		return "vkteams"
+	case jitsiKnownHost(docURL):
+		return "jitsi"
 	case strings.Contains(docURL, "yandex.ru/whiteboard"), strings.Contains(docURL, "boards.yandex"):
 		return "boards"
 	case strings.Contains(docURL, "yandex.ru"):

@@ -312,6 +312,7 @@ func main() {
 	cupsonlineURL := flag.String("cupsonline-url", "", "URL for the cupsonline transport")
 	avitoURL := flag.String("avito-url", "", "URL for the avito transport")
 	vkteamsURL := flag.String("vkteams-url", "", "URL (VK Teams call join link) for the vkteams transport")
+	jitsiURL := flag.String("jitsi-url", "", "URL (Jitsi room link, https://host/room) for the jitsi transport")
 	avitoCookies := flag.String("avito-cookies", "", "Raw cookie string for code.avito.ru (or path to Netscape cookies.txt)")
 	onemeToken := flag.String("oneme-token", "", "MAX token for the oneme transport")
 	onemeUID := flag.String("oneme-uid", "", "MAX uid for the oneme transport")
@@ -885,6 +886,7 @@ DEPRECATED (removed in v2)
 			"cupsonline": *cupsonlineURL,
 			"avito":      *avitoURL,
 			"vkteams":    *vkteamsURL,
+			"jitsi":      *jitsiURL,
 		}
 		specs = buildTransportSpecs(specs, urls, nil)
 	} else if *transportsFlag != "" {
@@ -900,6 +902,7 @@ DEPRECATED (removed in v2)
 			"cupsonline": *cupsonlineURL,
 			"avito":      *avitoURL,
 			"vkteams":    *vkteamsURL,
+			"jitsi":      *jitsiURL,
 		}
 		if globalDocUrl != "" && globalDocUrl != "http://#" && urls["yandex"] == "" {
 			urls["yandex"] = globalDocUrl
@@ -950,12 +953,12 @@ DEPRECATED (removed in v2)
 		}
 	}
 
-	// The WebRTC carriers (Telemost, VK Teams) run their media over WebRTC's
-	// own UDP sockets, which neither the macOS bypass routes (TCP only) nor
-	// the Windows interface binding cover: under the full tunnel they would
-	// loop into the tunnel they carry.
+	// The WebRTC carriers (Telemost, VK Teams, Jitsi) run their media over
+	// WebRTC's own UDP sockets, which neither the macOS bypass routes (TCP
+	// only) nor the Windows interface binding cover: under the full tunnel
+	// they would loop into the tunnel they carry.
 	if *role == roleClient && *inbound == inboundTUN && hasWebRTC(specs) {
-		log.Fatalf("Telemost and VK Teams do not work under --inbound=tun yet: use --inbound=socks5 (the apps' proxy mode)")
+		log.Fatalf("Telemost, VK Teams and Jitsi do not work under --inbound=tun yet: use --inbound=socks5 (the apps' proxy mode)")
 	}
 
 	// Validate --codec with the multi-transport path. Session always uses
@@ -1129,7 +1132,7 @@ DEPRECATED (removed in v2)
 		// Session needs one), or a bench role.
 		// The types the classic path serves; the registry builds them.
 		switch *transportType {
-		case "boards", "vyandex", "yandex", "oneme", "cupsonline", "avito", "mailru", "telemost", "mixed", "vkteams":
+		case "boards", "vyandex", "yandex", "oneme", "cupsonline", "avito", "mailru", "telemost", "mixed", "vkteams", "jitsi":
 		default:
 			log.Fatalf("Unknown transport type: %s", *transportType)
 		}
@@ -1244,8 +1247,8 @@ DEPRECATED (removed in v2)
 		}
 	}
 
-	// A Telemost or VK Teams participant that vanishes without closing its
-	// socket lingers on the SFU as a ghost for ~50-90 s; stop cleanly on a
+	// A Telemost, VK Teams or Jitsi participant that vanishes without closing
+	// its socket lingers on the SFU as a ghost for ~50-90 s; stop cleanly on a
 	// signal so the carriers leave the room (and the WebRTC carriers send
 	// their hangup) and a quick restart finds it empty.
 	if hasWebRTC(specs) {
@@ -1542,11 +1545,11 @@ func runClientTUN(trans transport.Transport) {
 }
 
 // hasWebRTC reports whether any configured transport runs its media over
-// WebRTC's own UDP sockets (Telemost, VK Teams): those do not work under
-// --inbound=tun yet and linger on their SFU unless stopped cleanly.
+// WebRTC's own UDP sockets (Telemost, VK Teams, Jitsi): those do not work
+// under --inbound=tun yet and linger on their SFU unless stopped cleanly.
 func hasWebRTC(specs []transportSpec) bool {
 	for _, sp := range specs {
-		if sp.Type == "telemost" || sp.Type == "vkteams" {
+		if sp.Type == "telemost" || sp.Type == "vkteams" || sp.Type == "jitsi" {
 			return true
 		}
 	}

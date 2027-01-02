@@ -26,7 +26,8 @@ channel id. На терминале голый `reflux` (или `reflux menu`) �
 интерактивное меню в стиле ss14 «пепел»: выбор хоста (хосты из fleet или
 все), list, status, doctor, пауза/продолжить, перезапуск, heal, обновление,
 резервная копия и ссылка/QR (только после подтверждения); стрелки/Enter,
-цифры, русская раскладка, `q`/Esc — назад, `0` — выход. Подробнее:
+цифры, русская раскладка, `q`/Esc — назад, `0` — выход. Носители форка
+(`telemost`, `cupsonline`, `vkteams`, `jitsi` и др.) и их команды описаны в
 [docs/reflux/SERVER.ru.md](docs/reflux/SERVER.ru.md).
 
 Исследовательский инструмент сетевого стека. IPv4 TCP/UDP-туннель с подключаемыми
@@ -475,7 +476,7 @@ TCP-подключение к выходной ноде и документ Ян
   документу. Со старыми версиями всё работает как раньше.
 - Транспорты называются по своему типу. Ссылки на документы по типам:
   `--yandex-url`, `--vyandex-url`, `--boards-url`, `--mailru-url`,
-  `--cupsonline-url`, `--vkteams-url`; для MAX - `--oneme-token` /
+  `--cupsonline-url`, `--vkteams-url`, `--jitsi-url`; для MAX - `--oneme-token` /
   `--oneme-uid`. Если `--yandex-url` не задан, для `yandex` используется
   `--url`.
 - `--url` - это ещё и контекст шифрования: у обеих сторон он должен совпадать.
@@ -639,7 +640,7 @@ URL = YOUR_YANDEX_DOC_URL
 | `--transports` | | | Транспорты сессии с приоритетами, например `direct:100,yandex:50` |
 | `--direct-dial` | | | Адрес выходной ноды для `direct` (клиент) |
 | `--direct-listen` | | | Адрес прослушивания для `direct` (выходная нода) |
-| `--yandex-url`, `--vyandex-url`, `--boards-url`, `--mailru-url`, `--cupsonline-url`, `--vkteams-url` | | | Ссылка на документ (или комнату VK Teams) по типу транспорта в сессии |
+| `--yandex-url`, `--vyandex-url`, `--boards-url`, `--mailru-url`, `--cupsonline-url`, `--vkteams-url`, `--jitsi-url` | | | Ссылка на документ (или комнату VK Teams / комнату Jitsi) по типу транспорта в сессии |
 | `--yandex-cookies-file` | | | Netscape `cookies.txt` с логином Яндекса, для `vyandex` |
 | `--mailru-cookies-file` | | | Cookies аккаунта mail.ru, для `mailru` (в `.conf` — `MailruCookiesFile`): `cookies.txt`, заголовок `Cookie`, JSON или строки «имя<TAB>значение» из инструментов разработчика браузера. Нужны `Mpop` и `sdcs`. Файл перечитывается, когда mail.ru отказывает во входе, а файл изменился; файла, которого ещё нет, ядро ждёт |
 | `--oneme-token`, `--oneme-uid` | | | Данные MAX в сессии |

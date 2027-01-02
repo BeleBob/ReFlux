@@ -91,13 +91,14 @@ func (st docsState) blocked(url string, now time.Time) bool {
 // quarantine puts documents that just left a client aside for a day and
 // back in the pool after it, so another client gets them then.
 func (s Store) quarantine(docs []Doc, client string, now time.Time) error {
-	// Rooms, Telemost meetings and VK Teams rooms are a channel's own and
-	// never go to another client: rooms are tied to their creator, a
-	// meeting is good for one 24 h run, and a vkteams room belongs to the
-	// client whose link it is (dead ones are replaced by renewVKTeams).
+	// Rooms, Telemost meetings, VK Teams and Jitsi rooms are a channel's own
+	// and never go to another client: rooms are tied to their creator, a
+	// meeting is good for one 24 h run, a vkteams room belongs to the client
+	// whose link it is (dead ones are replaced by renewVKTeams), and a jitsi
+	// room is replaced by renewJitsi.
 	var keep []Doc
 	for _, d := range docs {
-		if !isCups(d) && !isTelemost(d) && !isVKTeams(d) {
+		if !isCups(d) && !isTelemost(d) && !isVKTeams(d) && !isJitsi(d) {
 			keep = append(keep, d)
 		}
 	}

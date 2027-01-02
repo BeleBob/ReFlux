@@ -116,12 +116,13 @@ func (a TGAccount) String() string {
 
 // Transports a channel can use. vyandex needs a Yandex login (a cookies
 // file) and cupsonline creates its rooms at start: both need more than a
-// URL, so they are left out for now. telemost meetings and vkteams rooms
-// join anonymously once created (`reflux telemost create`, `reflux vkteams
-// create`). vkteams is listed for the room commands and links, but its
-// carrier is not in this build yet: checkDoc refuses a room for a client
-// until vkteamsCarrierReady (vkteams.go).
-var transports = map[string]bool{"mailru": true, "yandex": true, "boards": true, "telemost": true, "vkteams": true}
+// URL, so they are left out for now. telemost meetings, vkteams and jitsi
+// rooms join anonymously once created (`reflux telemost create`, `reflux
+// vkteams create`, `reflux jitsi create`). vkteams and jitsi are listed for
+// the room commands and links, but their carriers may be absent from a
+// build: checkDoc refuses such a room for a client until the carrier is in
+// the build (vkteamsCarrierReady, jitsiCarrierReady).
+var transports = map[string]bool{"mailru": true, "yandex": true, "boards": true, "telemost": true, "vkteams": true, "jitsi": true}
 
 var nameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
 

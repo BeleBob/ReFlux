@@ -109,6 +109,9 @@ func docChangeMessage(ch docChange) (string, []any) {
 	if ch.VKTeams {
 		return vkteamsChangeMessage(ch)
 	}
+	if ch.Jitsi {
+		return jitsiChangeMessage(ch)
+	}
 	if ch.Backup {
 		if ch.Err != nil {
 			return "docs.backup.failed", []any{e(ch.Client), e(ch.Err.Error())}

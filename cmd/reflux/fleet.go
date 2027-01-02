@@ -387,7 +387,7 @@ var knownCommands = map[string]bool{
 	"pause": true, "resume": true, "expire": true, "apply": true, "update": true,
 	"status": true, "restart": true, "logs": true, "client-logs": true, "debug": true,
 	"setup": true, "requests": true, "invite": true, "docs": true, "mailru": true,
-	"pool": true, "cups": true, "telemost": true, "vkteams": true, "board": true,
+	"pool": true, "cups": true, "telemost": true, "vkteams": true, "jitsi": true, "board": true,
 	"heal": true, "doctor": true, "speedtest": true, "gateway": true, "bot": true,
 	"web": true, "backup": true, "restore": true, "version": true, "hosts": true,
 }
