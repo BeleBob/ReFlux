@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/p1neappleXpress/OpenFlux/internal/olcrtc/names"
 	"github.com/p1neappleXpress/OpenFlux/netbind"
 	"github.com/p1neappleXpress/OpenFlux/outbound"
 )
@@ -201,7 +202,7 @@ type Join struct {
 // (vchat.startConversation with createJoinLink), and other guests can then
 // join that link.
 func (a *API) CreateRoom(ctx context.Context) (string, error) {
-	guest, err := a.guestAuth(ctx, GuestName(), randomToken(8))
+	guest, err := a.guestAuth(ctx, names.GuestName(), randomToken(8))
 	if err != nil {
 		return "", err
 	}
@@ -251,7 +252,7 @@ func (a *API) Join(ctx context.Context, rawRoom, name string) (Join, error) {
 		return Join{}, err
 	}
 	if name == "" {
-		name = GuestName()
+		name = names.GuestName()
 	}
 	guest, err := a.guestAuth(ctx, name, hash)
 	if err != nil {

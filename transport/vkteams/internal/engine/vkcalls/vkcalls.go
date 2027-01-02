@@ -14,8 +14,8 @@ import (
 
 	"github.com/pion/webrtc/v4"
 
-	"github.com/p1neappleXpress/OpenFlux/transport/vkteams/internal/engine"
-	"github.com/p1neappleXpress/OpenFlux/transport/vkteams/internal/logger"
+	"github.com/p1neappleXpress/OpenFlux/internal/olcrtc/engine"
+	"github.com/p1neappleXpress/OpenFlux/internal/olcrtc/logger"
 )
 
 // Session errors.

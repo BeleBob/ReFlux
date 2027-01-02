@@ -6,7 +6,7 @@ import (
 	"github.com/pion/interceptor/pkg/nack"
 	"github.com/pion/webrtc/v4"
 
-	"github.com/p1neappleXpress/OpenFlux/transport/vkteams/internal/hostprofile"
+	"github.com/p1neappleXpress/OpenFlux/internal/olcrtc/hostprofile"
 )
 
 const (

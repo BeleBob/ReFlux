@@ -30,8 +30,8 @@ are listed below.
   stage, room creation added (`vchat.startConversation` with
   `createJoinLink`).
 
-- `internal/engine/vkcalls/*`, `internal/engine/{engine,pion,iceservers,reconnect,video,shared,interceptors,relaylog}.go`
-  → `transport/vkteams/internal/engine/...`: the VK Calls signalling client
+- `internal/engine/vkcalls/*`
+  → `transport/vkteams/internal/engine/vkcalls/...`: the VK Calls signalling client
   (ws2 commands, SDP/ICE exchange, producer negotiation and renegotiation,
   participant/registry places, allocation and layout commands, stall watch,
   signalling-only guest recruit to flip a fresh room to SERVER topology),
@@ -40,10 +40,16 @@ are listed below.
   Changes: DTLS ClientHello mimicry (`dtls.go`), `net.ice_local_ip` and
   `net.ice_udp_ports` (`icelocal.go`, `iceports.go`) are not ported; the
   engine takes the netbind network name instead of olcRTC's resolver (see
-  `internal/protect` below); `engine.NewPionSettings` installs the protected
-  net and the candidate settings directly; `vp8channel.New` takes an
-  already-opened engine session (ReFlux opens it from the guest join) and the
-  carrier forgets the offline pieces with a write deadline on the hangup.
+  `internal/olcrtc/protect` below); `engine.NewPionSettings` installs the
+  protected net and the candidate settings directly; `vp8channel.New` takes
+  an already-opened engine session (ReFlux opens it from the guest join) and
+  the carrier forgets the offline pieces with a write deadline on the hangup.
+
+- `internal/engine/{engine,pion,iceservers,reconnect,video,shared,interceptors,relaylog}.go`
+  → `internal/olcrtc/engine/...`: the engine base shared by the carriers
+  ported from olcRTC (the same files serve the vkteams engine and any later
+  carrier). Moved unchanged from `transport/vkteams/internal/engine` in the
+  refactor that made the base reusable.
 - `internal/transport/vp8channel/*`, `internal/transport/common/{session,lifecycle,track,red,binding,common,ratelimit}.go`,
   `internal/transport/{transport,traffic,peer_lifecycle}.go`
   → `transport/vkteams/internal/transport/...`: the VP8/KCP media channel
@@ -61,7 +67,7 @@ are listed below.
   corruption cases, plus ReFlux tests for the symmetric latch and the
   in-memory two-peer path.
 - `internal/protect` is **not** copied: the ported code's socket calls go to
-  ReFlux's own `transport/vkteams/internal/protect` and `internal/logger`
+  ReFlux's own `internal/olcrtc/protect` and `internal/olcrtc/logger`
   (written here), which wrap `netbind` (process and per-network socket
   binding, tunnel interface filter), `outbound` (proxy and extra roots) and
   `utils` logging. `internal/hostprofile`, `internal/runtime` and
@@ -76,4 +82,4 @@ ReFlux keeps its own transport interface, session, batching, encryption
 and server layers, tunnel/handshake/control streams, host profiles, DTLS
 mimicry and configuration/failover code are not used. Neither is olcRTC's
 guest name dictionary: `names.go` draws from ReFlux's own list of ordinary
-Russian first names.
+Russian first names (`internal/olcrtc/names`).

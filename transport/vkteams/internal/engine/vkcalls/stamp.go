@@ -7,7 +7,7 @@ import (
 	"github.com/pion/rtp"
 	"github.com/pion/sdp/v3"
 
-	"github.com/p1neappleXpress/OpenFlux/transport/vkteams/internal/logger"
+	"github.com/p1neappleXpress/OpenFlux/internal/olcrtc/logger"
 )
 
 // sdesStamper writes the SDES mid and rid header extensions on every

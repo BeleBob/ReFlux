@@ -15,8 +15,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/p1neappleXpress/OpenFlux/transport/vkteams/internal/logger"
-	"github.com/p1neappleXpress/OpenFlux/transport/vkteams/internal/protect"
+	"github.com/p1neappleXpress/OpenFlux/internal/olcrtc/logger"
+	"github.com/p1neappleXpress/OpenFlux/internal/olcrtc/protect"
 )
 
 // Signaling errors, all static for wrapping discipline.

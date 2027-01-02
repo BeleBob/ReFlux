@@ -3,7 +3,7 @@ package vp8channel
 import (
 	"time"
 
-	"github.com/p1neappleXpress/OpenFlux/transport/vkteams/internal/logger"
+	"github.com/p1neappleXpress/OpenFlux/internal/olcrtc/logger"
 )
 
 // handleIncomingFrame parses the epoch header and delivers the KCP payload to
