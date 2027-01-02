@@ -382,7 +382,10 @@ func TestDeadDocumentsAreRecheckedEvery12Hours(t *testing.T) {
 }
 
 // Automatic backups never exceed the document limit: an active client
-// already at maxDocs gets nothing, even with a pool to spare.
+// already at maxDocs gets nothing, even with a pool to spare. The maxDocs
+// guard in ensureBackups is not isolated here: for an ordinary client the
+// wantedDocs bound (3 non-cups documents) is hit long before maxDocs; this
+// case pins a client exactly at the limit and checks nothing is added.
 func TestEnsureBackupsRespectsMaxDocs(t *testing.T) {
 	s := Store{Root: t.TempDir()}
 	writeFile(t, s.poolPath(), "mailru "+docB+"\nmailru "+docC+"\n")

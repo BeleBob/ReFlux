@@ -34,8 +34,9 @@ import (
 // "url" per line); the bot and the panel take backups from it.
 
 // maxDocs leaves room for a full client: three mail.ru documents, Telemost,
-// cups.online rooms, VK Teams and Jitsi. Backups on top of the main one are
-// bounded by wantedDocs (3) and never pass maxDocs.
+// cups.online rooms, VK Teams and Jitsi. wantedDocs bounds the non-cups
+// documents at 3 in total (the main one and two backups), and automatic
+// backups never pass maxDocs.
 const maxDocs = 7
 
 // Doc is one document of a channel.
