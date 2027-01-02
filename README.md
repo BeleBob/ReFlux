@@ -146,10 +146,21 @@ client applies it to the gVisor stack, the apps' local SOCKS5/HTTP proxy
 mode gets it in the core (`StartProxy`/`StartSessionProxy`, also gVisor), and
 the ReFlux Android VPN app takes `min(its MTU setting, rule)` (separate app
 PR). The rule is
-`transport.TunMTU`; `TELEMOST_TUN_MTU=<N>` overrides the value and
-`TELEMOST_TUN_MTU=0` turns the rule off. Desktop TUN clients are not
-changed: Telemost does not run under `--inbound=tun`. `TELEMOST_FRAG_BYTES`
-(1312) and `--max-packet-size` (1280..65000) stay as they are.
+`transport.TunMTU`; `TELEMOST_TUN_MTU=<N>` overrides the value when it is a
+valid MTU (576..65000; anything else, zero included, is ignored and the rule
+stays 1150). Desktop TUN clients are not changed: Telemost does not run
+under `--inbound=tun`. `TELEMOST_FRAG_BYTES` (1312) and `--max-packet-size`
+(1280..65000) stay as they are.
+
+TUN mode (the iOS and Android VPNs) is not affected beyond the interface
+MTU itself: the device's kernel fragments or refuses large UDP datagrams by
+that MTU. In socks5/proxy mode large UDP datagrams were tested
+(`TestSocks5UDPAssociateAtTelemostMTU`): 1400- and 2000-byte datagrams cross
+`UDP ASSOCIATE` because gVisor fragments them into pieces of at most 1150
+bytes and the exit reassembles. Replies from the internet above 1179 bytes
+are still sent by the l4 exit as one packet (up to its own 1500 MTU: the
+exit keeps its MTU, the client's travels only in the TCP MSS) and so take
+two Telemost pieces as before.
 
 ## Highlights
 
