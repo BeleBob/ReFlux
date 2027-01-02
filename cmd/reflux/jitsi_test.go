@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -460,6 +461,23 @@ func TestJitsiAutoRenewDeadRoom(t *testing.T) {
 		if rs := state.Clients["solo"]; !strings.Contains(rs.RenewErr, "single document") {
 			t.Errorf("RenewErr = %q, want the single-document note", rs.RenewErr)
 		}
+		// The note is settled: rounds that change nothing must not rewrite
+		// state.json every 15 minutes.
+		before, err := os.Stat(s.jitsiStatePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+		if _, err := s.renewJitsi(now.Add(jitsiRetryAfter + 15*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		after, err := os.Stat(s.jitsiStatePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !after.ModTime().Equal(before.ModTime()) {
+			t.Errorf("state.json rewritten with nothing changed: %v -> %v", before.ModTime(), after.ModTime())
+		}
 	})
 
 	t.Run("all instances down is recorded", func(t *testing.T) {
@@ -505,6 +523,124 @@ func TestJitsiAutoRenewDeadRoom(t *testing.T) {
 			t.Errorf("probes after 30 min = %d, want 1", probes)
 		}
 	})
+}
+
+func TestJitsiCreateStaysWithinProbeBudget(t *testing.T) {
+	withJitsiReady(t)
+	home := t.TempDir()
+	t.Setenv("REFLUX_HOME", home)
+	s := Store{Root: home}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	oldTotal, oldOne := jitsiProbeTotal, jitsiCreateProbeTimeout
+	jitsiProbeTotal, jitsiCreateProbeTimeout = 150*time.Millisecond, 60*time.Millisecond
+	t.Cleanup(func() { jitsiProbeTotal, jitsiCreateProbeTimeout = oldTotal, oldOne })
+	var mu sync.Mutex
+	calls := 0
+	withJitsi(t, func(ctx context.Context, _ string) error {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return &jitsi.ProbeError{Reason: jitsi.ProbeBridge, Err: ctx.Err()}
+		case <-time.After(2 * time.Second):
+			return nil
+		}
+	}, 0xab)
+	start := time.Now()
+	err := run([]string{"jitsi", "create", "phone"}, nil, nil)
+	took := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "no Jitsi instance answered the deep probe") {
+		t.Fatalf("create = %v, want the budget failure", err)
+	}
+	if !strings.Contains(err.Error(), "probe budget") {
+		t.Errorf("error does not name the spent budget: %v", err)
+	}
+	if took > 2*time.Second {
+		t.Errorf("create took %v, want the 150ms budget to bound it", took)
+	}
+	mu.Lock()
+	n := calls
+	mu.Unlock()
+	if n >= len(jitsiDefaultInstances) {
+		t.Errorf("probed %d hosts, want the budget to stop before all %d", n, len(jitsiDefaultInstances))
+	}
+	if n == 0 {
+		t.Error("no host was probed")
+	}
+	state, _ := s.loadJitsiState()
+	for _, inst := range state.Instances {
+		if inst.Alive {
+			t.Errorf("instance %s marked alive although every probe failed", inst.Host)
+		}
+	}
+}
+
+func TestJitsiRenewProbesDueRoomsInParallel(t *testing.T) {
+	withJitsiReady(t)
+	s := Store{Root: t.TempDir()}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Add("tablet", "mailru", "https://cloud.mail.ru/public/BB/bb"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddDoc("phone", Doc{"jitsi", jitsiRoom1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddDoc("tablet", Doc{"jitsi", jitsiRoom3}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.Local)
+	if err := s.saveJitsiState(jitsiState{Clients: map[string]jitsiRoomState{
+		"phone":  {URL: jitsiRoom1, Created: now.Add(-time.Hour)},
+		"tablet": {URL: jitsiRoom3, Created: now.Add(-time.Hour)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	// The probe blocks until both rooms are being probed at once; a
+	// sequential round would never reach two and time out.
+	var mu sync.Mutex
+	active := 0
+	both := make(chan struct{})
+	release := make(chan struct{})
+	withJitsi(t, func(ctx context.Context, _ string) error {
+		mu.Lock()
+		active++
+		if active == 2 {
+			close(both)
+		}
+		mu.Unlock()
+		select {
+		case <-release:
+			return &jitsi.ProbeError{Reason: jitsi.ProbeBridge, Err: errors.New("no bridge")}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}, 0xab)
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.renewJitsi(now)
+		done <- err
+	}()
+	select {
+	case <-both:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("due rooms were not probed in parallel")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	state, _ := s.loadJitsiState()
+	for _, name := range []string{"phone", "tablet"} {
+		if rs := state.Clients[name]; rs.Alive || rs.Failures != 1 {
+			t.Errorf("%s state = %+v, want one failed probe", name, rs)
+		}
+	}
 }
 
 func TestJitsiColdTracking(t *testing.T) {
@@ -776,10 +912,13 @@ func TestJitsiStatusInstancesAndCheck(t *testing.T) {
 	if list[0] != "meet.custom.example" || len(list) != len(jitsiDefaultInstances)+1 {
 		t.Errorf("instance list = %v, want the file host first", list)
 	}
+	var mu sync.Mutex
 	var checked []string
 	withJitsi(t, func(_ context.Context, url string) error {
 		h := jitsiHostOf(url)
+		mu.Lock()
 		checked = append(checked, h)
+		mu.Unlock()
 		if h == "meet.custom.example" {
 			return &jitsi.ProbeError{Reason: jitsi.ProbeRefused, Err: errors.New("refused")}
 		}

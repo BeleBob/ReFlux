@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/p1neappleXpress/OpenFlux/transport/jitsi"
@@ -66,8 +67,23 @@ const (
 	// (or an instance) unusable: one failure can be a network blip, two
 	// with an hour between them are the service.
 	jitsiDeadAfter = 2
+)
+
+// The probe time bounds below are variables so tests can shorten them.
+var (
 	// jitsiProbeTimeout bounds one deep probe from the CLI.
 	jitsiProbeTimeout = jitsi.DefaultProbeTimeout
+	// jitsiProbeTotal bounds one probe round that runs under the store
+	// lock: createJitsiRoom tries its candidates within it, renewJitsi and
+	// `jitsi instances --check` probe their rooms or hosts concurrently
+	// within it, so a round (and the Store.Lock around it) takes seconds,
+	// never minutes.
+	jitsiProbeTotal = 35 * time.Second
+	// jitsiCreateProbeTimeout bounds one candidate instance in
+	// createJitsiRoom: a healthy host answers a deep probe in 5-8 s and a
+	// broken bridge in ~12 s, so 15 s leaves the rest of the round's budget
+	// to the next candidate.
+	jitsiCreateProbeTimeout = 15 * time.Second
 )
 
 // jitsiDefaultInstances are the public Jitsi Meet instances from olcRTC's
@@ -339,43 +355,113 @@ func jitsiProbeReason(err error) string {
 	return ""
 }
 
+// jitsiProbeResult is one deep probe's outcome. host and url name what was
+// probed; err carries the probe error (a *jitsi.ProbeError when the probe said
+// why), nil when alive.
+type jitsiProbeResult struct {
+	url    string
+	host   string
+	alive  bool
+	reason string
+	err    error
+}
+
+// jitsiProbeOneCtx deep-probes url under parent (bounded by jitsiProbeTimeout
+// too) without touching any state. A probe cut short because parent ended
+// reads as unreachable: the retry logic treats it as a network failure, not
+// a refusal of the instance.
+func jitsiProbeOneCtx(parent context.Context, url string) jitsiProbeResult {
+	host := jitsiHostOf(url)
+	pctx, cancel := context.WithTimeout(parent, jitsiProbeTimeout)
+	perr := jitsiProbe(pctx, url)
+	cancel()
+	r := jitsiProbeResult{url: url, host: host}
+	switch {
+	case perr == nil:
+		r.alive = true
+	case parent.Err() != nil:
+		r.reason = jitsi.ProbeUnreachable
+		r.err = &jitsi.ProbeError{Reason: jitsi.ProbeUnreachable, Err: parent.Err()}
+	default:
+		r.reason = jitsiProbeReason(perr)
+		r.err = perr
+	}
+	return r
+}
+
+// jitsiProbeOne deep-probes url within timeout.
+func jitsiProbeOne(url string, timeout time.Duration) jitsiProbeResult {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return jitsiProbeOneCtx(ctx, url)
+}
+
+// probeJitsiAll deep-probes urls concurrently within total (every probe is
+// also bounded by jitsiProbeTimeout and the time left in the round) and
+// returns the results aligned with urls.
+func probeJitsiAll(urls []string, total time.Duration) []jitsiProbeResult {
+	res := make([]jitsiProbeResult, len(urls))
+	if len(urls) == 0 {
+		return res
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), total)
+	defer cancel()
+	var wg sync.WaitGroup
+	for i, u := range urls {
+		wg.Add(1)
+		go func(i int, u string) {
+			defer wg.Done()
+			res[i] = jitsiProbeOneCtx(ctx, u)
+		}(i, u)
+	}
+	wg.Wait()
+	return res
+}
+
+// applyInstanceProbe records one deep-probe result for its instance.
+func (st *jitsiState) applyInstanceProbe(r jitsiProbeResult, now time.Time) {
+	inst := st.Instances[r.host]
+	inst.Host = r.host
+	inst.Checked = now
+	inst.RetryAt = time.Time{}
+	if r.alive {
+		inst.Alive, inst.Reason = true, ""
+	} else {
+		inst.Alive, inst.Reason = false, r.reason
+		inst.RetryAt = now.Add(jitsiRetryAfter)
+	}
+	st.Instances[r.host] = inst
+}
+
+// applyRoomProbe records one deep-probe result in a room's state.
+func applyRoomProbe(rs *jitsiRoomState, r jitsiProbeResult, now time.Time) {
+	rs.Checked = now
+	rs.RetryAt = time.Time{}
+	rs.RenewErr = ""
+	if r.alive {
+		rs.Alive, rs.Reason, rs.Failures = true, "", 0
+		return
+	}
+	rs.Alive = false
+	rs.Reason = r.reason
+	rs.Failures++
+	rs.RetryAt = now.Add(jitsiRetryAfter)
+}
+
 // probeJitsiURL deep-probes url and records the answer for its instance.
 // A failed probe sets RetryAt an hour ahead in the instance state.
 func (s Store) probeJitsiURL(url string, now time.Time, st *jitsiState) error {
-	host := jitsiHostOf(url)
-	pctx, cancel := context.WithTimeout(context.Background(), jitsiProbeTimeout)
-	perr := jitsiProbe(pctx, url)
-	cancel()
-	inst := st.Instances[host]
-	inst.Host = host
-	inst.Checked = now
-	inst.RetryAt = time.Time{}
-	if perr == nil {
-		inst.Alive, inst.Reason = true, ""
-		st.Instances[host] = inst
-		return nil
-	}
-	inst.Alive, inst.Reason = false, jitsiProbeReason(perr)
-	inst.RetryAt = now.Add(jitsiRetryAfter)
-	st.Instances[host] = inst
-	return perr
+	r := jitsiProbeOne(url, jitsiProbeTimeout)
+	st.applyInstanceProbe(r, now)
+	return r.err
 }
 
 // probeJitsiRoom deep-probes a client's room and records the answer in rs.
 func (s Store) probeJitsiRoom(rs *jitsiRoomState, url string, now time.Time, st *jitsiState) error {
-	perr := s.probeJitsiURL(url, now, st)
-	rs.Checked = now
-	rs.RetryAt = time.Time{}
-	rs.RenewErr = ""
-	if perr == nil {
-		rs.Alive, rs.Reason, rs.Failures = true, "", 0
-		return nil
-	}
-	rs.Alive = false
-	rs.Reason = jitsiProbeReason(perr)
-	rs.Failures++
-	rs.RetryAt = now.Add(jitsiRetryAfter)
-	return perr
+	r := jitsiProbeOne(url, jitsiProbeTimeout)
+	st.applyInstanceProbe(r, now)
+	applyRoomProbe(rs, r, now)
+	return r.err
 }
 
 // createJitsiRoom makes a room on the first instance that answers the deep
@@ -383,6 +469,13 @@ func (s Store) probeJitsiRoom(rs *jitsiRoomState, url string, now time.Time, st 
 // URL). Instances whose last failure waits for its retry (RetryAt) are tried
 // last; avoidHost is the instance the room is leaving, skipped while another
 // host is known.
+//
+// The whole attempt stays within jitsiProbeTotal and every candidate within
+// jitsiCreateProbeTimeout: the caller holds the store lock, and a round of
+// candidates must not take minutes. An instance already probed in this round
+// (Checked equal to now) is not probed again: an alive one is used at once
+// (a renew round replacing several rooms shares one probe round), a dead one
+// counts with its reason.
 func (s Store) createJitsiRoom(now time.Time, st *jitsiState, avoidHost string) (string, error) {
 	hosts, err := s.jitsiInstanceList()
 	if err != nil {
@@ -400,23 +493,37 @@ func (s Store) createJitsiRoom(now time.Time, st *jitsiState, avoidHost string) 
 			rest = append(rest, h)
 		}
 	}
+	order := append(first, rest...)
+	if len(order) == 0 {
+		return "", errors.New("no Jitsi instance to try (the only instance is the one being left)")
+	}
+	budget := time.Now().Add(jitsiProbeTotal)
 	var reasons []string
-	try := func(list []string) (string, bool) {
-		for _, host := range list {
-			url := "https://" + host + "/" + randomJitsiRoom()
-			if perr := s.probeJitsiURL(url, now, st); perr != nil {
-				reasons = append(reasons, host+": "+jitsiProbeReason(perr))
-				continue
+	for _, host := range order {
+		inst := st.Instances[host]
+		if inst.Checked.Equal(now) {
+			if inst.Alive {
+				return "https://" + host + "/" + randomJitsiRoom(), nil
 			}
-			return url, true
+			reason := inst.Reason
+			if reason == "" {
+				reason = "not usable"
+			}
+			reasons = append(reasons, host+": "+reason)
+			continue
 		}
-		return "", false
-	}
-	if url, ok := try(first); ok {
-		return url, nil
-	}
-	if url, ok := try(rest); ok {
-		return url, nil
+		left := time.Until(budget)
+		if left <= 0 {
+			reasons = append(reasons, "probe budget of "+jitsiProbeTotal.String()+" is spent")
+			break
+		}
+		url := "https://" + host + "/" + randomJitsiRoom()
+		r := jitsiProbeOne(url, min(jitsiCreateProbeTimeout, left))
+		st.applyInstanceProbe(r, now)
+		if r.alive {
+			return url, nil
+		}
+		reasons = append(reasons, host+": "+r.reason)
 	}
 	return "", fmt.Errorf("no Jitsi instance answered the deep probe (%s)", strings.Join(reasons, "; "))
 }
@@ -474,6 +581,14 @@ func (s Store) renewJitsi(now time.Time) ([]docChange, error) {
 	}
 	changed := false
 	var out []docChange
+	type roomWork struct {
+		c     Client
+		di    int
+		doc   Doc
+		rs    jitsiRoomState
+		probe bool
+	}
+	var work []roomWork
 	for _, c := range clients {
 		if !c.Active(now) {
 			continue
@@ -521,22 +636,53 @@ func (s Store) renewJitsi(now time.Time) ([]docChange, error) {
 				}
 			}
 		} else if rs.probeDue(now) {
-			_ = s.probeJitsiRoom(&rs, doc.URL, now, &st)
-			changed = true
+			// Due rooms are deep-probed after this pass, all at once and
+			// within jitsiProbeTotal: the caller holds the store lock, so a
+			// round of rooms must not take N times a probe timeout.
+			work = append(work, roomWork{c: c, di: di, doc: doc, rs: rs, probe: true})
+			continue
 		}
+		work = append(work, roomWork{c: c, di: di, doc: doc, rs: rs})
+	}
+	var dueURLs []string
+	var dueIdx []int
+	for i := range work {
+		if work[i].probe {
+			dueURLs = append(dueURLs, work[i].doc.URL)
+			dueIdx = append(dueIdx, i)
+		}
+	}
+	if len(dueURLs) > 0 {
+		changed = true
+		for k, r := range probeJitsiAll(dueURLs, jitsiProbeTotal) {
+			w := &work[dueIdx[k]]
+			st.applyInstanceProbe(r, now)
+			applyRoomProbe(&w.rs, r, now)
+			w.probe = false
+		}
+	}
+	for i := range work {
+		w := &work[i]
+		c, di, doc, rs := w.c, w.di, w.doc, w.rs
 		dead := !rs.Alive && rs.Failures >= jitsiDeadAfter
 		if dead && !rs.Checked.IsZero() && (rs.RenewErr == "" || rs.probeDue(now)) {
 			if len(c.Docs()) < 2 {
-				rs.RenewErr = "single document: add another first"
+				const msg = "single document: add another first"
+				if rs.RenewErr != msg {
+					rs.RenewErr = msg
+					changed = true
+				}
 				st.Clients[c.Name] = rs
-				changed = true
 				continue
 			}
 			url, cerr := s.createJitsiRoom(now, &st, jitsiHostOf(doc.URL))
 			if cerr != nil {
-				rs.RenewErr = "create: " + cerr.Error()
+				msg := "create: " + cerr.Error()
+				if rs.RenewErr != msg {
+					rs.RenewErr = msg
+					changed = true
+				}
 				st.Clients[c.Name] = rs
-				changed = true
 				continue
 			}
 			old := doc
@@ -728,18 +874,25 @@ func cmdJitsiInstances(s Store, args []string, stdout io.Writer) error {
 		return err
 	}
 	now := time.Now()
-	changed := false
-	for _, h := range hosts {
-		if *check {
-			url := "https://" + h + "/" + randomJitsiRoom()
-			if perr := s.probeJitsiURL(url, now, &st); perr != nil {
-				fmt.Fprintf(stdout, "%-28s not usable: %s\n", h, jitsiProbeReason(perr))
-			} else {
-				fmt.Fprintf(stdout, "%-28s alive\n", h)
-			}
-			changed = true
-			continue
+	if *check {
+		// All hosts are deep-probed concurrently, within jitsiProbeTotal:
+		// the command holds the store lock, and a list of slow hosts must
+		// not take minutes.
+		urls := make([]string, len(hosts))
+		for i, h := range hosts {
+			urls[i] = "https://" + h + "/" + randomJitsiRoom()
 		}
+		for i, r := range probeJitsiAll(urls, jitsiProbeTotal) {
+			st.applyInstanceProbe(r, now)
+			if r.alive {
+				fmt.Fprintf(stdout, "%-28s alive\n", hosts[i])
+			} else {
+				fmt.Fprintf(stdout, "%-28s not usable: %s\n", hosts[i], r.reason)
+			}
+		}
+		return s.saveJitsiState(st)
+	}
+	for _, h := range hosts {
 		inst := st.Instances[h]
 		switch {
 		case inst.Checked.IsZero():
@@ -749,9 +902,6 @@ func cmdJitsiInstances(s Store, args []string, stdout io.Writer) error {
 		default:
 			fmt.Fprintf(stdout, "%-28s not usable: %s (checked %s)\n", h, inst.Reason, inst.Checked.Local().Format("02.01 15:04"))
 		}
-	}
-	if changed {
-		return s.saveJitsiState(st)
 	}
 	return nil
 }
