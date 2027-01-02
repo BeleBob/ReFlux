@@ -89,8 +89,20 @@ func (e *TunnelLinkEndpoint) Wait()                                   {}
 func (e *TunnelLinkEndpoint) ARPHardwareType() header.ARPHardwareType { return header.ARPHardwareNone }
 func (e *TunnelLinkEndpoint) AddHeader(*stack.PacketBuffer)           {}
 func (e *TunnelLinkEndpoint) Close()                                  {}
+
+// minTunnelMTU is the smallest IPv4 MTU the link accepts (RFC 791: every host
+// must be able to reassemble a 576-byte datagram). The peer-negotiated
+// MaxPacketSize keeps its own 1280 floor (session validParameters); the
+// explicit SetMTU also takes smaller values, because a client's tunnel MTU
+// may be smaller than that: the Telemost top-carrier rule asks for 1150
+// (transport.TelemostTunMTU) so one IPv4 packet fits one Telemost piece.
+const minTunnelMTU = 576
+
+// SetMTU sets the stack's MTU outright, winning over the peer-negotiated
+// packet limit (TunnelLinkEndpoint.MTU checks it first). Values under
+// minTunnelMTU are ignored.
 func (e *TunnelLinkEndpoint) SetMTU(m uint32) {
-	if m >= 1280 && m <= 65000 {
+	if m >= minTunnelMTU && m <= 65000 {
 		e.mtu.Store(m)
 	}
 }

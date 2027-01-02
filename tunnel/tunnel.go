@@ -73,6 +73,27 @@ type TCPTunnel struct {
 // Err reports why the tunnel could not be set up, or nil.
 func (t *TCPTunnel) Err() error { return t.err }
 
+// SetMTU sets the stack's IPv4 MTU outright (TunnelLinkEndpoint.SetMTU),
+// winning over the peer-negotiated packet limit. A client whose top carrier
+// is Telemost uses it for the single-piece rule (transport.TunMTU): a full
+// IPv4 packet then fits one Telemost piece, and the gVisor TCP stack both
+// advertises the matching MSS and keeps its own segments within it. Values
+// below the IPv4 minimum are ignored.
+func (t *TCPTunnel) SetMTU(m uint32) {
+	if t.tunnelEP != nil {
+		t.tunnelEP.SetMTU(m)
+	}
+}
+
+// MTU reports the stack's IPv4 MTU: the explicit SetMTU value, the
+// negotiated packet limit, or 1500.
+func (t *TCPTunnel) MTU() uint32 {
+	if t.tunnelEP == nil {
+		return 0
+	}
+	return t.tunnelEP.MTU()
+}
+
 var (
 	TCPBufMin     = 4 * 1024 * 1024
 	TCPBufDefault = 16 * 1024 * 1024
