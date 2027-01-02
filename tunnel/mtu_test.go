@@ -1,6 +1,8 @@
 package tunnel
 
 import (
+	"bytes"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -8,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/p1neappleXpress/OpenFlux/socks5"
 	"github.com/p1neappleXpress/OpenFlux/transport"
 )
 
@@ -183,5 +186,164 @@ func TestClientTunnelMTULimitsPacketsBothWays(t *testing.T) {
 				t.Errorf("exit sent a %d-byte IPv4 packet, want <= %d (client SYN MSS)", emax, tc.wantMax)
 			}
 		})
+	}
+}
+
+// A UDP datagram larger than the tunnel MTU is fragmented by the client's
+// gVisor stack and reassembled by the l4 exit (and back), so a big UDP
+// ASSOCIATE datagram still crosses a SOCKS5/proxy client at the Telemost
+// MTU. This pins what the docs say about large UDP datagrams in
+// socks5/proxy mode; a TUN client never reaches this stack (the device's
+// kernel fragments or refuses its own datagrams by the TUN MTU).
+func TestClientTunnelMTUUDPDatagrams(t *testing.T) {
+	localIP := testLANIPv4(t)
+	echo, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := echo.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = echo.WriteToUDP(buf[:n], addr)
+		}
+	}()
+
+	a, b := newMTUPipePair()
+	exit := NewTCPTunnelMode(b, true, ExitModeL4)
+	defer exit.Close()
+	client := NewTCPTunnelMode(a, false, ExitModeL4)
+	defer client.Close()
+	client.SetMTU(1150)
+
+	dest := net.JoinHostPort(localIP.String(), fmt.Sprintf("%d", echo.LocalAddr().(*net.UDPAddr).Port))
+	conn, err := client.DialUDP(dest)
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	for _, size := range []int{12, 1000, 1400, 2000} {
+		want := bytes.Repeat([]byte{0x5a}, size)
+		if _, err := conn.Write(want); err != nil {
+			t.Fatalf("write %d-byte datagram at MTU 1150: %v", size, err)
+		}
+		got := make([]byte, 4096)
+		n, err := conn.Read(got)
+		if err != nil {
+			t.Fatalf("read %d-byte datagram: %v", size, err)
+		}
+		if n != size || !bytes.Equal(got[:n], want) {
+			t.Fatalf("datagram %d came back as %d bytes", size, n)
+		}
+	}
+	t.Logf("largest IPv4 packet: client -> exit %d bytes, exit -> client %d bytes", a.maxSent.Load(), b.maxSent.Load())
+	if n := a.maxSent.Load(); n > 1150 {
+		t.Errorf("client sent a %d-byte IPv4 packet, want <= 1150 (Telemost MTU rule)", n)
+	}
+}
+
+// parseSocks5UDP strips the SOCKS5 UDP request/response header (IPv4 target)
+// and returns the payload.
+func parseSocks5UDP(b []byte) ([]byte, error) {
+	if len(b) < 10 || b[0] != 0 || b[1] != 0 || b[2] != 0 || b[3] != 1 {
+		return nil, fmt.Errorf("bad SOCKS5 UDP header: %x", b)
+	}
+	return b[10:], nil
+}
+
+// The SOCKS5/proxy client's UDP ASSOCIATE path at the Telemost MTU: a
+// 1400-byte datagram (larger than the 1150 MTU) still crosses. The client's
+// gVisor stack fragments IPv4 on send and the exit reassembles, so the
+// write does not fail; the exit's stack keeps its own 1500 MTU and does not
+// learn the client's, so a large reply arrives as one IPv4 packet up to
+// 1500 bytes (and is cut into two Telemost pieces when it is over 1179).
+func TestSocks5UDPAssociateAtTelemostMTU(t *testing.T) {
+	localIP := testLANIPv4(t)
+	echo, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := echo.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = echo.WriteToUDP(buf[:n], addr)
+		}
+	}()
+
+	a, b := newMTUPipePair()
+	exit := NewTCPTunnelMode(b, true, ExitModeL4)
+	defer exit.Close()
+	client := NewTCPTunnelMode(a, false, ExitModeL4)
+	defer client.Close()
+	client.SetMTU(1150)
+
+	server := socks5.NewSOCKS5Server("127.0.0.1:0", client)
+	if err := server.Bind(); err != nil {
+		t.Fatalf("bind SOCKS: %v", err)
+	}
+	go func() { _ = server.Start() }()
+	defer server.Close()
+
+	control, err := net.Dial("tcp", server.Addr().String())
+	if err != nil {
+		t.Fatalf("dial SOCKS: %v", err)
+	}
+	defer control.Close()
+	_ = control.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := control.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatalf("greeting: %v", err)
+	}
+	method := make([]byte, 2)
+	if _, err := io.ReadFull(control, method); err != nil || !bytes.Equal(method, []byte{5, 0}) {
+		t.Fatalf("method reply=%x err=%v", method, err)
+	}
+	if _, err := control.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatalf("UDP associate: %v", err)
+	}
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(control, reply); err != nil || reply[1] != 0 {
+		t.Fatalf("associate reply=%x err=%v", reply, err)
+	}
+	relay := &net.UDPAddr{IP: net.IP(reply[4:8]), Port: int(reply[8])<<8 | int(reply[9])}
+	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("listen client: %v", err)
+	}
+	defer sock.Close()
+	_ = sock.SetDeadline(time.Now().Add(15 * time.Second))
+
+	echoAddr := echo.LocalAddr().(*net.UDPAddr)
+	header := []byte{0, 0, 0, 1, 0, 0, 0, 0, 0, 0}
+	copy(header[4:8], localIP.To4())
+	header[8], header[9] = byte(echoAddr.Port>>8), byte(echoAddr.Port)
+	for _, size := range []int{12, 1000, 1400, 2000} {
+		want := bytes.Repeat([]byte{0x5b}, size)
+		req := append(append([]byte(nil), header...), want...)
+		if _, err := sock.WriteToUDP(req, relay); err != nil {
+			t.Fatalf("write relay %d: %v", size, err)
+		}
+		resp := make([]byte, 4096)
+		n, _, err := sock.ReadFromUDP(resp)
+		if err != nil {
+			t.Fatalf("UDP ASSOCIATE %d-byte datagram at MTU 1150: %v", size, err)
+		}
+		payload, err := parseSocks5UDP(resp[:n])
+		if err != nil || !bytes.Equal(payload, want) {
+			t.Fatalf("UDP ASSOCIATE %d-byte datagram came back as %d bytes (err %v)", size, len(payload), err)
+		}
+	}
+	t.Logf("largest IPv4 packet: client -> exit %d bytes, exit -> client %d bytes", a.maxSent.Load(), b.maxSent.Load())
+	if n := a.maxSent.Load(); n > 1150 {
+		t.Errorf("client sent a %d-byte IPv4 packet, want <= 1150 (Telemost MTU rule)", n)
 	}
 }
