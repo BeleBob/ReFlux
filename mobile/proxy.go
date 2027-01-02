@@ -57,19 +57,29 @@ func StartProxyWithParams(transportType, documentURL, encryptionSecret, codec, m
 	if err != nil {
 		return err.Error()
 	}
-	return startProxyWith(func() (transport.Transport, error) {
+	return startProxyWithMTU(func() (transport.Transport, error) {
 		return classicTransport(transportType, documentURL, encryptionSecret, codec, maxToken, maxUid, extra, false)
-	}, listenAddr, username, password, bypassDomains)
+	}, uint32(ClassicTunMTU(transportType)), listenAddr, username, password, bypassDomains)
 }
 
 // StartSessionProxy is StartProxy in Session mode, see StartSession.
 func StartSessionProxy(specsJSON, encryptionSecret, listenAddr, username, password, bypassDomains string) string {
-	return startProxyWith(func() (transport.Transport, error) {
+	return startProxyWithMTU(func() (transport.Transport, error) {
 		return buildSession(specsJSON, encryptionSecret, false)
-	}, listenAddr, username, password, bypassDomains)
+	}, uint32(TunMTU(specsJSON)), listenAddr, username, password, bypassDomains)
 }
 
+// startProxyWith is startProxyWithMTU without a tunnel MTU rule.
 func startProxyWith(build func() (transport.Transport, error), listenAddr, username, password, bypassDomains string) string {
+	return startProxyWithMTU(build, 0, listenAddr, username, password, bypassDomains)
+}
+
+// startProxyWithMTU is startProxyWith with the profile's tunnel MTU rule
+// (TunMTU / ClassicTunMTU): the local SOCKS5/HTTP proxy ends the device's
+// connections in a gVisor stack, like the CLI's --inbound=socks5 client, so
+// the Telemost single-piece rule lowers its MTU to 1150 as well; 0 keeps the
+// stack default (1500).
+func startProxyWithMTU(build func() (transport.Transport, error), mtu uint32, listenAddr, username, password, bypassDomains string) string {
 	proxy.mu.Lock()
 	if proxy.running {
 		proxy.mu.Unlock()
@@ -112,6 +122,9 @@ func startProxyWith(build func() (transport.Transport, error), listenAddr, usern
 	}
 
 	tun := tunnel.NewTCPTunnel(trans, false)
+	if mtu > 0 {
+		tun.SetMTU(mtu)
+	}
 	var dialer socks5.Dialer = tun
 	if r := newRouter(); r != nil {
 		dialer = &routerDialer{tunnel: tun, router: r}

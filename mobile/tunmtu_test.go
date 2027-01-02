@@ -1,6 +1,52 @@
 package mobile
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/p1neappleXpress/OpenFlux/transport"
+)
+
+// proxyFakeTransport lets the local SOCKS5 proxy start without a network
+// carrier: the proxy's gVisor stack is what the MTU test looks at.
+type proxyFakeTransport struct{}
+
+func (proxyFakeTransport) Start() error                    { return nil }
+func (proxyFakeTransport) Stop() error                     { return nil }
+func (proxyFakeTransport) Send([]byte) error               { return nil }
+func (proxyFakeTransport) Receive(func([]byte))            {}
+func (proxyFakeTransport) IsConnected() bool               { return true }
+func (proxyFakeTransport) Stats() transport.TransportStats { return transport.TransportStats{} }
+
+// The local SOCKS5/HTTP proxy ends the device's connections in a gVisor
+// stack like the CLI's SOCKS5 client, so it takes the Telemost rule's MTU:
+// 1150 with Telemost on top, the stack default (1500) otherwise.
+func TestProxyTunnelMTUFromRule(t *testing.T) {
+	t.Setenv("TELEMOST_TUN_MTU", "")
+	StopProxy()
+	t.Cleanup(StopProxy)
+	start := func(mtu int) uint32 {
+		t.Helper()
+		build := func() (transport.Transport, error) { return proxyFakeTransport{}, nil }
+		if msg := startProxyWithMTU(build, uint32(mtu), "127.0.0.1:0", "", "", ""); msg != "" {
+			t.Fatalf("proxy start: %s", msg)
+		}
+		proxy.mu.Lock()
+		tun := proxy.tun
+		proxy.mu.Unlock()
+		got := tun.MTU()
+		StopProxy()
+		return got
+	}
+	if got := start(ClassicTunMTU("telemost")); got != 1150 {
+		t.Fatalf("Telemost proxy gVisor MTU = %d, want 1150", got)
+	}
+	if got := start(ClassicTunMTU("mailru")); got != 1500 {
+		t.Fatalf("mail.ru proxy gVisor MTU = %d, want the default 1500", got)
+	}
+	if got := start(0); got != 1500 {
+		t.Fatalf("no rule: proxy gVisor MTU = %d, want 1500", got)
+	}
+}
 
 func TestMobileTunMTU(t *testing.T) {
 	t.Setenv("TELEMOST_TUN_MTU", "")
