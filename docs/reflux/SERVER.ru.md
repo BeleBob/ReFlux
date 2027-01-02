@@ -799,6 +799,8 @@ KDF-контекст канала). Носитель работает и с со
 - CLI с `--inbound=socks5` или `--http-proxy`: MTU gVisor-стека
   SOCKS5-клиента (выходная нода не меняется — её TCP и так отвечает в
   пределах MSS клиента);
+- локальный SOCKS5/HTTP-прокси приложений (proxy mode, тоже gVisor):
+  правило применяет ядро (`StartProxy`/`StartSessionProxy` в `mobile`);
 - Android (ReFlux-Android, отдельный PR): `min(MTU из настроек, правило)`;
 - десктопные TUN-клиенты — без изменений: Телемост под `--inbound=tun` не
   работает.

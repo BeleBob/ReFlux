@@ -142,8 +142,10 @@ is cut across two pieces (two RTP packets); the second one is short, and
 losing either loses the whole packet. When the highest-priority carrier is
 Telemost, clients therefore use a tunnel MTU of 1150: the iOS packet tunnel
 takes `min(1500, rule)` in its network settings, the CLI `--inbound=socks5`
-client applies it to the gVisor stack, and the ReFlux Android app takes
-`min(its MTU setting, rule)` (separate app PR). The rule is
+client applies it to the gVisor stack, the apps' local SOCKS5/HTTP proxy
+mode gets it in the core (`StartProxy`/`StartSessionProxy`, also gVisor), and
+the ReFlux Android VPN app takes `min(its MTU setting, rule)` (separate app
+PR). The rule is
 `transport.TunMTU`; `TELEMOST_TUN_MTU=<N>` overrides the value and
 `TELEMOST_TUN_MTU=0` turns the rule off. Desktop TUN clients are not
 changed: Telemost does not run under `--inbound=tun`. `TELEMOST_FRAG_BYTES`
