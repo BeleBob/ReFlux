@@ -129,7 +129,7 @@ func TestVKTeamsCreateAndDocs(t *testing.T) {
 		t.Fatalf("vkteams create: %v\n%s", err, out.String())
 	}
 	if !strings.Contains(out.String(), "vkteams room added as document 2 (priority 50, standby)") ||
-		!strings.Contains(out.String(), vkRoom) {
+		!strings.Contains(out.String(), vkRoom) || !strings.Contains(out.String(), "does not know the vkteams type") {
 		t.Errorf("unexpected create output:\n%s", out.String())
 	}
 	c, err := s.Get("phone")
@@ -343,7 +343,7 @@ func TestVKTeamsRenewPreservesContext(t *testing.T) {
 	if err := run([]string{"vkteams", "renew", "phone"}, nil, &out); err != nil {
 		t.Fatalf("vkteams renew: %v\n%s", err, out.String())
 	}
-	if !strings.Contains(out.String(), "new vkteams room as document 1 (priority 50)") {
+	if !strings.Contains(out.String(), "new vkteams room as document 1 (priority 50)") || !strings.Contains(out.String(), "does not know the vkteams type") {
 		t.Errorf("unexpected renew output:\n%s", out.String())
 	}
 	c, err := s.Get("phone")

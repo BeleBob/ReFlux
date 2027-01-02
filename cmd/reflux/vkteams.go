@@ -672,7 +672,8 @@ func cmdVKTeamsCreate(s Store, args []string, stdout io.Writer) error {
 	} else if err := s.SyncConf(c); err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "The app picks the change up over the channel by itself (ConfigOffer), or import the new link: reflux show %s\n", c.Name)
+	fmt.Fprintln(stdout, "Note: an app that does not know the vkteams type yet rejects the whole link and ConfigOffer — give a room only to a client whose app supports it (update the app first).")
+	fmt.Fprintf(stdout, "An app that supports the type picks the change up over the channel by itself (ConfigOffer), or import the new link: reflux show %s\n", c.Name)
 	return nil
 }
 
@@ -750,7 +751,8 @@ func cmdVKTeamsRenew(s Store, args []string, stdout io.Writer) error {
 	} else if err := s.SyncConf(c); err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "The app picks the change up over the channel by itself (ConfigOffer), or import the new link: reflux show %s\n", c.Name)
+	fmt.Fprintln(stdout, "Note: an app that does not know the vkteams type yet rejects the whole link and ConfigOffer — give a room only to a client whose app supports it (update the app first).")
+	fmt.Fprintf(stdout, "An app that supports the type picks the change up over the channel by itself (ConfigOffer), or import the new link: reflux show %s\n", c.Name)
 	return nil
 }
 
