@@ -16,7 +16,7 @@ import (
 // A carrier is the video codec the transport's frames ride as. VP8 is the
 // transport's own: every frame it builds starts with the VP8 keepalive
 // keyframe (wire.go) and goes to the track as it is. A relay that forwards no
-// VP8 (MTS Link's SFU answers H264 and VP9 only) is given the same frames in
+// VP8 (an SFU that answers H264 and VP9 only) is given the same frames in
 // the codec it does take: the engine names it (engine.VideoCodecSelector), the
 // frames are re-headed where they reach the track and un-headed where they
 // leave it, and nothing in between - KCP, lanes, batching, the epoch header -
@@ -133,8 +133,8 @@ func (c *carrier) answersKeyframeRequests() bool { return c != nil && c.keyframe
 func (c *carrier) sparesKeyframes() bool { return c != nil && c.sparing }
 
 // vp9Head is a real libvpx keyframe of a black 320x180 picture, what a browser
-// encodes for one (WebCodecs, vp09.00.10.08). MTS Link's SFU forwards a track
-// only from a keyframe it recognises, and what it recognises is a frame that
+// encodes for one (WebCodecs, vp09.00.10.08). A relay that forwards a track
+// only from a keyframe it recognises takes a frame that
 // opens with one and spans more than a packet; whatever follows the keyframe
 // inside the frame is forwarded untouched (measured 2026-10-11: a frame cut
 // short of a whole keyframe is not taken, one with our bytes behind it is, at

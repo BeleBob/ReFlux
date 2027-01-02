@@ -51,10 +51,8 @@ func NewShaper(cfg TrafficConfig, features Features) *Shaper {
 //
 // The pacing spaces out when sends start, and send runs outside it: an
 // engine may hold a send for as long as one destination takes to drain (a
-// SaluteJazz relay window, olcrtc#49), and that must not hold the sends to
-// every other destination behind it.
-//
-// ai-generated: the lock moved from the whole send into pace (olcrtc#49).
+// relay window), and that must not hold the sends to every other destination
+// behind it.
 func (s *Shaper) Send(send func([]byte) error, data []byte) error {
 	if s == nil {
 		return send(data)

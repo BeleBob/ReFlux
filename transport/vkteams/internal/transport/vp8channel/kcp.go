@@ -78,8 +78,8 @@ const (
 	// starves control liveness the way it did before that split (issue #95).
 	// One VP8 frame can carry many KCP segments and ACKs only trickle back at
 	// frame cadence, so a generous window is what keeps the policed path full
-	// and lets throughput reach the SFU's real ceiling (~10 Mbit on Telemost)
-	// instead of being clamped to a fraction of it.
+	// and lets throughput reach the SFU's real ceiling (~10 Mbit on the call's
+	// SFU) instead of being clamped to a fraction of it.
 	kcpSndWnd = 4096
 	kcpRcvWnd = 4096
 
@@ -92,8 +92,8 @@ const (
 	// takes but a paced writer turns into 4 s of buffer in front of every new
 	// stream - the gate's connect on top of six downloads went from under
 	// 4 s to 9.75 s, past its 5 s bound, with nothing else changed. 512
-	// segments is ~0.6 MB: a round trip of the ceiling even on WB Stream's
-	// 380 ms path, and well under a second of standing queue.
+	// segments is ~0.6 MB: a round trip of the ceiling even on a 380 ms
+	// path, and well under a second of standing queue.
 	kcpPacedSndWnd = 512
 
 	// The same windows on a host that is killed for using memory rather than

@@ -11,10 +11,10 @@ import (
 // writers ask first, so the sum of all of them stays under the rate the SFU
 // on the other end tolerates from a publisher.
 //
-// A relay is a policer, not a fair queue: WB Stream removes a participant
-// whose published video stays above its ceiling for about 40 s (olcrtc#26),
-// and the frame ticker alone does not bound the rate - it bounds how often a
-// sample goes out, and a sample carries up to a batch of KCP packets.
+// A relay can be a policer, not a fair queue: a service may remove a
+// participant whose published video stays above its ceiling for tens of
+// seconds, and the frame ticker alone does not bound the rate - it bounds how
+// often a sample goes out, and a sample carries up to a batch of KCP packets.
 //
 // ai-generated: the whole file.
 type PublishLimiter struct {

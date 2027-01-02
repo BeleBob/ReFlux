@@ -137,12 +137,15 @@ func (c *Carrier) PreferredBatchBytes() int { return defaultBatchBytes }
 // Start joins the room and brings the session up in the background; Send
 // works once IsConnected reports true.
 func (c *Carrier) Start() error {
-	if !c.started.CompareAndSwap(false, true) {
+	if c.started.Load() {
 		return errors.New("vkteams: already started")
 	}
 	if err := c.BaseTransport.Start(); err != nil {
 		return err
 	}
+	// Only once the base transport is up: a failed Start must leave nothing
+	// for Stop to wait for.
+	c.started.Store(true)
 	go c.run()
 	return nil
 }
