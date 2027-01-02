@@ -70,21 +70,26 @@ const (
 	jitsiProbeTimeout = jitsi.DefaultProbeTimeout
 )
 
-// jitsiDefaultInstances are the public Jitsi Meet instances that answered
-// with a Jitsi config.js from the RU datacenter, the home provider and the
-// egress container (through the world tunnel, 2026-01-02): 5 of the 16 in
-// olcRTC's list answered from all three, handyweb.org serves the object-style
-// config.js and is kept last; the other 10 fail from the egress too. A host
-// is a hint, not a guarantee: instances come and go; `reflux jitsi instances
-// --check` deep-probes them and ~/reflux/jitsi/instances.txt adds or
-// reorders hosts (its entries are tried before the built-in list).
+// jitsiDefaultInstances are the public Jitsi Meet instances from olcRTC's
+// list that answered from the RU datacenter and the home provider, ordered by
+// the deep probe on 2026-01-02: expressmoney, riddlerx and handyweb passed
+// the full probe (two guest joins and an open JVB bridge; handyweb serves
+// the object-style config.js) and are first. catonmoon answered config.js
+// but not the XMPP dial, mirox joined the MUC and never got a
+// session-initiate (the upstream olcRTC binary failed there too, after it
+// had worked an hour earlier) and egovm answers config.js with HTTP 403 to a
+// browser UA, so they stay last as fallbacks. The other 10 hosts of olcRTC's
+// list fail from the datacenter and the egress too. A host is a hint, not a
+// guarantee: `reflux jitsi instances --check` deep-probes them and
+// ~/reflux/jitsi/instances.txt adds or reorders hosts (its entries are tried
+// before the built-in list).
 var jitsiDefaultInstances = []string{
-	"meet.mirox.chat",
 	"conf.expressmoney.com",
-	"m.catonmoon.com",
 	"meet.riddlerx.org",
-	"meet.egovm.ru",
 	"meet.handyweb.org",
+	"m.catonmoon.com",
+	"meet.mirox.chat",
+	"meet.egovm.ru",
 }
 
 // The two seams below are variables so tests replace them (like

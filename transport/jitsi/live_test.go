@@ -25,7 +25,7 @@ func liveRoom(t *testing.T) string {
 	}
 	host := os.Getenv("OPENFLUX_JITSI_HOST")
 	if host == "" {
-		host = "meet.mirox.chat"
+		host = "conf.expressmoney.com"
 	}
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {

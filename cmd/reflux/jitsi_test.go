@@ -144,7 +144,7 @@ func TestJitsiCreateAndDocs(t *testing.T) {
 	if err := run([]string{"jitsi", "create", "phone"}, nil, &out); err != nil {
 		t.Fatalf("jitsi create: %v\n%s", err, out.String())
 	}
-	want := jitsiRoomOn("meet.mirox.chat")
+	want := jitsiRoomOn(jitsiDefaultInstances[0])
 	if !strings.Contains(out.String(), "jitsi room added as document 2 (priority 50, standby)") ||
 		!strings.Contains(out.String(), want) ||
 		!strings.Contains(out.String(), "does not know the jitsi type") {
@@ -176,7 +176,7 @@ func TestJitsiCreateAndDocs(t *testing.T) {
 	if rs.URL != want || rs.Created.IsZero() || !rs.Alive || rs.Checked.IsZero() {
 		t.Errorf("state = %+v, want the room recorded alive", rs)
 	}
-	if inst := state.Instances["meet.mirox.chat"]; !inst.Alive || inst.Checked.IsZero() {
+	if inst := state.Instances[jitsiDefaultInstances[0]]; !inst.Alive || inst.Checked.IsZero() {
 		t.Errorf("instance state = %+v, want alive", inst)
 	}
 	st, err := os.Stat(s.jitsiStatePath())
@@ -261,7 +261,7 @@ func TestJitsiRoomsStayOutOfDocsPool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := jitsiRoomOn("meet.mirox.chat")
+	want := jitsiRoomOn(jitsiDefaultInstances[0])
 	if len(pool.Rooms) != 1 || pool.Rooms[0].URL != want || !pool.Rooms[0].Alive {
 		t.Errorf("room pool = %+v", pool.Rooms)
 	}
