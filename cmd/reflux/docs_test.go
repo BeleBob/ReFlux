@@ -57,7 +57,7 @@ func TestClientDocuments(t *testing.T) {
 		t.Errorf("more than %d documents", maxDocs)
 	}
 	// Removing a backup.
-	if c, err = s.RemoveDoc("phone", 4); err != nil || len(c.Docs()) != 4 || c.Context != "" {
+	if c, err = s.RemoveDoc("phone", 4); err != nil || len(c.Docs()) != maxDocs-1 || c.Context != "" {
 		t.Fatalf("remove a backup: %+v %v", c, err)
 	}
 	if _, err := s.RemoveDoc("phone", 9); err == nil {
@@ -68,7 +68,7 @@ func TestClientDocuments(t *testing.T) {
 	if c, err = s.RemoveDoc("phone", 0); err != nil {
 		t.Fatal(err)
 	}
-	if c.URL != docB || c.Context != testURL || c.context() != testURL || len(c.Backups) != 2 {
+	if c.URL != docB || c.Context != testURL || c.context() != testURL || len(c.Backups) != maxDocs-3 {
 		t.Fatalf("main removed: %+v", c)
 	}
 	for len(c.Docs()) > 1 {
@@ -515,4 +515,43 @@ func (f *fakeTG) lastEditText() string {
 		return ""
 	}
 	return f.edited[len(f.edited)-1]
+}
+
+// The limit is seven documents: a client with five still gets a sixth and a
+// seventh (for the full set: three mail.ru, Telemost, cups, VK Teams and
+// Jitsi), and the eighth is refused.
+func TestMaxDocsSeven(t *testing.T) {
+	if maxDocs != 7 {
+		t.Fatalf("maxDocs = %d, want 7", maxDocs)
+	}
+	s := Store{Root: t.TempDir()}
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	url := func(i int) string { return fmt.Sprintf("https://cloud.mail.ru/public/M%d/m", i) }
+	for i := 1; i <= 4; i++ {
+		if _, err := s.AddDoc("phone", Doc{"mailru", url(i)}); err != nil {
+			t.Fatalf("document %d: %v", i+1, err)
+		}
+	}
+	c, _ := s.Get("phone")
+	if len(c.Docs()) != 5 {
+		t.Fatalf("client starts with %d documents, want 5", len(c.Docs()))
+	}
+	for i := 5; i <= 6; i++ {
+		c, err := s.AddDoc("phone", Doc{"mailru", url(i)})
+		if err != nil {
+			t.Fatalf("document %d (allowed under maxDocs=%d): %v", i+1, maxDocs, err)
+		}
+		if len(c.Docs()) != i+1 {
+			t.Fatalf("after adding document %d: %d documents", i+1, len(c.Docs()))
+		}
+	}
+	if _, err := s.AddDoc("phone", Doc{"mailru", url(7)}); err == nil {
+		t.Fatalf("the 8th document was accepted (maxDocs=%d)", maxDocs)
+	}
+	c, _ = s.Get("phone")
+	if len(c.Docs()) != maxDocs {
+		t.Fatalf("failed add changed the client: %d documents, want %d", len(c.Docs()), maxDocs)
+	}
 }

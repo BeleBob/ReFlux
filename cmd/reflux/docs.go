@@ -33,7 +33,11 @@ import (
 // The owner prepares documents in a pool, docs-pool.txt ("type url" or
 // "url" per line); the bot and the panel take backups from it.
 
-const maxDocs = 5
+// maxDocs leaves room for a full client: three mail.ru documents, Telemost,
+// cups.online rooms, VK Teams and Jitsi. wantedDocs bounds the non-cups
+// documents at 3 in total (the main one and two backups), and automatic
+// backups never pass maxDocs.
+const maxDocs = 7
 
 // Doc is one document of a channel.
 type Doc struct {
