@@ -6,7 +6,7 @@ import (
 )
 
 // PortDemux splits a Transport's inbound IPv4 packets between the main
-// consumer and a side stack that owns a reserved range of local TCP ports.
+// consumer and side stacks that own reserved ranges of local TCP ports.
 //
 // The exit only ever answers one client address (the L3 exit drops other
 // sources and rewrites replies to 10.10.10.2), so a second in-process stack
@@ -14,19 +14,37 @@ import (
 // ports it is confined to instead.
 type PortDemux struct {
 	Transport
-	lo, hi uint16
 
-	mu   sync.RWMutex
-	main func([]byte)
-	side func([]byte)
+	mu    sync.RWMutex
+	main  func([]byte)
+	sides []*portSide
+}
+
+// portSide is one reserved port range and the callback of its side stack.
+type portSide struct {
+	lo, hi uint16
+	cb     func([]byte)
 }
 
 // NewPortDemux takes over inner's receive path. TCP packets addressed to a
 // local port in [lo, hi] go to Side(); everything else to Receive.
 func NewPortDemux(inner Transport, lo, hi uint16) *PortDemux {
-	d := &PortDemux{Transport: inner, lo: lo, hi: hi}
+	d := &PortDemux{Transport: inner}
+	d.AddSide(lo, hi)
 	inner.Receive(d.dispatch)
 	return d
+}
+
+// AddSide reserves another local TCP port range [lo, hi] for a second side
+// stack, whose inbound packets go to the returned Transport's Receive. The
+// ranges must not overlap each other or the main path's ports: a matching
+// port belongs to the first side that claims it.
+func (d *PortDemux) AddSide(lo, hi uint16) Transport {
+	d.mu.Lock()
+	s := &portSide{lo: lo, hi: hi}
+	d.sides = append(d.sides, s)
+	d.mu.Unlock()
+	return &sideEnd{d: d, s: s}
 }
 
 // Receive installs the main consumer.
@@ -51,15 +69,26 @@ func (d *PortDemux) Wake() {
 	}
 }
 
-// Side returns a Transport for the side stack: it sends through the inner
-// transport and receives only the reserved-port traffic.
-func (d *PortDemux) Side() Transport { return sideEnd{d} }
+// Side returns a Transport for the side stack of the first reserved range:
+// it sends through the inner transport and receives only the reserved-port
+// traffic.
+func (d *PortDemux) Side() Transport {
+	d.mu.RLock()
+	s := d.sides[0]
+	d.mu.RUnlock()
+	return &sideEnd{d: d, s: s}
+}
 
 func (d *PortDemux) dispatch(p []byte) {
 	d.mu.RLock()
 	cb := d.main
-	if port, ok := tcpDestinationPort(p); ok && port >= d.lo && port <= d.hi {
-		cb = d.side
+	if port, ok := tcpDestinationPort(p); ok {
+		for _, s := range d.sides {
+			if port >= s.lo && port <= s.hi {
+				cb = s.cb
+				break
+			}
+		}
 	}
 	d.mu.RUnlock()
 	if cb != nil {
@@ -83,15 +112,18 @@ func tcpDestinationPort(p []byte) (uint16, bool) {
 	return binary.BigEndian.Uint16(p[ihl+2 : ihl+4]), true
 }
 
-type sideEnd struct{ d *PortDemux }
+type sideEnd struct {
+	d *PortDemux
+	s *portSide
+}
 
-func (s sideEnd) Start() error          { return nil }
-func (s sideEnd) Stop() error           { return nil }
-func (s sideEnd) Send(p []byte) error   { return s.d.Transport.Send(p) }
-func (s sideEnd) IsConnected() bool     { return s.d.Transport.IsConnected() }
-func (s sideEnd) Stats() TransportStats { return TransportStats{} }
-func (s sideEnd) Receive(cb func([]byte)) {
+func (s *sideEnd) Start() error          { return nil }
+func (s *sideEnd) Stop() error           { return nil }
+func (s *sideEnd) Send(p []byte) error   { return s.d.Transport.Send(p) }
+func (s *sideEnd) IsConnected() bool     { return s.d.Transport.IsConnected() }
+func (s *sideEnd) Stats() TransportStats { return TransportStats{} }
+func (s *sideEnd) Receive(cb func([]byte)) {
 	s.d.mu.Lock()
-	s.d.side = cb
+	s.s.cb = cb
 	s.d.mu.Unlock()
 }
