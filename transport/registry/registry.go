@@ -124,10 +124,9 @@ func New(typ, url string, params map[string]interface{}, o Options) (transport.T
 	case "direct":
 		return newDirect(params, o)
 	case "vkteams":
-		// Room links and the CLI live in transport/vkteams already (API
-		// stage); the carrier itself (signalling, WebRTC media track, VP8
-		// lane) is not wired yet.
-		return nil, vkteams.ErrCarrierNotReady
+		// A VK Teams call room: the carrier joins it as a guest and carries
+		// the tunnel inside the call's VP8 video track.
+		return vkteams.NewTransport(url, params, o.Base)
 	case "mixed":
 		// A mixed group is recognised by its url ("type:link ..."), above.
 		return nil, errors.New("mixed: в url нужны ссылки вида тип:ссылка (cupsonline:... avito:... mailru:...)")

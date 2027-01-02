@@ -1,20 +1,16 @@
 package main
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/transport/manager"
-	"github.com/p1neappleXpress/OpenFlux/transport/vkteams"
 )
 
-// A node whose config carries a carrier this build lists but cannot run yet
-// (vkteams answers vkteams.ErrCarrierNotReady while the carrier lands in its
-// own stage) must keep starting with its other carriers: the unready one is
-// skipped with a log line, not fatal. Before this, a single vkteams document
-// in a client's config took the whole node down in a restart loop.
-func TestBootstrapTransportsSkipCarrierNotReady(t *testing.T) {
+// A node whose config carries a vkteams room starts with it alongside its
+// other carriers: the carrier is built from the room link (nothing dials
+// before Start) and joins the Session like any other document.
+func TestBootstrapTransportsWireVKTeams(t *testing.T) {
 	const (
 		secret = "bootstrap transports test secret"
 		room   = "https://calls.myteam.mail.ru/join/AbCdEf123456"
@@ -33,27 +29,19 @@ func TestBootstrapTransportsSkipCarrierNotReady(t *testing.T) {
 	}
 	rooms := map[string]roomLister{}
 	if err := registerBootstrapTransports(m, specs, transport.DefaultConfig(), secret, "ctx", rooms); err != nil {
-		t.Fatalf("bootstrap transports with an unready carrier: %v", err)
+		t.Fatalf("bootstrap transports with vkteams: %v", err)
 	}
-	if got := sess.Transports(); len(got) != 1 || got[0] != "mailru" {
-		t.Fatalf("session transports = %v, want [mailru]", got)
+	if got := sess.Transports(); len(got) != 2 || got[0] != "mailru" || got[1] != "vkteams" {
+		t.Fatalf("session transports = %v, want [mailru vkteams]", got)
 	}
-	if got := m.Transports(); len(got) != 1 || got[0] != "mailru" {
-		t.Fatalf("manager transports = %v, want [mailru]", got)
-	}
-	if _, ok := rooms["vkteams"]; ok {
-		t.Error("the unready carrier was registered as a room lister")
+	if got := m.Transports(); len(got) != 2 || got[0] != "mailru" || got[1] != "vkteams" {
+		t.Fatalf("manager transports = %v, want [mailru vkteams]", got)
 	}
 
-	// Any other build error stays fatal.
-	bad := []transportSpec{{Name: "bogus", Type: "no-such-type", URL: "x", Priority: 50}}
+	// A build error stays fatal.
+	bad := []transportSpec{{Name: "bogus", Type: "no-such-type", URL: "x", Priority: 50},
+		{Name: "vkteams", Type: "vkteams", URL: "https://evil.example/join/AbCdEf123456", Priority: 50}}
 	if err := registerBootstrapTransports(m, bad, transport.DefaultConfig(), secret, "ctx", map[string]roomLister{}); err == nil {
-		t.Fatal("an unknown transport type was not an error")
-	}
-
-	// The registry names the unready carrier clearly (the classic path and
-	// the apps show this error).
-	if _, err := makeRawTransport(transportSpec{Name: "vkteams", Type: "vkteams", URL: room, Priority: 50}, transport.DefaultConfig(), false); !errors.Is(err, vkteams.ErrCarrierNotReady) {
-		t.Fatalf("makeRawTransport(vkteams) = %v, want ErrCarrierNotReady", err)
+		t.Fatal("a bad transport link was not an error")
 	}
 }

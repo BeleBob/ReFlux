@@ -470,8 +470,9 @@ TCP-подключение к выходной ноде и документ Ян
   документу. Со старыми версиями всё работает как раньше.
 - Транспорты называются по своему типу. Ссылки на документы по типам:
   `--yandex-url`, `--vyandex-url`, `--boards-url`, `--mailru-url`,
-  `--cupsonline-url`; для MAX - `--oneme-token` / `--oneme-uid`. Если
-  `--yandex-url` не задан, для `yandex` используется `--url`.
+  `--cupsonline-url`, `--vkteams-url`; для MAX - `--oneme-token` /
+  `--oneme-uid`. Если `--yandex-url` не задан, для `yandex` используется
+  `--url`.
 - `--url` - это ещё и контекст шифрования: у обеих сторон он должен совпадать.
 - Для `direct` порт выходной ноды должен быть доступен клиенту (откройте его в
   firewall); `direct` работает только в сессии.
@@ -633,7 +634,7 @@ URL = YOUR_YANDEX_DOC_URL
 | `--transports` | | | Транспорты сессии с приоритетами, например `direct:100,yandex:50` |
 | `--direct-dial` | | | Адрес выходной ноды для `direct` (клиент) |
 | `--direct-listen` | | | Адрес прослушивания для `direct` (выходная нода) |
-| `--yandex-url`, `--vyandex-url`, `--boards-url`, `--mailru-url`, `--cupsonline-url` | | | Ссылка на документ по типу транспорта в сессии |
+| `--yandex-url`, `--vyandex-url`, `--boards-url`, `--mailru-url`, `--cupsonline-url`, `--vkteams-url` | | | Ссылка на документ (или комнату VK Teams) по типу транспорта в сессии |
 | `--yandex-cookies-file` | | | Netscape `cookies.txt` с логином Яндекса, для `vyandex` |
 | `--mailru-cookies-file` | | | Cookies аккаунта mail.ru, для `mailru` (в `.conf` — `MailruCookiesFile`): `cookies.txt`, заголовок `Cookie`, JSON или строки «имя<TAB>значение» из инструментов разработчика браузера. Нужны `Mpop` и `sdcs`. Файл перечитывается, когда mail.ru отказывает во входе, а файл изменился; файла, которого ещё нет, ядро ждёт |
 | `--oneme-token`, `--oneme-uid` | | | Данные MAX в сессии |

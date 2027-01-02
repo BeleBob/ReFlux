@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -153,9 +152,9 @@ func TestEveryListedTypeIsKnown(t *testing.T) {
 	}
 }
 
-// vkteams is listed for the apps and the CLI docs already; the carrier is
-// not wired yet and New says so instead of unknown transport.
-func TestVKTeamsIsListedButNotWired(t *testing.T) {
+// vkteams is listed for the apps and the CLI and builds the room carrier
+// (nothing touches the network until Start).
+func TestVKTeamsBuildsTheRoomCarrier(t *testing.T) {
 	found := false
 	for _, typ := range Types {
 		if typ == "vkteams" {
@@ -165,8 +164,19 @@ func TestVKTeamsIsListedButNotWired(t *testing.T) {
 	if !found {
 		t.Fatal("vkteams is missing from Types")
 	}
-	if _, err := New("vkteams", "https://calls.myteam.mail.ru/join/AbCdEf123456", nil, opts()); !errors.Is(err, vkteams.ErrCarrierNotReady) {
-		t.Fatalf("New(vkteams) = %v, want ErrCarrierNotReady", err)
+	tr, err := New("vkteams", "https://calls.myteam.mail.ru/join/AbCdEf123456", nil, opts())
+	if err != nil {
+		t.Fatalf("New(vkteams): %v", err)
+	}
+	c, ok := tr.(*vkteams.Carrier)
+	if !ok {
+		t.Fatalf("New(vkteams) = %T, want *vkteams.Carrier", tr)
+	}
+	if got := c.PreferredBatchBytes(); got != 32*1024 {
+		t.Errorf("PreferredBatchBytes = %d, want 32 KiB", got)
+	}
+	if _, err := New("vkteams", "https://evil.example/join/AbCdEf123456", nil, opts()); err == nil {
+		t.Fatal("a room link on a foreign host was accepted")
 	}
 }
 
