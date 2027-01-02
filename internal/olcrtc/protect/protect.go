@@ -1,5 +1,5 @@
-// Package protect adapts the socket needs of the ported vkteams engine and
-// media channel to ReFlux: netbind applies the process's socket binding and,
+// Package protect adapts the socket needs of the ported engines and media
+// channels to ReFlux: netbind applies the process's socket binding and,
 // for a carrier bound to a network, picks that network's interface (HTTP,
 // WebSocket, ICE and TURN sockets alike); outbound puts the HTTP and
 // WebSocket dialers behind the configured proxy and extra roots.

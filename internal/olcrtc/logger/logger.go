@@ -1,6 +1,6 @@
 // Package logger is ReFlux's replacement for olcRTC's logger in the ported
-// vkteams engine and media channel: it maps their logging calls onto the
-// core's logging (utils). Info lines always go out, debug lines at the
+// carriers (their engines and media channels): it maps their logging calls
+// onto the core's logging (utils). Info lines always go out, debug lines at the
 // operational debug level (-d) and traces at the hexdump level (-ddd), so a
 // node or a client with debug on shows the carrier's own view of a session.
 //

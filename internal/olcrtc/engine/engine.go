@@ -3,8 +3,10 @@
 // obtained: it accepts a signaling URL and an access token, and exposes the
 // byte/video primitives the rest of the carrier consumes.
 //
-// The VK Calls engine lives in engine/vkcalls; the VK Teams guest chain and
-// the room links live in transport/vkteams (api.go, room.go).
+// The package is shared by the carriers ported from olcRTC. Concrete engines
+// and the guest chains that feed them live in their own carriers: the VK
+// Calls engine in transport/vkteams/internal/engine/vkcalls, the VK Teams
+// guest chain and room links in transport/vkteams (api.go, room.go).
 package engine
 
 import (

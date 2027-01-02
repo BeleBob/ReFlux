@@ -7,7 +7,7 @@ import (
 	"github.com/pion/logging"
 	"github.com/pion/webrtc/v4"
 
-	"github.com/p1neappleXpress/OpenFlux/transport/vkteams/internal/protect"
+	"github.com/p1neappleXpress/OpenFlux/internal/olcrtc/protect"
 )
 
 // PionSettingsOptions describes per-engine SettingEngine differences.

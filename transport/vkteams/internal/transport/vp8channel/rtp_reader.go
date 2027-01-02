@@ -9,7 +9,7 @@ import (
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 
-	"github.com/p1neappleXpress/OpenFlux/transport/vkteams/internal/logger"
+	"github.com/p1neappleXpress/OpenFlux/internal/olcrtc/logger"
 	"github.com/p1neappleXpress/OpenFlux/transport/vkteams/internal/transport/common"
 )
 

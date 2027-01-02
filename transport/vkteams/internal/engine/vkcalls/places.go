@@ -8,7 +8,7 @@ import (
 
 	"github.com/pion/webrtc/v4"
 
-	"github.com/p1neappleXpress/OpenFlux/transport/vkteams/internal/logger"
+	"github.com/p1neappleXpress/OpenFlux/internal/olcrtc/logger"
 )
 
 // A consumer's places. The SFU forwards the cameras a layout lists, at most

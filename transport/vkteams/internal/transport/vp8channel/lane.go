@@ -12,7 +12,7 @@ import (
 
 	kcp "github.com/xtaci/kcp-go/v5"
 
-	"github.com/p1neappleXpress/OpenFlux/transport/vkteams/internal/logger"
+	"github.com/p1neappleXpress/OpenFlux/internal/olcrtc/logger"
 )
 
 const (

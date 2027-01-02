@@ -1,6 +1,6 @@
 package vp8channel
 
-import "github.com/p1neappleXpress/OpenFlux/transport/vkteams/internal/logger"
+import "github.com/p1neappleXpress/OpenFlux/internal/olcrtc/logger"
 
 // RetirePeer implements transport.PeerLifecycle: the server's session on
 // peerID has ended. The epoch's KCP sessions and writer pump go now if the

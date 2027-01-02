@@ -7,7 +7,7 @@ import (
 
 	"github.com/pion/webrtc/v4"
 
-	"github.com/p1neappleXpress/OpenFlux/transport/vkteams/internal/engine"
+	"github.com/p1neappleXpress/OpenFlux/internal/olcrtc/engine"
 )
 
 // VideoSession is the subset of engine.Session + engine.VideoTrackCapable the
