@@ -2,6 +2,7 @@ package mobile
 
 import (
 	"bufio"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,6 +32,93 @@ func (t *idleTransport) Receive(cb func([]byte)) { t.cb = cb }
 func (t *idleTransport) IsConnected() bool       { return true }
 func (t *idleTransport) Stats() transport.TransportStats {
 	return transport.TransportStats{Connected: true}
+}
+
+// recordingTransport is an idleTransport that keeps the packets a side
+// stack sends and delivers packets injected into PortDemux.
+type recordingTransport struct {
+	mu   sync.Mutex
+	cb   func([]byte)
+	sent chan []byte
+}
+
+func newRecordingTransport() *recordingTransport {
+	return &recordingTransport{sent: make(chan []byte, 64)}
+}
+
+func (t *recordingTransport) Start() error { return nil }
+func (t *recordingTransport) Stop() error  { return nil }
+func (t *recordingTransport) Send(p []byte) error {
+	select {
+	case t.sent <- append([]byte(nil), p...):
+	default:
+	}
+	return nil
+}
+func (t *recordingTransport) Receive(cb func([]byte)) {
+	t.mu.Lock()
+	t.cb = cb
+	t.mu.Unlock()
+}
+func (t *recordingTransport) IsConnected() bool { return true }
+func (t *recordingTransport) Stats() transport.TransportStats {
+	return transport.TransportStats{Connected: true}
+}
+func (t *recordingTransport) inject(p []byte) {
+	t.mu.Lock()
+	cb := t.cb
+	t.mu.Unlock()
+	if cb != nil {
+		cb(p)
+	}
+}
+
+// tcpSynTo builds a TCP SYN from 1.2.3.4:443 to the tunnel address at port.
+func tcpSynTo(port uint16) []byte {
+	b := make([]byte, 40)
+	b[0] = 0x45
+	binary.BigEndian.PutUint16(b[2:4], uint16(len(b)))
+	b[8] = 64
+	b[9] = protoTCP
+	copy(b[12:16], []byte{1, 2, 3, 4})
+	copy(b[16:20], []byte{10, 10, 10, 2})
+	l4 := b[20:]
+	binary.BigEndian.PutUint16(l4[0:2], 443)
+	binary.BigEndian.PutUint16(l4[2:4], port)
+	l4[12] = 5 << 4 // data offset
+	l4[13] = 0x02   // SYN
+	binary.BigEndian.PutUint16(l4[14:16], 65535)
+	fixChecksums(b, 20, protoTCP)
+	return b
+}
+
+// expectSideRST waits for the TCP RST a live side stack sends back for a
+// SYN to a closed port (a detached dead side is never asked and sends none).
+func expectSideRST(t *testing.T, inner *recordingTransport, what string) {
+	t.Helper()
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case b := <-inner.sent:
+			if len(b) < 40 || b[0]>>4 != 4 || b[9] != protoTCP {
+				continue
+			}
+			ihl := int(b[0]&0x0f) * 4
+			if ihl < 20 || len(b)-ihl < 20 {
+				continue
+			}
+			if b[ihl+13]&0x04 == 0 { // not RST
+				continue
+			}
+			src := binary.BigEndian.Uint16(b[ihl : ihl+2])
+			if src < tunnelProxyPortLo || src > tunnelProxyPortHi {
+				t.Fatalf("%s: RST from port %d is not from the side stack", what, src)
+			}
+			return
+		case <-deadline:
+			t.Fatalf("%s: no RST from the side stack", what)
+		}
+	}
 }
 
 func loopbackPort(t *testing.T, addr string) int {
@@ -312,4 +401,63 @@ func TestTunnelProxyNotCreatedOutsidePacketTunnel(t *testing.T) {
 	if addr := TunnelProxyAddr(); addr != "" {
 		t.Fatalf("TunnelProxyAddr for a Session outside the packet tunnel = %q, want empty", addr)
 	}
+}
+
+// A failed bind detaches the reserved range, and a later TunnelProxyAddr
+// retry works: the dead side must not keep taking the range's packets.
+func TestTunnelProxyRetriesAfterBindFailure(t *testing.T) {
+	Stop()
+	t.Cleanup(Stop)
+
+	origListen := tunnelProxyListen
+	t.Cleanup(func() { tunnelProxyListen = origListen })
+	tunnelProxyListen = "127.0.0.1:70000" // invalid port: Bind fails
+
+	inner := newRecordingTransport()
+	demux := transport.NewPortDemux(inner, authProxyPortLo, authProxyPortHi)
+	demux.Receive(func([]byte) {})
+	if msg := startPacket(func() (transport.Transport, error) { return demux, nil }); msg != "" {
+		t.Fatalf("startPacket: %s", msg)
+	}
+	if addr := TunnelProxyAddr(); addr != "" {
+		t.Fatalf("TunnelProxyAddr after a failed bind = %q, want empty", addr)
+	}
+
+	tunnelProxyListen = origListen
+	addr := TunnelProxyAddr()
+	if addr == "" {
+		t.Fatal("TunnelProxyAddr retry after a failed bind is empty")
+	}
+	loopbackPort(t, addr)
+	inner.inject(tcpSynTo(tunnelProxyPortLo))
+	expectSideRST(t, inner, "retry after failed bind")
+}
+
+// A closed proxy detaches its range, so a new proxy on the same demux and
+// range gets the packets instead of the closed side stack.
+func TestTunnelProxyDetachesClosedSide(t *testing.T) {
+	Stop()
+	t.Cleanup(Stop)
+
+	inner := newRecordingTransport()
+	demux := transport.NewPortDemux(inner, authProxyPortLo, authProxyPortHi)
+	demux.Receive(func([]byte) {})
+	if msg := startPacket(func() (transport.Transport, error) { return demux, nil }); msg != "" {
+		t.Fatalf("startPacket: %s", msg)
+	}
+	if addr := TunnelProxyAddr(); addr == "" {
+		t.Fatal("TunnelProxyAddr for a Session tunnel is empty")
+	}
+
+	Stop()
+	if msg := startPacket(func() (transport.Transport, error) { return demux, nil }); msg != "" {
+		t.Fatalf("second startPacket: %s", msg)
+	}
+	addr := TunnelProxyAddr()
+	if addr == "" {
+		t.Fatal("TunnelProxyAddr after a restart on the same tunnel is empty")
+	}
+	loopbackPort(t, addr)
+	inner.inject(tcpSynTo(tunnelProxyPortLo))
+	expectSideRST(t, inner, "after the old proxy closed")
 }

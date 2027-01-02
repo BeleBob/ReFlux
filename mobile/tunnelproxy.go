@@ -29,26 +29,36 @@ const (
 // the tunnel's client address; PortDemux tells the exit's replies apart by
 // the local port.
 type tunnelProxy struct {
-	mu     sync.Mutex
-	server *socks5.SOCKS5Server
-	side   *tunnel.TCPTunnel
-	addr   string
-	closed bool
+	mu      sync.Mutex
+	server  *socks5.SOCKS5Server
+	side    *tunnel.TCPTunnel
+	sideEnd transport.Transport // the demux side of the reserved port range
+	addr    string
+	closed  bool
 }
+
+// tunnelProxyListen is where the SOCKS5 proxy listens; a variable so tests
+// can make the bind fail and check the retry.
+var tunnelProxyListen = "127.0.0.1:0"
 
 // startTunnelProxy binds a loopback port for the SOCKS5 proxy of the
 // Session tunnel whose demux is given. The address is ready when it returns.
 func startTunnelProxy(demux *transport.PortDemux) (*tunnelProxy, error) {
-	side, err := tunnel.NewSideTunnel(demux.AddSide(tunnelProxyPortLo, tunnelProxyPortHi), tunnelProxyPortLo, tunnelProxyPortHi)
+	se := demux.AddSide(tunnelProxyPortLo, tunnelProxyPortHi)
+	side, err := tunnel.NewSideTunnel(se, tunnelProxyPortLo, tunnelProxyPortHi)
 	if err != nil {
+		// Detach: a side that stays attached would take the replies of
+		// its port range away from the next, working proxy.
+		se.Receive(nil)
 		return nil, err
 	}
-	server := socks5.NewSOCKS5Server("127.0.0.1:0", side)
+	server := socks5.NewSOCKS5Server(tunnelProxyListen, side)
 	if err := server.Bind(); err != nil {
+		se.Receive(nil)
 		side.Close()
 		return nil, err
 	}
-	p := &tunnelProxy{server: server, side: side, addr: server.Addr().String()}
+	p := &tunnelProxy{server: server, side: side, sideEnd: se, addr: server.Addr().String()}
 	utils.SafeGo("mobile.tunnelProxy", func() {
 		if err := server.Start(); err != nil && !errors.Is(err, net.ErrClosed) {
 			p.mu.Lock()
@@ -65,7 +75,9 @@ func startTunnelProxy(demux *transport.PortDemux) (*tunnelProxy, error) {
 // Addr is the loopback address the proxy listens on ("127.0.0.1:port").
 func (p *tunnelProxy) Addr() string { return p.addr }
 
-// Close stops the listener and the side stack. Safe to call more than once.
+// Close stops the listener and the side stack and detaches the port range,
+// so its replies are not taken by the dead stack. Safe to call more than
+// once.
 func (p *tunnelProxy) Close() {
 	p.mu.Lock()
 	if p.closed {
@@ -74,6 +86,7 @@ func (p *tunnelProxy) Close() {
 	}
 	p.closed = true
 	p.mu.Unlock()
+	p.sideEnd.Receive(nil)
 	_ = p.server.Close()
 	p.side.Close()
 }
