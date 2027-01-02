@@ -44,15 +44,34 @@ func (f *fakeEngine) Send(data []byte) error {
 	f.mu.Unlock()
 	return nil
 }
-func (f *fakeEngine) Close() error                      { f.closes.Add(1); return nil }
-func (f *fakeEngine) SetReconnectCallback(cb func())    { f.reconnCb = cb }
-func (f *fakeEngine) SetShouldReconnect(fn func() bool) { f.should = fn }
-func (f *fakeEngine) SetEndedCallback(cb func(string))  { f.endedCb = cb }
-func (f *fakeEngine) WatchConnection(context.Context)   {}
-func (f *fakeEngine) CanSend() bool                     { return f.canSend.Load() }
-func (f *fakeEngine) SubscriberCanSend() bool           { return f.canSend.Load() }
-func (f *fakeEngine) GetBufferedAmount() uint64         { return 0 }
-func (f *fakeEngine) Reconnect(string)                  {}
+func (f *fakeEngine) Close() error { f.closes.Add(1); return nil }
+func (f *fakeEngine) SetReconnectCallback(cb func()) {
+	f.mu.Lock()
+	f.reconnCb = cb
+	f.mu.Unlock()
+}
+func (f *fakeEngine) SetShouldReconnect(fn func() bool) {
+	f.mu.Lock()
+	f.should = fn
+	f.mu.Unlock()
+}
+func (f *fakeEngine) SetEndedCallback(cb func(string)) {
+	f.mu.Lock()
+	f.endedCb = cb
+	f.mu.Unlock()
+}
+
+// shouldFn returns the reconnect policy the carrier installed.
+func (f *fakeEngine) shouldFn() func() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.should
+}
+func (f *fakeEngine) WatchConnection(context.Context) {}
+func (f *fakeEngine) CanSend() bool                   { return f.canSend.Load() }
+func (f *fakeEngine) SubscriberCanSend() bool         { return f.canSend.Load() }
+func (f *fakeEngine) GetBufferedAmount() uint64       { return 0 }
+func (f *fakeEngine) Reconnect(string)                {}
 func (f *fakeEngine) end(reason string) {
 	f.mu.Lock()
 	cb := f.endedCb
@@ -164,7 +183,7 @@ func TestCarrierConnectsSendsAndReceives(t *testing.T) {
 	if f.cfg.Name == "" {
 		t.Error("engine config has no guest name")
 	}
-	if f.should == nil || !f.should() {
+	if fn := f.shouldFn(); fn == nil || !fn() {
 		t.Error("SetShouldReconnect not installed or false while running")
 	}
 	// The carrier reports connected only once the bridge is open.
