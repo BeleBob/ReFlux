@@ -321,14 +321,15 @@ func ApplyConfigOffer(offerJSON string) string {
 		return restart("mode_changed")
 	}
 
-	if err := applyConfigSpecs(p, newSpecs, newSpecsJSON, alternates); err != nil {
+	appliedSpecs, err := applyConfigSpecs(p, newSpecs, newSpecsJSON, alternates)
+	if err != nil {
 		return configOfferResult{
 			Status: "error", Error: err.Error(), Specs: newSpecsJSON,
 			Secret: cfg.Secret, Link: o.Link, Version: o.Version,
 		}.json()
 	}
 	return configOfferResult{
-		Status: "applied", Specs: newSpecsJSON, Secret: cfg.Secret,
+		Status: "applied", Specs: appliedSpecs, Secret: cfg.Secret,
 		Link: o.Link, Version: o.Version,
 	}.json()
 }
@@ -375,8 +376,9 @@ func cookieKeyFor(s sessionSpec) string {
 // applyConfigSpecs rebuilds the changed or new carriers first, then swaps
 // them into the Session and Manager, removes carriers no longer offered, and
 // saves the profile in memory. Carriers whose spec did not change keep
-// running untouched.
-func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, alternates []string) error {
+// running untouched. Local parameters (such as Telemost park_last) survive
+// in both the saved profile and the specs JSON returned for the app to save.
+func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, alternates []string) (string, error) {
 	old := make(map[string]sessionSpec, len(p.specs))
 	for _, s := range p.specs {
 		old[s.Name] = s
@@ -384,7 +386,7 @@ func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, a
 	next := make(map[string]sessionSpec, len(specs))
 	for _, s := range specs {
 		if _, dup := next[s.Name]; dup {
-			return fmt.Errorf("transport %q repeated in the offer", s.Name)
+			return specsJSON, fmt.Errorf("transport %q repeated in the offer", s.Name)
 		}
 		next[s.Name] = s
 	}
@@ -396,12 +398,14 @@ func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, a
 		replace  bool
 	}
 	var todo []carrierBuild
+	kept := make([]sessionSpec, 0, len(specs))
 	for _, s := range specs {
 		prev, ok := old[s.Name]
 		if ok {
 			s.Params = mergeLocalParams(prev.Params, s.Params)
 		}
 		if ok && specEqual(prev, s) {
+			kept = append(kept, s)
 			continue
 		}
 		config := transport.DefaultConfig()
@@ -411,10 +415,19 @@ func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, a
 			for _, b := range todo {
 				_ = b.raw.Stop()
 			}
-			return fmt.Errorf("%s: %w", s.Name, err)
+			return specsJSON, fmt.Errorf("%s: %w", s.Name, err)
 		}
 		_, hasProvider := raw.(manager.CookieProvider)
 		todo = append(todo, carrierBuild{spec: s, raw: raw, provider: hasProvider, replace: ok})
+		kept = append(kept, s)
+	}
+	// The profile saved in memory and the JSON handed to the app carry the
+	// merged local params (park_last and the like), not the raw offer list.
+	if b, jerr := json.Marshal(struct {
+		Context    string        `json:"context"`
+		Transports []sessionSpec `json:"transports"`
+	}{p.context, kept}); jerr == nil {
+		specsJSON = string(b)
 	}
 
 	for _, b := range todo {
@@ -424,18 +437,18 @@ func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, a
 				return b.raw, nil
 			}); err != nil {
 				_ = b.raw.Stop()
-				return fmt.Errorf("%s: %w", s.Name, err)
+				return specsJSON, fmt.Errorf("%s: %w", s.Name, err)
 			}
 			continue
 		}
 		if err := p.sess.AddTransportPostStart(s.Name, b.raw, p.secret, p.context, s.Priority); err != nil {
 			_ = b.raw.Stop()
-			return fmt.Errorf("%s: %w", s.Name, err)
+			return specsJSON, fmt.Errorf("%s: %w", s.Name, err)
 		}
 		provider, _ := b.raw.(manager.CookieProvider)
 		if err := p.m.Add(s.Name, s.Type, b.raw, s.Priority, provider); err != nil {
 			_ = p.sess.RemoveTransport(s.Name)
-			return fmt.Errorf("%s: %w", s.Name, err)
+			return specsJSON, fmt.Errorf("%s: %w", s.Name, err)
 		}
 		if s.Type != "direct" && s.Type != "oneme" {
 			p.m.SetURL(s.Name, s.URL)
@@ -455,9 +468,9 @@ func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, a
 	for _, b := range todo {
 		changed[b.spec.Name] = b.provider
 	}
-	newTypes := make(map[string]string, len(specs))
+	newTypes := make(map[string]string, len(kept))
 	newKeys := make(map[string]string, len(p.keys))
-	for _, s := range specs {
+	for _, s := range kept {
 		newTypes[s.Name] = s.Type
 		if prov, isChanged := changed[s.Name]; isChanged {
 			if prov {
@@ -480,7 +493,7 @@ func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, a
 	}
 	captcha.mu.Unlock()
 	if store != nil {
-		for _, s := range specs {
+		for _, s := range kept {
 			if key, ok := newKeys[s.Name]; ok {
 				if err := p.m.UseCookieStore(store, s.Name, key); err != nil {
 					appendLog(fmt.Sprintf("[CONFIG] %s: сохранённые cookies не применились: %v", s.Name, err))
@@ -489,12 +502,12 @@ func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, a
 		}
 	}
 
-	p.specs = specs
+	p.specs = kept
 	p.specsJSON = specsJSON
 	p.alternates = alternates
 	p.types = newTypes
 	setSessionRoute(p.sess, newTypes)
 	setClientSession(p.m, newTypes)
-	appendLog(fmt.Sprintf("[CONFIG] профиль обновлён на живом канале: %d транспорт(ов)", len(specs)))
-	return nil
+	appendLog(fmt.Sprintf("[CONFIG] профиль обновлён на живом канале: %d транспорт(ов)", len(kept)))
+	return specsJSON, nil
 }
