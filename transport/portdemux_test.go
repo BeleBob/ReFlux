@@ -69,12 +69,20 @@ func TestPortDemuxAddSideSplitsSecondRange(t *testing.T) {
 	// range's packets are dropped rather than handed to the main path.
 	inner2 := &captureTransport{}
 	d2 := NewPortDemux(inner2, 12000, 12999)
-	var main2 int
+	var main2, late int
 	d2.Receive(func([]byte) { main2++ })
 	d2.AddSide(13000, 13999)
 	inner2.cb(packetTo(6, 13500))
 	inner2.cb(packetTo(6, 13501))
 	if main2 != 0 {
 		t.Fatalf("main got %d packets of an unattached side range", main2)
+	}
+
+	// A range reserved again after a failed setup (whose side never
+	// attached) reaches the side that does attach.
+	d2.AddSide(13000, 13999).Receive(func([]byte) { late++ })
+	inner2.cb(packetTo(6, 13502))
+	if late != 1 || main2 != 0 {
+		t.Fatalf("late side got %d, main got %d; want 1 and 0", late, main2)
 	}
 }

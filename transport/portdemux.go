@@ -37,8 +37,9 @@ func NewPortDemux(inner Transport, lo, hi uint16) *PortDemux {
 
 // AddSide reserves another local TCP port range [lo, hi] for a second side
 // stack, whose inbound packets go to the returned Transport's Receive. The
-// ranges must not overlap each other or the main path's ports: a matching
-// port belongs to the first side that claims it.
+// ranges must not overlap the main path's ports; a matching port goes to the
+// first side of that range that has attached its Receive (a range reserved
+// again after a failed setup keeps working), and nowhere when none has.
 func (d *PortDemux) AddSide(lo, hi uint16) Transport {
 	d.mu.Lock()
 	s := &portSide{lo: lo, hi: hi}
@@ -83,11 +84,20 @@ func (d *PortDemux) dispatch(p []byte) {
 	d.mu.RLock()
 	cb := d.main
 	if port, ok := tcpDestinationPort(p); ok {
+		reserved := false
+		attached := false
 		for _, s := range d.sides {
 			if port >= s.lo && port <= s.hi {
-				cb = s.cb
-				break
+				reserved = true
+				if s.cb != nil {
+					cb = s.cb
+					attached = true
+					break
+				}
 			}
+		}
+		if reserved && !attached {
+			cb = nil
 		}
 	}
 	d.mu.RUnlock()
