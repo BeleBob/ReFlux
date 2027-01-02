@@ -62,8 +62,9 @@ func (w *writerState) writeSample(data []byte) bool {
 // tick of the video clock and a little, so that no two are of one time, and no
 // more. What a frame carries is wanted at once and by nobody at a time of its
 // own. A relay that goes by the stamps hands a frame on when its time has
-// come: one that says what the clock says waits some 75 ms with MTS Link, and
-// one from a clock ahead of the time, as it was while every sample counted for
+// come: one that says what the clock says waits some 75 ms behind a relay
+// that paces by media time, and one from a clock ahead of the time, as it was
+// while every sample counted for
 // a frame's length and a tick wrote two of them, waited most of a second. One
 // from a clock that stands is late, and goes at once.
 //

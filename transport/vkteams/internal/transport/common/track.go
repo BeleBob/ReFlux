@@ -12,9 +12,9 @@ var ErrVideoTrackUnsupported = errors.New("provider does not support video track
 
 // NewVideoTrack creates the local video track a transport publishes.
 //
-// Track and stream IDs get a random per-peer suffix because Jitsi/Jicofo keys
-// participant sources by msid (track-id + stream-id) and rejects a
-// session-accept whose msid collides with one already in the conference.
+// Track and stream IDs get a random per-peer suffix so two participants'
+// tracks never collide in msid (track-id + stream-id), which an SFU keys its
+// published sources by.
 //
 // options are pion's own track options; a transport whose carrier brings its
 // own packetizer passes it here.

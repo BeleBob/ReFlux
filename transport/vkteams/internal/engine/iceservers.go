@@ -30,9 +30,9 @@ const (
 // scheme:host:port?transport=proto form pion accepts, preserving as many
 // entries as possible.
 //
-// Some Jitsi deployments advertise TURN/STUN services over XEP-0215 disco
-// without a port or transport attribute. The j library renders those as URLs
-// like "stun:host:" or "turn:host:?transport=", and pion validates every
+// Some services advertise TURN/STUN entries without a port or transport
+// attribute, arriving as URLs like "stun:host:" or
+// "turn:host:?transport=", and pion validates every
 // ICEServers URL inside NewPeerConnection, failing the whole configuration
 // with "InvalidAccessError: invalid port" before a single candidate is
 // gathered. Rather than dropping such entries (they usually point at a
@@ -73,8 +73,8 @@ func NormaliseICEServers(in []webrtc.ICEServer) []webrtc.ICEServer {
 
 // hasPionTURNCredentials reports whether a server carries credentials that
 // pion's ICEServer.urls() accepts for turn/turns URLs with the password
-// credential type (the only type Jitsi XEP-0215 discovery produces): a
-// non-empty Username and a Credential holding a non-empty string. OAuth
+// credential type: a non-empty Username and a Credential holding a non-empty
+// string. OAuth
 // credentials are deliberately not recognised here; nothing in this code
 // path sets CredentialType, so pion would treat the credential as a
 // password anyway.

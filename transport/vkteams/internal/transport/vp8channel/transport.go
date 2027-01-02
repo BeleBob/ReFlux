@@ -81,10 +81,10 @@ const (
 	// The same queues on a host that is killed for using memory. Each slot is
 	// a pooled buffer of 1.5 KB, so 4096 inbound and 1536 outbound are 8 MB of
 	// headroom the server profile can afford and a packet tunnel extension
-	// cannot: measured with the phone's own runtime profile against a
-	// Telemost room, an Ookla-shaped load (six downloads, then three uploads)
-	// took the client from 45 MB to 61 MB of RSS, and the extension that
-	// carries it dies at about 48. 1024 slots each way is one KCP window
+	// cannot: measured with a phone runtime profile against a live call
+	// room, an Ookla-shaped load (six downloads, then three uploads) took the
+	// client from 45 MB to 61 MB of RSS, and the extension that carries it
+	// dies at about 48. 1024 slots each way is one KCP window
 	// (kcpConstrainedRcvWnd) of packets, which is all the inbound side can
 	// hold before KCP's own window stops the sender anyway.
 	constrainedInboundQueueSize  = 1024

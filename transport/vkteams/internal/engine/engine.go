@@ -1,11 +1,10 @@
 // Package engine defines the wire-level transport engine that connects to a
 // remote SFU. An engine is independent of how the room credentials were
 // obtained: it accepts a signaling URL and an access token, and exposes the
-// byte/video primitives the rest of olcrtc consumes.
+// byte/video primitives the rest of the carrier consumes.
 //
-// Engines model the SFU protocol family (e.g. LiveKit, Goolom). Service-
-// specific bits (e.g. WB / Telemost API flows) live in the auth
-// package, not here.
+// The VK Calls engine lives in engine/vkcalls; the VK Teams guest chain and
+// the room links live in transport/vkteams (api.go, room.go).
 package engine
 
 import (
@@ -39,9 +38,8 @@ type Credentials struct {
 // (e.g. providers that need metadata beyond URL/token can pass it here).
 //
 // Refresh, when set, is called by an engine whose protocol requires fresh
-// credentials on each reconnect (e.g. Goolom: every reconnect needs a new
-// peerID/credentials tuple from the room-info HTTP endpoint). Engines that
-// don't need this should ignore it.
+// credentials on each reconnect (a fresh guest join and signalling endpoint
+// for the VK Calls engine). Engines that don't need this ignore it.
 type Config struct {
 	URL        string
 	Token      string

@@ -19,8 +19,7 @@ import (
 )
 
 // RandomID returns 8 random hex characters for use as a per-peer suffix on
-// track and stream IDs. Required for Jitsi: msid collisions between
-// participants cause Jicofo to reject session-accept.
+// track and stream IDs, so msids never collide between participants.
 func RandomID() string {
 	var b [4]byte
 	if _, err := rand.Read(b[:]); err != nil {

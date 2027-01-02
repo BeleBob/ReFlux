@@ -17,10 +17,10 @@ var vp8Keepalive = []byte{ //nolint:gochecknoglobals // package-level state inte
 // builds on the one before it; a keyframe has it clear.
 const vp8Interframe = 0x01
 
-// KCP data frames are disguised as valid VP8 frames so Telemost SFU lets them
-// through. The SFU validates the VP8 bitstream and drops frames that don't
-// look like real VP8 - so we prepend the keepalive keyframe and append our
-// header + payload after it. Wire layout:
+// KCP data frames are disguised as valid VP8 frames so the call's SFU lets
+// them through. The SFU validates the VP8 bitstream and drops frames that
+// don't look like real VP8 - so we prepend the keepalive keyframe and append
+// our header + payload after it. Wire layout:
 //
 //	[0..20]    = vp8Keepalive (valid VP8 keyframe, passes SFU inspection)
 //	[20..24]   = binding token derived from client-id (big-endian uint32)
@@ -31,10 +31,8 @@ const vp8Interframe = 0x01
 //
 // The dst field lets the server address downlink to one specific client even
 // though the SFU forwards every frame to every participant: a receiver drops
-// any frame whose dst is non-zero and not its own epoch. dst==0 is a broadcast
-// used before the sender has learned the receiver's epoch (CLIENT_HELLO and
-// the server's pre-latch frames). This mirrors the src+dst scheme the jitsi
-// engine already uses (internal/engine/jitsi).
+// any frame whose dst is non-zero and not its own epoch. dst==0 is a
+// broadcast used before the sender has learned the receiver's epoch.
 const (
 	tokenOff    = 20
 	srcOff      = 24
