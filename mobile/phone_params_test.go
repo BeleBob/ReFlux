@@ -7,8 +7,6 @@ import "testing"
 // explicit param from the profile still wins, and other carriers are
 // untouched.
 func TestPhoneParamsTelemostDefaults(t *testing.T) {
-	SetTelemostParkLast(0)
-	t.Cleanup(func() { SetTelemostParkLast(0) })
 	p := phoneParams("telemost", nil)
 	if p["stripes"] != "1" || p["stripes_auto"] != "true" || p["stripes_max"] != "3" || p["idle_park"] != "300" {
 		t.Fatalf("phone telemost defaults = %v", p)
@@ -36,22 +34,27 @@ func TestPhoneParamsTelemostDefaults(t *testing.T) {
 	}
 }
 
-// SetTelemostParkLast gives Telemost carriers the park_last param unless
-// their profile sets one; 0 or a negative value leaves it off.
-func TestPhoneParamsTelemostParkLast(t *testing.T) {
-	t.Cleanup(func() { SetTelemostParkLast(0) })
-	SetTelemostParkLast(300)
-	if p := phoneParams("telemost", nil); p["park_last"] != "300" {
-		t.Fatalf("default park_last = %v, want 300", p["park_last"])
+// Explicit carrier params from a classic profile reach the carrier and win
+// over the phone defaults; local params survive a ConfigOffer hot-swap.
+func TestCarrierParamsMerge(t *testing.T) {
+	if extra, err := parseCarrierParams(""); err != nil || extra != nil {
+		t.Fatalf("empty params = %v, %v", extra, err)
 	}
-	if p := phoneParams("telemost", map[string]interface{}{"park_last": "0"}); p["park_last"] != "0" {
-		t.Fatalf("explicit park_last overwritten: %v", p["park_last"])
+	if _, err := parseCarrierParams("{bad"); err == nil {
+		t.Fatal("broken params accepted")
 	}
-	if p := phoneParams("direct", nil); p["park_last"] != nil {
-		t.Fatalf("park_last leaked to direct: %v", p)
+	extra, err := parseCarrierParams(`{"park_last":"300"}`)
+	if err != nil || extra["park_last"] != "300" {
+		t.Fatalf("params = %v, %v", extra, err)
 	}
-	SetTelemostParkLast(-5)
-	if p := phoneParams("telemost", nil); p["park_last"] != nil {
-		t.Fatalf("negative park_last set: %v", p)
+	p := classicParams("telemost", "https://telemost.yandex.ru/j/1", "", "")
+	mergeCarrierParams(p, extra)
+	if p["park_last"] != "300" {
+		t.Fatalf("classic params = %v", p)
+	}
+	merged := mergeLocalParams(map[string]interface{}{"park_last": "300", "idle_park": "60"},
+		map[string]interface{}{"idle_park": "120"})
+	if merged["park_last"] != "300" || merged["idle_park"] != "120" {
+		t.Fatalf("mergeLocalParams = %v", merged)
 	}
 }

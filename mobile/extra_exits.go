@@ -41,6 +41,12 @@ var extras = struct {
 // StartSession) must be running. Returns "", ExtraNoTunnel or what went
 // wrong.
 func StartExtra(id, transportType, documentURL, encryptionSecret, codec, maxToken, maxUid string) string {
+	return StartExtraWithParams(id, transportType, documentURL, encryptionSecret, codec, maxToken, maxUid, "")
+}
+
+// StartExtraWithParams is StartExtra with carrier parameters as a JSON
+// object, like StartWithParams.
+func StartExtraWithParams(id, transportType, documentURL, encryptionSecret, codec, maxToken, maxUid, paramsJSON string) string {
 	if encryptionSecret == "" {
 		return "нужен профиль с ключом шифрования"
 	}
@@ -50,10 +56,16 @@ func StartExtra(id, transportType, documentURL, encryptionSecret, codec, maxToke
 	if transportType == "" {
 		transportType = "yandex"
 	}
+	extra, err := parseCarrierParams(paramsJSON)
+	if err != nil {
+		return err.Error()
+	}
 	return startExtraWith(id, func() (transport.Transport, error) {
+		params := classicParams(transportType, documentURL, maxToken, maxUid)
+		mergeCarrierParams(params, extra)
 		specs, err := json.Marshal([]sessionSpec{{
 			Name: transportType, Type: transportType, URL: documentURL, Priority: 100,
-			Params: classicParams(transportType, documentURL, maxToken, maxUid),
+			Params: params,
 		}})
 		if err != nil {
 			return nil, err
