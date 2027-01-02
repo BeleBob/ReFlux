@@ -380,3 +380,25 @@ func TestDeadDocumentsAreRecheckedEvery12Hours(t *testing.T) {
 		t.Fatalf("checked again before its next 12 h: %v, %d calls", err, len(*calls))
 	}
 }
+
+// Automatic backups never exceed the document limit: an active client
+// already at maxDocs gets nothing, even with a pool to spare.
+func TestEnsureBackupsRespectsMaxDocs(t *testing.T) {
+	s := Store{Root: t.TempDir()}
+	writeFile(t, s.poolPath(), "mailru "+docB+"\nmailru "+docC+"\n")
+	if _, err := s.Add("phone", "mailru", testURL); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < maxDocs; i++ {
+		if _, err := s.AddDoc("phone", Doc{"mailru", fmt.Sprintf("https://cloud.mail.ru/public/L%d/l", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, _ := s.loadDocsState()
+	if changes, err := s.ensureBackups(st, time.Now()); err != nil || len(changes) != 0 {
+		t.Fatalf("ensureBackups at maxDocs: %+v %v", changes, err)
+	}
+	if c, _ := s.Get("phone"); len(c.Docs()) != maxDocs {
+		t.Fatalf("client has %d documents, want %d", len(c.Docs()), maxDocs)
+	}
+}
