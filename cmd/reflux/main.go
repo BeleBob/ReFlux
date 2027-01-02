@@ -197,6 +197,13 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	if cmd == "--version" {
 		return printVersion(stdout)
 	}
+	// -h/--help is a request for usage only: it must never run the action
+	// (least of all update, apply, backup or restore). It is handled here,
+	// before the store, locks, ssh or any command's own flags.
+	if text, ok := commandUsage[cmd]; ok && wantsHelp(rest) {
+		fmt.Fprintln(stdout, strings.TrimRight(text, "\n"))
+		return nil
+	}
 	if cmd == "menu" {
 		if ff.json {
 			return errors.New("--json is only for list, status, doctor, version and hosts")
@@ -234,6 +241,60 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		return runFleet(target, cmd, rest, wantJSON, stdout)
 	}
 	return runLocal(cmd, rest, wantJSON, stdin, stdout)
+}
+
+// wantsHelp reports whether the arguments ask for help (-h, --help or
+// Go's single-dash -help), wherever they appear after the command.
+func wantsHelp(args []string) bool {
+	for _, a := range args {
+		switch a {
+		case "-h", "--help", "-help":
+			return true
+		}
+	}
+	return false
+}
+
+// commandUsage is the usage text of every command, printed for -h/--help
+// before anything is read, locked, launched or changed.
+var commandUsage = map[string]string{
+	"add":         "usage: reflux add <name> [--transport <type>] --url <document-url> [--no-apply] [--expires <when>] [--note <text>]",
+	"list":        "usage: reflux list",
+	"show":        "usage: reflux show <name> [--png <file>]",
+	"pause":       "usage: reflux pause <name>",
+	"resume":      "usage: reflux resume <name>",
+	"expire":      "usage: reflux expire <name> <never|2026-12-31|30d|2w|12h>",
+	"rename":      "usage: reflux rename <name> <new-name>",
+	"docs":        "usage: reflux docs <name> [add <url|pool> | remove <n>]",
+	"requests":    "usage: reflux requests [approve|reject|block|forget <id|@user>] [--expires +30|never]",
+	"invite":      "usage: reflux invite [--expires +30|+90|never] [--note <who>] [--client <name>] | list | revoke <code>",
+	"pool":        "usage: reflux pool [add <url>... | check | recheck [<url>...]]",
+	"cups":        "usage: reflux cups [on | off | add <name> | remove <name>]",
+	"mailru":      "usage: reflux mailru [status | login [file] | check]",
+	"telemost":    "usage: reflux telemost [status | login | create [--no-apply] [<client>] | renew [--no-apply] <client> | vp8 <client> [kf|frame|auto]]",
+	"vkteams":     "usage: reflux vkteams [status [--probe] [<client>] | create [--no-apply] [<client>] | renew [--no-apply] <client> [<n>]]",
+	"jitsi":       "usage: reflux jitsi [status [--probe] [<client>] | instances [--check] | check <url> | create [--no-apply] [<client>] | renew [--no-apply] <client> [<n>]]",
+	"revoke":      "usage: reflux revoke <name> [--yes]",
+	"apply":       "usage: reflux apply [--dry-run]",
+	"update":      "usage: reflux update",
+	"restart":     "usage: reflux restart [name]",
+	"heal":        "usage: reflux heal",
+	"status":      "usage: reflux status",
+	"doctor":      "usage: reflux doctor [--json]",
+	"speedtest":   "usage: reflux speedtest",
+	"gateway":     gatewayUsage,
+	"bot":         botUsage,
+	"web":         webUsage,
+	"logs":        "usage: reflux logs <name|egress> [--follow]",
+	"client-logs": "usage: reflux client-logs [<name> [last | <file>]]",
+	"debug":       "usage: reflux debug [<name> [0-3]]",
+	"backup":      "usage: reflux backup [list | install [--dir <dir>] [--keep <n>]]",
+	"restore":     "usage: reflux restore <backup> [--yes]",
+	"setup":       "usage: reflux setup [--check]",
+	"board":       "usage: reflux board show <name> | add <name> <hash> | remove <name> <hash> | up <name> <hash> | check <name> | report <name> | invite <name> | publish <name> | sync [<name>]",
+	"version":     "usage: reflux version [--json]",
+	"hosts":       "usage: reflux hosts [--json]",
+	"menu":        "usage: reflux menu",
 }
 
 func printVersion(stdout io.Writer) error {
