@@ -25,12 +25,17 @@ Classic profiles (one carrier, as the app has always started them):
   (`OpenFluxTunWritePacket` / `OpenFluxTunReadPacket`, `OpenFluxPacketTunnelConnected`,
   `OpenFluxStopPacketTunnel`, `OpenFluxSetTunnelUDP`, `OpenFluxSetGeositeDirect`,
   `OpenFluxDrainDirectIPs`).
+- `OpenFluxTunMTU(transportType)` — the tunnel MTU rule for this profile: `0` keeps the
+  app's own MTU, otherwise the packet tunnel uses `min(own, value)`. It is 1150 when
+  Telemost is the top carrier, so one IPv4 packet crosses Telemost as one fragment
+  (RTP packet) instead of two.
 
 Session profiles (several carriers, what a node's openflux:// link describes):
 - `OpenFluxShareDecode(link)` → `{"config","context","session"}`: `session` is the
   profile, ready for `OpenFluxStartSession(session, secret, socksAddr)` or
   `OpenFluxStartSessionPacketTunnel(session, secret)`. Do not interpret the link in
   Swift: the context and carrier names in it must reach the core unchanged.
+- `OpenFluxSessionTunMTU(session)` — the same tunnel MTU rule for a session profile.
 - `OpenFluxShareEncode(configJSON)` → `{"link","config","context"}`: the core fills in
   the context and drops defaults, so the link is the one every client makes.
 - On failure both return `{"error","code","param"}`: `code` (`share.Code*`, e.g.

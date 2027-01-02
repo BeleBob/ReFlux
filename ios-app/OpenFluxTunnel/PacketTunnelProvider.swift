@@ -49,7 +49,15 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         // of looping back into it.
         ipv4.excludedRoutes = Self.bypassRoutes
         settings.ipv4Settings = ipv4
-        settings.mtu = 1500
+        // The interface's usual MTU is 1500. The core lowers it for a
+        // Telemost profile (1150): one IPv4 packet of that size fits one
+        // Telemost stripe piece, i.e. one fragment in one RTP packet,
+        // instead of being cut across two (min keeps a smaller own MTU).
+        let ownMtu = 1500
+        let rule = Int(transport.withCString { tt in
+            OpenFluxTunMTU(UnsafeMutablePointer(mutating: tt))
+        })
+        settings.mtu = rule > 0 ? min(ownMtu, rule) : ownMtu
         // A benign in-tunnel DNS address: queries to it are captured and
         // answered locally over DoT (the real resolvers are excluded above).
         let dns = NEDNSSettings(servers: ["198.18.0.1"])
