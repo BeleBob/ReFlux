@@ -31,6 +31,7 @@ USAGE
   reflux version           the release, the commit and the images in use
   reflux hosts [--json]    fleet hosts from fleet.json: reachability and the
                            version of reflux on each
+  reflux menu              interactive menu (plain reflux on a terminal too)
   reflux add <name> --transport <type> --url <document-url> [--expires <when>] [--note <text>]
   reflux list
   reflux show <name> [--png <file>]
@@ -169,6 +170,11 @@ func main() {
 }
 
 func run(args []string, stdin io.Reader, stdout io.Writer) error {
+	// Plain `reflux` on a terminal is the menu; anywhere else (pipes, scripts)
+	// it stays the usage text.
+	if len(args) == 0 && isCharDevice(stdin) && isCharDevice(stdout) {
+		return runMenu(stdin, stdout)
+	}
 	ff, cmd, rest, err := takeFleetFlags(args)
 	if err != nil {
 		return err
@@ -179,6 +185,18 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 	if cmd == "--version" {
 		return printVersion(stdout)
+	}
+	if cmd == "menu" {
+		if ff.json {
+			return errors.New("--json is only for list, status, doctor, version and hosts")
+		}
+		if ff.host != "" || ff.all {
+			return errors.New("menu shows the fleet itself; --host and --all are not used with it")
+		}
+		if len(rest) != 0 {
+			return errors.New("usage: reflux menu")
+		}
+		return runMenu(stdin, stdout)
 	}
 	wantJSON := ff.json
 	if jsonCommand[cmd] && len(rest) > 0 && rest[len(rest)-1] == "--json" {
