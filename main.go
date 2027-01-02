@@ -213,6 +213,15 @@ func contextSources(specs []transportSpec) []transport.ContextSource {
 	return out
 }
 
+// clientTunMTU is the gVisor stack MTU of the SOCKS5/HTTP-proxy client: the
+// Telemost single-piece rule (transport.TunMTU), 0 keeping the stack
+// default. It applies to that client only: Telemost does not run under
+// --inbound=tun (main refuses it before the client starts), so the TUN
+// clients keep their own MTU.
+func clientTunMTU(specs []transportSpec) uint32 {
+	return uint32(transport.TunMTU(contextSources(specs)))
+}
+
 // managerRefreshLoop periodically asks the exit node for a fresh cookie jar.
 // Runs on the client side only, when --transports or --negotiate is set.
 func managerRefreshLoop(m *manager.Manager) {
@@ -1303,7 +1312,7 @@ DEPRECATED (removed in v2)
 		}
 		runExit(trans, exitMode)
 	case roleClient:
-		runClient(trans, *inbound, *socksAddr, *httpProxyAddr, exitMode)
+		runClient(trans, *inbound, *socksAddr, *httpProxyAddr, exitMode, clientTunMTU(specs))
 	default:
 		log.Fatalf("unhandled role %q", *role)
 	}
@@ -1475,7 +1484,7 @@ func streamStatusLoop(srv *ipc.Server, p *streamproxy.Proxy) {
 	}
 }
 
-func runClient(trans transport.Transport, inbound, socksAddr, httpProxyAddr string, exitMode tunnel.ExitMode) {
+func runClient(trans transport.Transport, inbound, socksAddr, httpProxyAddr string, exitMode tunnel.ExitMode, tunMTU uint32) {
 	switch inbound {
 	case inboundTUN:
 		runClientTUN(trans)
@@ -1486,6 +1495,10 @@ func runClient(trans transport.Transport, inbound, socksAddr, httpProxyAddr stri
 		tun := tunnel.NewTCPTunnelMode(trans, false, exitMode)
 		if err := tun.Err(); err != nil {
 			log.Fatal(err)
+		}
+		if tunMTU > 0 {
+			tun.SetMTU(tunMTU)
+			log.Printf("Tunnel MTU %d (Telemost single piece; TELEMOST_TUN_MTU overrides)", tunMTU)
 		}
 		if httpProxyAddr != "" {
 			ln, err := net.Listen("tcp", httpProxyAddr)
