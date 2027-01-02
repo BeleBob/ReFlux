@@ -14,6 +14,23 @@ type unusedDialer struct{}
 
 func (unusedDialer) DialTCP(string) (net.Conn, error) { return nil, nil }
 
+// Addr is nil before Bind and the bound address afterwards, so a server
+// listening on port 0 can be reached.
+func TestSOCKS5ServerAddr(t *testing.T) {
+	server := NewSOCKS5Server("127.0.0.1:0", unusedDialer{})
+	if addr := server.Addr(); addr != nil {
+		t.Fatalf("Addr before Bind = %v, want nil", addr)
+	}
+	if err := server.Bind(); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	defer server.Close()
+	addr, ok := server.Addr().(*net.TCPAddr)
+	if !ok || !addr.IP.IsLoopback() || addr.Port == 0 {
+		t.Fatalf("Addr after Bind = %v, want a loopback address with a port", server.Addr())
+	}
+}
+
 type echoDialer struct{ addr string }
 
 func (d echoDialer) DialTCP(string) (net.Conn, error) { return net.Dial("tcp", d.addr) }
@@ -377,7 +394,7 @@ func TestUDPAssociateRoundTrip(t *testing.T) {
 	if err := server.Bind(); err != nil {
 		t.Fatalf("bind SOCKS: %v", err)
 	}
-	serverAddr := server.listener.Addr().String()
+	serverAddr := server.Addr().String()
 	go func() { _ = server.Start() }()
 	defer server.Close()
 

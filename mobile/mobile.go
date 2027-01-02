@@ -41,6 +41,9 @@ type packetClient struct {
 	mu        sync.Mutex
 	running   bool
 	transport transport.Transport
+	// tunnelProxy is the loopback SOCKS5 proxy over the Session tunnel
+	// (TunnelProxyAddr), created on first use and closed by Stop.
+	tunnelProxy *tunnelProxy
 	// gen counts starts and stops: a start that Stop overtook while it
 	// was in Start stops its own transport.
 	gen     uint64
@@ -395,12 +398,17 @@ func Stop() {
 	standby.clear()
 	client.mu.Lock()
 	trans := client.transport
+	tunnelProxy := client.tunnelProxy
 	wasRunning := client.running || trans != nil
 	client.running = false
 	client.gen++
 	client.transport = nil
+	client.tunnelProxy = nil
 	client.packets = nil
 	client.mu.Unlock()
+	if tunnelProxy != nil {
+		tunnelProxy.Close()
+	}
 	detachCaptcha()
 	CancelCaptcha()
 	setConfigProfile(nil)

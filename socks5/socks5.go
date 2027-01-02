@@ -93,6 +93,17 @@ func (s *SOCKS5Server) Bind() error {
 	return nil
 }
 
+// Addr returns the bound listener's address after Bind or Start (useful
+// when listening on port 0), or nil before the listener is bound.
+func (s *SOCKS5Server) Addr() net.Addr {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.listener == nil {
+		return nil
+	}
+	return s.listener.Addr()
+}
+
 func (s *SOCKS5Server) Start() error {
 	if err := s.Bind(); err != nil {
 		return err
