@@ -333,6 +333,24 @@ func ApplyConfigOffer(offerJSON string) string {
 	}.json()
 }
 
+// mergeLocalParams keeps local carrier parameters (set by the app, not by
+// the exit's link, such as Telemost park_last) when an offer describes the
+// same carrier without them. A parameter the offer names stays the offer's.
+func mergeLocalParams(prev, next map[string]interface{}) map[string]interface{} {
+	if len(prev) == 0 {
+		return next
+	}
+	if next == nil {
+		next = make(map[string]interface{}, len(prev))
+	}
+	for k, v := range prev {
+		if _, ok := next[k]; !ok {
+			next[k] = v
+		}
+	}
+	return next
+}
+
 // specEqual compares two carriers of a profile.
 func specEqual(a, b sessionSpec) bool {
 	if a.Name != b.Name || a.Type != b.Type || a.URL != b.URL ||
@@ -380,6 +398,9 @@ func applyConfigSpecs(p *configProfile, specs []sessionSpec, specsJSON string, a
 	var todo []carrierBuild
 	for _, s := range specs {
 		prev, ok := old[s.Name]
+		if ok {
+			s.Params = mergeLocalParams(prev.Params, s.Params)
+		}
 		if ok && specEqual(prev, s) {
 			continue
 		}

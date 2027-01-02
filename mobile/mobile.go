@@ -107,12 +107,47 @@ func takeLogs() []logLine {
 // "legacy" (per-packet LZ4; both peers must agree). It returns an empty
 // string on success and a user-readable error on failure.
 func Start(transportType, documentURL, encryptionSecret, codec, maxToken, maxUid string) string {
+	return StartWithParams(transportType, documentURL, encryptionSecret, codec, maxToken, maxUid, "")
+}
+
+// StartWithParams is Start with carrier parameters given as a JSON object
+// (for example {"park_last":"300"}). Explicit parameters override the phone
+// defaults; an empty string leaves them as before.
+func StartWithParams(transportType, documentURL, encryptionSecret, codec, maxToken, maxUid, paramsJSON string) string {
 	if msg := validateClassic(transportType, documentURL, encryptionSecret, false); msg != "" {
 		return msg
 	}
+	extra, err := parseCarrierParams(paramsJSON)
+	if err != nil {
+		return err.Error()
+	}
 	return startPacket(func() (transport.Transport, error) {
-		return classicTransport(transportType, documentURL, encryptionSecret, codec, maxToken, maxUid, false)
+		return classicTransport(transportType, documentURL, encryptionSecret, codec, maxToken, maxUid, extra, false)
 	})
+}
+
+// parseCarrierParams reads the optional carrier parameters of a classic
+// profile; empty or "{}" means none.
+func parseCarrierParams(paramsJSON string) (map[string]interface{}, error) {
+	if strings.TrimSpace(paramsJSON) == "" {
+		return nil, nil
+	}
+	var out map[string]interface{}
+	if err := json.Unmarshal([]byte(paramsJSON), &out); err != nil {
+		return nil, fmt.Errorf("параметры транспорта: %w", err)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// mergeCarrierParams puts explicit profile params over the carrier's base
+// params.
+func mergeCarrierParams(params, extra map[string]interface{}) {
+	for k, v := range extra {
+		params[k] = v
+	}
 }
 
 // StartSession connects the packet transport in Session mode (the CLI's
@@ -260,12 +295,13 @@ func validateClassic(transportType, documentURL, encryptionSecret string, exit b
 // only classic is possible. Either way the codec is the preferred framing,
 // not a requirement: both are accepted and the other one is tried when the
 // peer stays silent.
-func classicTransport(transportType, documentURL, encryptionSecret, codec, maxToken, maxUid string, exit bool) (transport.Transport, error) {
+func classicTransport(transportType, documentURL, encryptionSecret, codec, maxToken, maxUid string, extra map[string]interface{}, exit bool) (transport.Transport, error) {
 	if transportType == "" {
 		transportType = "yandex"
 	}
 	appendLog(fmt.Sprintf("[ANDROID] Запуск транспорта %s", transportType))
 	params := classicParams(transportType, documentURL, maxToken, maxUid)
+	mergeCarrierParams(params, extra)
 	if encryptionSecret != "" {
 		specs, err := json.Marshal([]sessionSpec{{
 			Name: transportType, Type: transportType, URL: documentURL, Priority: 100, Params: params,

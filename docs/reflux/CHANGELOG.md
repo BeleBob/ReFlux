@@ -118,6 +118,23 @@
   трафика в простое: комната cups.online не шлёт свой `shared_editor_ping`,
   пока она отправляла или получала данные в последний интервал keep-alive.
   По умолчанию выключен (keep-alive уходит как раньше).
+- `reflux` управляет несколькими серверами из одной машины: `fleet.json`
+  (`~/.config/reflux/fleet.json` или `REFLUX_FLEET`, права `0600`, без
+  секретов) перечисляет хосты (`ssh`, `sudo_user`, `bin`, `home`, `role`) и
+  `default`. Хост выбирается `--host`, `--all`, `--local` или `REFLUX_HOST`;
+  по ssh (`BatchMode`, `ConnectTimeout=8`, `StrictHostKeyChecking=yes`, `sudo
+  -n -u`, `REFLUX_HOME`) делегируются `list`, `status`, `doctor`, `version`,
+  `pause`, `resume`, `expire`, `rename`, `restart`, `heal`, `apply`,
+  `update`, `gateway`, `debug`, `cups on|off|add|remove`, `telemost vp8`,
+  `docs remove` — аргументы проверяются локально и передаются в одинарных
+  кавычках, URL и секреты в командную строку не попадают. Остальные команды
+  работают только локально и подсказывают ssh-команду. `reflux hosts [--json]`
+  показывает настройку, доступность и версию `reflux` на хостах. У `list`,
+  `status`, `doctor`, `version` и `hosts` есть `--json` (до или после
+  команды); `--all --json` опрашивает хосты параллельно в `{"hosts":[…]}`
+  (ошибка хоста — `{host, ok:false, error}`), `doctor --json` возвращает
+  ненулевой код при FAIL. В JSON нет URL, ключей, контекста, документов,
+  Telegram, досок и channel id клиентов.
 
 ### Исправлено
 - Полоса, по которой давно ничего не подтверждено (например, клиент ушёл, а

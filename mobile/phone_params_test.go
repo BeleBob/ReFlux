@@ -33,3 +33,28 @@ func TestPhoneParamsTelemostDefaults(t *testing.T) {
 		t.Errorf("direct params changed: %v", got)
 	}
 }
+
+// Explicit carrier params from a classic profile reach the carrier and win
+// over the phone defaults; local params survive a ConfigOffer hot-swap.
+func TestCarrierParamsMerge(t *testing.T) {
+	if extra, err := parseCarrierParams(""); err != nil || extra != nil {
+		t.Fatalf("empty params = %v, %v", extra, err)
+	}
+	if _, err := parseCarrierParams("{bad"); err == nil {
+		t.Fatal("broken params accepted")
+	}
+	extra, err := parseCarrierParams(`{"park_last":"300"}`)
+	if err != nil || extra["park_last"] != "300" {
+		t.Fatalf("params = %v, %v", extra, err)
+	}
+	p := classicParams("telemost", "https://telemost.yandex.ru/j/1", "", "")
+	mergeCarrierParams(p, extra)
+	if p["park_last"] != "300" {
+		t.Fatalf("classic params = %v", p)
+	}
+	merged := mergeLocalParams(map[string]interface{}{"park_last": "300", "idle_park": "60"},
+		map[string]interface{}{"idle_park": "120"})
+	if merged["park_last"] != "300" || merged["idle_park"] != "120" {
+		t.Fatalf("mergeLocalParams = %v", merged)
+	}
+}

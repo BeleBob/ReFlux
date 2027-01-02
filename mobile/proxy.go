@@ -44,11 +44,21 @@ type proxyState struct {
 // Android "Маршрутизация" settings tab) of domains to dial directly instead
 // of through the tunnel; pass "" for none.
 func StartProxy(transportType, documentURL, encryptionSecret, codec, maxToken, maxUid, listenAddr, username, password, bypassDomains string) string {
+	return StartProxyWithParams(transportType, documentURL, encryptionSecret, codec, maxToken, maxUid, listenAddr, username, password, bypassDomains, "")
+}
+
+// StartProxyWithParams is StartProxy with carrier parameters as a JSON
+// object, like StartWithParams.
+func StartProxyWithParams(transportType, documentURL, encryptionSecret, codec, maxToken, maxUid, listenAddr, username, password, bypassDomains, paramsJSON string) string {
 	if msg := validateClassic(transportType, documentURL, encryptionSecret, false); msg != "" {
 		return msg
 	}
+	extra, err := parseCarrierParams(paramsJSON)
+	if err != nil {
+		return err.Error()
+	}
 	return startProxyWith(func() (transport.Transport, error) {
-		return classicTransport(transportType, documentURL, encryptionSecret, codec, maxToken, maxUid, false)
+		return classicTransport(transportType, documentURL, encryptionSecret, codec, maxToken, maxUid, extra, false)
 	}, listenAddr, username, password, bypassDomains)
 }
 
