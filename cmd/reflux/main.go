@@ -243,12 +243,12 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	return runLocal(cmd, rest, wantJSON, stdin, stdout)
 }
 
-// wantsHelp reports whether the arguments ask for help (-h, --help or
+// wantsHelp reports whether the arguments ask for help (-h, --h, --help or
 // Go's single-dash -help), wherever they appear after the command.
 func wantsHelp(args []string) bool {
 	for _, a := range args {
 		switch a {
-		case "-h", "--help", "-help":
+		case "-h", "--h", "--help", "-help":
 			return true
 		}
 	}
@@ -306,16 +306,18 @@ func printVersion(stdout io.Writer) error {
 
 // localNoArgs are local commands that take no arguments: trailing flags
 // are refused rather than silently ignored, so a global flag put after the
-// command cannot make it run locally by mistake.
+// command cannot make it run locally by mistake (and a typo like
+// `update --dry-run` never starts the update).
 var localNoArgs = map[string]bool{
 	"list": true, "status": true, "doctor": true, "heal": true, "version": true,
+	"update": true, "speedtest": true,
 }
 
 // runLocal runs a command on this machine (the fleet not selected).
 func runLocal(cmd string, rest []string, wantJSON bool, stdin io.Reader, stdout io.Writer) error {
 	if len(rest) > 0 && localNoArgs[cmd] {
-		return fmt.Errorf("%s takes no arguments; global flags go before the command: reflux [--host H | --all | --local] [--json] %s",
-			cmd, cmd)
+		return fmt.Errorf("%s takes no arguments; global flags go before the command: reflux [--host H | --all | --local] [--json] %s (see reflux %s --help)",
+			cmd, cmd, cmd)
 	}
 	if cmd == "version" {
 		if wantJSON {

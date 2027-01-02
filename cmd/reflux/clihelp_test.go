@@ -86,7 +86,7 @@ func TestHelpForEveryCommand(t *testing.T) {
 		{"menu"},
 	}
 	for _, base := range commands {
-		for _, flag := range []string{"--help", "-h"} {
+		for _, flag := range []string{"--help", "-h", "--h"} {
 			args := append(append([]string(nil), base...), flag)
 			var out strings.Builder
 			if err := run(args, strings.NewReader(""), &out); err != nil {
@@ -114,5 +114,42 @@ func TestHelpForEveryCommand(t *testing.T) {
 	if err := run([]string{"bogus", "--help"}, strings.NewReader(""), &out); err == nil ||
 		!strings.Contains(err.Error(), "unknown command") {
 		t.Errorf("bogus --help: %v", err)
+	}
+}
+
+// Extra arguments to update/speedtest (and the other no-argument commands)
+// are refused with a hint instead of silently starting the action.
+func TestNoArgCommandsRejectExtraArguments(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("REFLUX_HOME", home)
+	t.Setenv("REFLUX_FLEET", filepath.Join(t.TempDir(), "missing.json"))
+	calls := fakeDocker(t, "")
+	for _, args := range [][]string{
+		{"update", "--dry-run"},
+		{"update", "--force"},
+		{"speedtest", "--dry-run"},
+		{"speedtest", "extra"},
+		{"heal", "--dry-run"},
+		{"list", "--host", "edge"},
+	} {
+		var out strings.Builder
+		err := run(args, strings.NewReader(""), &out)
+		if err == nil {
+			t.Errorf("%q: accepted, the command ran", args)
+			continue
+		}
+		if !strings.Contains(err.Error(), "global flags go before the command") ||
+			!strings.Contains(err.Error(), "--help") {
+			t.Errorf("%q: error lacks the hint: %v", args, err)
+		}
+		if out.Len() != 0 {
+			t.Errorf("%q: wrote output: %q", args, out.String())
+		}
+	}
+	if len(*calls) != 0 {
+		t.Errorf("refused arguments still ran docker: %q", *calls)
+	}
+	if entries, err := os.ReadDir(home); err != nil || len(entries) != 0 {
+		t.Errorf("refused arguments touched REFLUX_HOME: %v (%v)", entries, err)
 	}
 }
