@@ -1118,7 +1118,7 @@ func (ui *menuUI) confirmAccess(client string) (yes, quit bool) {
 		"Ссылка и ключ дают доступ к каналу; в журнал они не пишутся.",
 	}
 	for {
-		ui.draw(renderPanelFrame(&ui.model, "ССЫЛКА / QR · ПОДТВЕРЖДЕНИЕ", lines, "y — показать · q — назад", ui.pal))
+		ui.draw(renderPanelFrame(&ui.model, "ССЫЛКА / QR · ПОДТВЕРЖДЕНИЕ", lines, "y/д — показать · q — назад", ui.pal))
 		ev := ui.keys.read(0)
 		if ev.kind == keyEOF {
 			return false, false

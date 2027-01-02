@@ -371,6 +371,9 @@ func TestMenuAccessNeedsConfirmation(t *testing.T) {
 		if !strings.Contains(out, "Показать ссылку и ключ клиента phone?") {
 			t.Errorf("confirmation question missing:\n%s", out)
 		}
+		if !strings.Contains(out, "y/д — показать · q — назад") {
+			t.Errorf("confirmation footer does not name y/д:\n%s", out)
+		}
 	})
 	t.Run("confirmed shows the link", func(t *testing.T) {
 		fb := newFakeMenu()
