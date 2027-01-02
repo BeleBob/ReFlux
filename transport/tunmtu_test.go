@@ -53,22 +53,33 @@ func TestTelemostTunMTU(t *testing.T) {
 }
 
 func TestTelemostTunMTUEnvOverride(t *testing.T) {
+	if minTunMTU != 576 || maxTunMTU != 65000 {
+		t.Fatalf("rule bounds min/max = %d/%d, want 576/65000 (the IPv4 minimum and TunnelLinkEndpoint.SetMTU's ceiling)", minTunMTU, maxTunMTU)
+	}
 	specs := []ContextSource{{Type: "telemost", Priority: 120}, {Type: "mailru", Priority: 50}}
-	t.Setenv("TELEMOST_TUN_MTU", "0")
-	if got := TunMTU(specs); got != 0 {
-		t.Fatalf("TELEMOST_TUN_MTU=0: TunMTU = %d, want 0 (rule off)", got)
-	}
-	t.Setenv("TELEMOST_TUN_MTU", "1400")
-	if got := TunMTU(specs); got != 1400 {
-		t.Fatalf("TELEMOST_TUN_MTU=1400: TunMTU = %d, want 1400", got)
-	}
-	// The override only speaks when the rule applies.
-	if got := TunMTU([]ContextSource{{Type: "mailru", Priority: 100}}); got != 0 {
-		t.Fatalf("non-Telemost profile with TELEMOST_TUN_MTU=1400: TunMTU = %d, want 0", got)
-	}
-	t.Setenv("TELEMOST_TUN_MTU", "not-a-number")
-	if got := TunMTU(specs); got != TelemostTunMTU {
-		t.Fatalf("bad TELEMOST_TUN_MTU: TunMTU = %d, want %d", got, TelemostTunMTU)
+	other := []ContextSource{{Type: "mailru", Priority: 100}}
+	for _, tc := range []struct {
+		value string
+		want  int
+	}{
+		{"1400", 1400}, // a valid override replaces 1150
+		{"576", 576},
+		{"65000", 65000},
+		{"575", TelemostTunMTU}, // below the IPv4 minimum: ignored
+		{"65001", TelemostTunMTU},
+		{"0", TelemostTunMTU},
+		{"-1", TelemostTunMTU},
+		{"not-a-number", TelemostTunMTU},
+		{"", TelemostTunMTU},
+	} {
+		t.Setenv("TELEMOST_TUN_MTU", tc.value)
+		if got := TunMTU(specs); got != tc.want {
+			t.Errorf("TELEMOST_TUN_MTU=%q: TunMTU = %d, want %d", tc.value, got, tc.want)
+		}
+		// The override only speaks when the rule applies.
+		if got := TunMTU(other); got != 0 {
+			t.Errorf("TELEMOST_TUN_MTU=%q: non-Telemost profile TunMTU = %d, want 0", tc.value, got)
+		}
 	}
 }
 

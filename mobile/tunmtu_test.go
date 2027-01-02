@@ -84,9 +84,16 @@ func TestMobileTunMTU(t *testing.T) {
 			}
 		})
 	}
-	t.Setenv("TELEMOST_TUN_MTU", "0")
-	if got := TunMTU(`[{"name":"telemost","type":"telemost","priority":120}]`); got != 0 {
-		t.Fatalf("TELEMOST_TUN_MTU=0: TunMTU = %d, want 0", got)
+	const telemostSpecs = `[{"name":"telemost","type":"telemost","priority":120}]`
+	t.Setenv("TELEMOST_TUN_MTU", "1200")
+	if got := TunMTU(telemostSpecs); got != 1200 {
+		t.Fatalf("TELEMOST_TUN_MTU=1200: TunMTU = %d, want 1200", got)
+	}
+	for _, bad := range []string{"0", "575", "65001", "x"} {
+		t.Setenv("TELEMOST_TUN_MTU", bad)
+		if got := TunMTU(telemostSpecs); got != 1150 {
+			t.Fatalf("TELEMOST_TUN_MTU=%s: TunMTU = %d, want the rule's 1150", bad, got)
+		}
 	}
 }
 

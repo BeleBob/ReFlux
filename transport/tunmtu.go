@@ -31,6 +31,16 @@ const (
 	gcmTagSize   = 16
 )
 
+// minTunMTU and maxTunMTU bound a tunnel MTU the rule may return: the IPv4
+// minimum (RFC 791) and the largest value TunnelLinkEndpoint.SetMTU accepts
+// (tunnel/endpoint.go). A TELEMOST_TUN_MTU outside this range, or not a
+// number, is ignored: a client applying min(its own MTU, the rule) must
+// never get a value that would break its interface.
+const (
+	minTunMTU = 576
+	maxTunMTU = 65000
+)
+
 // telemostFrameOverhead is what one tunnel IPv4 packet gains before it
 // reaches a stripe piece: the Session envelope (control.EnvelopeSize), the
 // batch header and the record length (framing.go), and the AES-GCM header,
@@ -58,9 +68,9 @@ func TelemostPieceIPv4Budget() int { return stripePieceBytes - telemostFrameOver
 // the CLI applies it to the gVisor stack of the SOCKS5 client. The TUN
 // clients are left alone because Telemost does not run under --inbound=tun.
 //
-// TELEMOST_TUN_MTU overrides the value when the rule applies: a positive
-// number replaces TelemostTunMTU, 0 turns the rule off (the client keeps
-// its default MTU). Unset or invalid keeps TelemostTunMTU.
+// TELEMOST_TUN_MTU overrides the value when the rule applies: a valid MTU
+// (minTunMTU..maxTunMTU, 576..65000) replaces TelemostTunMTU. Unset,
+// invalid, out-of-range or garbage keeps TelemostTunMTU.
 func TunMTU(specs []ContextSource) int {
 	top := 0
 	topTelemost := false
@@ -83,14 +93,14 @@ func TunMTU(specs []ContextSource) int {
 }
 
 // telemostTunMTUOverride reads TELEMOST_TUN_MTU: (value, true) when it is
-// set to a non-negative number.
+// set to a valid MTU (minTunMTU..maxTunMTU).
 func telemostTunMTUOverride() (int, bool) {
 	v, ok := os.LookupEnv("TELEMOST_TUN_MTU")
 	if !ok {
 		return 0, false
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil || n < 0 {
+	if err != nil || n < minTunMTU || n > maxTunMTU {
 		return 0, false
 	}
 	return n, true
