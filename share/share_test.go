@@ -84,6 +84,44 @@ func TestVKTeamsLink(t *testing.T) {
 	}
 }
 
+// A Jitsi room link is shared like a Telemost meeting and a VK Teams room:
+// both ends join as guests, and no account or token of the owner's travels
+// in the link. A Session link carries it next to another document.
+func TestJitsiLink(t *testing.T) {
+	room := "https://meet.mirox.chat/room-0123456789abcdef0123456789abcdef"
+	c := Config{Name: "Jitsi", Transports: []Transport{{Type: "jitsi", URL: room}}}
+	link, err := Encode(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Decode(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Transports) != 1 || got.Transports[0] != c.Transports[0] {
+		t.Fatalf("round trip changed the config: %+v", got)
+	}
+	if !Shareable("jitsi") {
+		t.Error("jitsi must be shareable")
+	}
+	multi := Config{Name: "Session", Negotiate: true, Secret: "0123456789abcdef", Context: "https://cloud.mail.ru/public/AbCd/EfGh",
+		Transports: []Transport{
+			{Type: "mailru", URL: "https://cloud.mail.ru/public/AbCd/EfGh", Priority: 100},
+			{Type: "jitsi", URL: room, Priority: 50},
+		}}
+	link, err = Encode(multi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = Decode(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Transports) != 2 || got.Transports[1] != multi.Transports[1] || got.Context != multi.Context {
+		t.Fatalf("session round trip = %+v", got)
+	}
+}
+
 func TestValidateRejects(t *testing.T) {
 	for name, mutate := range map[string]func(*Config){
 		"no transports":             func(c *Config) { c.Transports = nil },

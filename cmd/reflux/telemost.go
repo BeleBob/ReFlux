@@ -63,6 +63,8 @@ func transportLabel(l lang, transport string) string {
 		return tr(l, "ui.doc.telemost")
 	case vkteamsType:
 		return tr(l, "ui.doc.vkteams")
+	case jitsiType:
+		return tr(l, "ui.doc.jitsi")
 	}
 	return transport
 }

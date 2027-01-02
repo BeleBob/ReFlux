@@ -13,6 +13,7 @@ import (
 
 	"github.com/p1neappleXpress/OpenFlux/share"
 	"github.com/p1neappleXpress/OpenFlux/transport"
+	"github.com/p1neappleXpress/OpenFlux/transport/jitsi"
 )
 
 // ChannelTransport is one of a channel's carriers besides direct, which
@@ -22,8 +23,8 @@ type ChannelTransport struct {
 	// through the older Yandex Docs transport), mailru (a Mail.ru public
 	// document), boards (a Yandex board open to guests), cupsonline
 	// (cups.online rooms), telemost (a Yandex Telemost conference), vkteams
-	// (a VK Teams call room link), avito (Avito Code rooms) or script (a
-	// signed .flux JS transport).
+	// (a VK Teams call room link), jitsi (a Jitsi Meet room link), avito
+	// (Avito Code rooms) or script (a signed .flux JS transport).
 	Type string `json:"type"`
 	// URL is the document link, a packed room list (cupsonline, avito), or
 	// a script's primary parameter.
@@ -53,8 +54,10 @@ func (t ChannelTransport) String() string {
 // Priority = 85. TODO: confirm Telemost's priority with the core's owner.
 // vkteams is 50 (standby, the same as direct) until the carrier lands:
 // node-install.sh does not write it yet, and the room has no priority above
-// the standing carriers before the 72 h room-lifetime test.
-var transportPriority = map[string]int{"vyandex": 100, "yandex": 95, "mailru": 90, "telemost": 85, "boards": 80, "avito": 75, "cupsonline": 70, "script": 60, "vkteams": 50}
+// the standing carriers before the 72 h room-lifetime test. jitsi is 50 for
+// the same reason (it is the same number as docPriority gives it in
+// cmd/reflux/jitsi.go); node-install.sh does not write it either.
+var transportPriority = map[string]int{"vyandex": 100, "yandex": 95, "mailru": 90, "telemost": 85, "boards": 80, "avito": 75, "cupsonline": 70, "script": 60, "vkteams": 50, "jitsi": 50}
 
 const directPriority = 50
 
@@ -131,6 +134,15 @@ func CheckTransports(ts []ChannelTransport) ([]ChannelTransport, error) {
 			if !vkteamsURL.MatchString(t.URL) {
 				return nil, errors.New("нужна ссылка на комнату VK Teams вида https://calls.myteam.mail.ru/join/…")
 			}
+		case "jitsi":
+			// The same rule as the core's NormalizeRoom: clean the link and
+			// store the canonical form (lower case host and room, one path
+			// segment), so there is one room-link rule, not two.
+			canon, err := jitsi.NormalizeRoom(cleanLink(t.URL))
+			if err != nil {
+				return nil, errors.New("нужна ссылка на комнату Jitsi вида https://<хост>/<комната> (строчные буквы, латиница, цифры, - и _)")
+			}
+			t.URL = canon
 		case "avito":
 			if !cupsRoomList.MatchString(t.URL) || len(t.URL) > 4096 {
 				return nil, errors.New("неверный список комнат Avito")

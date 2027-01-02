@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/p1neappleXpress/OpenFlux/transport/jitsi"
 	"github.com/p1neappleXpress/OpenFlux/transport/vkteams"
 )
 
@@ -91,7 +92,7 @@ var errVKTeamsNotReady = errors.New("the vkteams carrier is not available in thi
 // is not in the build, so a client that has one keeps working over its other
 // documents instead of taking its node down.
 func carrierReady(transport string) bool {
-	return transport != vkteamsType || vkteamsCarrierReady
+	return (transport != vkteamsType || vkteamsCarrierReady) && (transport != jitsiType || jitsiCarrierReady)
 }
 
 // usableDocs is c's documents this build runs, in order: vkteams rooms are
@@ -115,17 +116,24 @@ func errNoUsableDocs(c Client) error {
 
 func isVKTeams(d Doc) bool { return d.Transport == vkteamsType }
 
-// normalizeDoc puts a vkteams room link into its canonical join form; other
-// documents pass through unchanged.
+// normalizeDoc puts a vkteams room link into its canonical join form and a
+// jitsi room link into its canonical form; other documents pass through
+// unchanged.
 func normalizeDoc(d Doc) (Doc, error) {
-	if d.Transport != vkteamsType {
-		return d, nil
+	switch d.Transport {
+	case vkteamsType:
+		u, err := vkteams.NormalizeRoom(d.URL)
+		if err != nil {
+			return d, err
+		}
+		d.URL = u
+	case jitsiType:
+		u, err := jitsi.NormalizeRoom(d.URL)
+		if err != nil {
+			return d, err
+		}
+		d.URL = u
 	}
-	u, err := vkteams.NormalizeRoom(d.URL)
-	if err != nil {
-		return d, err
-	}
-	d.URL = u
 	return d, nil
 }
 

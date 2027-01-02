@@ -96,11 +96,14 @@ type docChange struct {
 	// VKTeams: the client's VK Teams room was replaced because its link was
 	// gone or it was due for rotation (vkteams.go, renewVKTeams).
 	VKTeams bool
-	Doc     Doc
-	Reason  string // the check's answer
-	Client  string // "" for a pool document
-	New     *Doc   // the replacement, nil when none was free
-	Err     error  // the client could not be changed
+	// Jitsi: the client's Jitsi room was replaced because its instance
+	// stopped answering the deep probe (jitsi.go, renewJitsi).
+	Jitsi  bool
+	Doc    Doc
+	Reason string // the check's answer
+	Client string // "" for a pool document
+	New    *Doc   // the replacement, nil when none was free
+	Err    error  // the client could not be changed
 }
 
 // checkDocs checks the clients' documents and the pool's free ones once,
@@ -247,6 +250,17 @@ func (s Store) checkTargets(now time.Time, only []string) ([]docChange, bool, er
 	// and must not probe or create rooms on the way.
 	if only == nil {
 		if renewed, rerr := s.renewVKTeams(now); len(renewed) > 0 {
+			for _, ch := range renewed {
+				changes = append(changes, ch)
+				changed = changed || ch.Err == nil
+			}
+		} else if err == nil && rerr != nil {
+			err = rerr
+		}
+		// Jitsi rooms: deep probes, the cold tracking and the replacement
+		// of a room whose instance stopped answering; the full round only,
+		// for the same reason as the VK Teams rooms above.
+		if renewed, rerr := s.renewJitsi(now); len(renewed) > 0 {
 			for _, ch := range renewed {
 				changes = append(changes, ch)
 				changed = changed || ch.Err == nil

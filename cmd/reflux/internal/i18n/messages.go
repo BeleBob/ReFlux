@@ -758,4 +758,16 @@ var Messages = map[string][2]string{
 	"clients.vkteams.dead":        {"vkteams: %s's room is gone (link_unknown) — reflux vkteams renew %s", "vkteams: комната %s исчезла (link_unknown) — reflux vkteams renew %s"},
 	"clients.vkteams.refused":     {"vkteams: %s's room cannot be joined (%s) — the service refuses rooms or guests; it has to let guests in again", "vkteams: в комнату %s не пускают (%s) — сервис отказывает в комнатах или гостях; нужно, чтобы гостей снова пускали"},
 	"clients.vkteams.renewfailed": {"vkteams: could not replace %s's room: %s", "vkteams: не удалось заменить комнату %s: %s"},
+
+	// jitsi
+	"ui.doc.jitsi":              {"🎥 Jitsi", "🎥 Jitsi"},
+	"docs.jitsi.renewed":        {"%s: new Jitsi room — the old one stopped working", "%s: новая комната Jitsi — старая перестала работать"},
+	"docs.jitsi.failed":         {"%s: could not replace the Jitsi room: %s", "%s: не удалось заменить комнату Jitsi: %s"},
+	"clients.jitsi":             {"jitsi: %d client(s) with a room", "jitsi: клиентов с комнатой: %d"},
+	"clients.jitsi.none":        {"jitsi: no clients with a room", "jitsi: нет клиентов с комнатой"},
+	"clients.jitsi.offline":     {"jitsi: %s: the client is not online — the room is not judged", "jitsi: %s: клиент не онлайн — комната не оценивается"},
+	"clients.jitsi.cold":        {"jitsi: %s: the client is online, but the room carries no traffic for %s — make sure the app is updated (an app that does not know the jitsi type cannot use the room), or the room is dead; check: reflux jitsi status --probe %s", "jitsi: %s: клиент онлайн, а комната не несёт трафик %s — убедитесь, что приложение обновлено (приложение, не знающее тип jitsi, комнату не использует), или комната мертва; проверьте: reflux jitsi status --probe %s"},
+	"clients.jitsi.dead":        {"jitsi: %s's room is not usable (%s) — reflux jitsi renew %s", "jitsi: комната %s не работает (%s) — reflux jitsi renew %s"},
+	"clients.jitsi.renewfailed": {"jitsi: could not replace %s's room: %s", "jitsi: не удалось заменить комнату %s: %s"},
+	"jitsi.instances.none":      {"jitsi: no Jitsi instance answered the deep probe — rooms stay as they are until one does; check: reflux jitsi instances --check", "jitsi: ни один инстанс Jitsi не прошёл глубокую проверку — комнаты не меняются, пока не ответит хоть один; проверьте: reflux jitsi instances --check"},
 }

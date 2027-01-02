@@ -290,3 +290,45 @@ func TestChannelMode(t *testing.T) {
 		t.Error("a bad mode is refused before it reaches the server")
 	}
 }
+
+// A jitsi room link is cleaned and normalised by the core's own rule
+// (NormalizeRoom): lower case host and room, no trailing slash. Its
+// priority is 50, the same number docPriority gives it (standby below the
+// documents and Telemost); SessionContext therefore picks mailru when both
+// are present.
+func TestCheckTransportsJitsi(t *testing.T) {
+	got, err := CheckTransports([]ChannelTransport{
+		{Type: "jitsi", URL: "  https://Meet.Example.ORG/Room-ABCDEF123456/ "},
+		{Type: "mailru", URL: testMailru},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const canon = "https://meet.example.org/room-abcdef123456"
+	if len(got) != 2 || got[0].Type != "mailru" || got[1].Type != "jitsi" || got[1].URL != canon {
+		t.Fatalf("got %+v, want mailru (90) then jitsi 50 with the canonical link", got)
+	}
+	if p := transportPriority["jitsi"]; p != 50 {
+		t.Errorf("transportPriority[jitsi] = %d, want 50", p)
+	}
+	if p := SessionContext([]ChannelTransport{{Type: "mailru", URL: testMailru}, {Type: "jitsi", URL: canon}}); p != testMailru {
+		t.Errorf("SessionContext = %q, want mailru (jitsi is standby)", p)
+	}
+	if p := SessionContext([]ChannelTransport{{Type: "jitsi", URL: canon}}); p != canon {
+		t.Errorf("SessionContext of a jitsi-only channel = %q, want the room link", p)
+	}
+	if _, err := CheckTransports([]ChannelTransport{{Type: "jitsi", URL: canon}}); err != nil {
+		t.Errorf("canonical jitsi link refused: %v", err)
+	}
+	for name, in := range map[string]string{
+		"http":       "http://meet.example.org/room-abcdef123456",
+		"no room":    "https://meet.example.org",
+		"short room": "https://meet.example.org/abc",
+		"bad char":   "https://meet.example.org/room.abcdef",
+		"ip host":    "https://192.168.1.10/room-abcdef123456",
+	} {
+		if _, err := CheckTransports([]ChannelTransport{{Type: "jitsi", URL: in}}); err == nil {
+			t.Errorf("%s: accepted %q", name, in)
+		}
+	}
+}

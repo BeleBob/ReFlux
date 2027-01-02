@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/p1neappleXpress/OpenFlux/transport/jitsi"
 	"github.com/p1neappleXpress/OpenFlux/transport/vkteams"
 )
 
@@ -93,6 +94,9 @@ func docPriority(docs []Doc, i int) int {
 	if isVKTeams(docs[i]) {
 		return vkteamsPriority
 	}
+	if isJitsi(docs[i]) {
+		return jitsiPriority
+	}
 	for _, d := range docs {
 		if isTelemost(d) || isCups(d) {
 			return docsPriority
@@ -101,6 +105,11 @@ func docPriority(docs []Doc, i int) int {
 		// above them itself (vkteamsPriority > docsPriority): in standby
 		// (50) it leaves the documents where they are.
 		if isVKTeams(d) && vkteamsPriority > docsPriority {
+			return docsPriority
+		}
+		// A jitsi room, like a vkteams room, pushes the rest to standby only
+		// once it stands above them itself (jitsiPriority > docsPriority).
+		if isJitsi(d) && jitsiPriority > docsPriority {
 			return docsPriority
 		}
 	}
@@ -181,6 +190,18 @@ func (s Store) checkDoc(d Doc) error {
 		}
 		if canon != d.URL {
 			return fmt.Errorf("vkteams: room link must be the canonical form %s", canon)
+		}
+	}
+	if d.Transport == jitsiType {
+		if !jitsiCarrierReady {
+			return errJitsiNotReady
+		}
+		canon, err := jitsi.NormalizeRoom(d.URL)
+		if err != nil {
+			return err
+		}
+		if canon != d.URL {
+			return fmt.Errorf("jitsi: room link must be the canonical form %s", canon)
 		}
 	}
 	clients, err := s.List()
@@ -417,6 +438,9 @@ func (s Store) addToPool(docs []Doc) (int, error) {
 	for _, d := range docs {
 		if d.Transport == vkteamsType {
 			return 0, errors.New("vkteams rooms are kept in the room pool (reflux vkteams create), not in docs-pool.txt")
+		}
+		if d.Transport == jitsiType {
+			return 0, errors.New("jitsi rooms are kept in the room pool (reflux jitsi create), not in docs-pool.txt")
 		}
 		if !transports[d.Transport] {
 			return 0, fmt.Errorf("unsupported transport %q for %s", d.Transport, d.URL)

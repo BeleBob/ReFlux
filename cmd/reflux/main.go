@@ -84,6 +84,17 @@ USAGE
                            rooms and probes them (--probe). A gone link is
                            replaced by the check itself, a live room rotates
                            at 04:00-05:00
+  reflux jitsi [status [--probe] [<client>] | instances [--check] |
+               check <url> | create [<client>] | renew <client> [<n>]]
+                           Jitsi rooms (the jitsi carrier: the tunnel runs over
+                           the room's data channel, guests only): create makes a
+                           room on an instance that answers the deep probe, for
+                           a client or the room pool (jitsi/rooms.json);
+                           instances lists or deep-probes the instances; check
+                           probes one room; renew replaces a client's room;
+                           status lists the rooms and probes them (--probe). A
+                           room whose instance stopped answering is replaced
+                           by the check itself
   reflux revoke <name> [--yes]
   reflux apply [--dry-run] render compose.yml and start/stop containers
   reflux update            pull new images, apply, remove old ReFlux images
@@ -373,6 +384,8 @@ func runLocal(cmd string, rest []string, wantJSON bool, stdin io.Reader, stdout 
 		return cmdTelemost(s, rest, stdin, stdout)
 	case "vkteams":
 		return cmdVKTeams(s, rest, stdout)
+	case "jitsi":
+		return cmdJitsi(s, rest, stdout)
 	case "board":
 		return cmdBoard(s, rest, stdout)
 	case "heal":
@@ -401,7 +414,7 @@ const imageSourceLabel = "org.opencontainers.image.source=https://github.com/Bel
 // changes are the commands that change the data directory or the
 // containers; they run one at a time (Store.Lock).
 var changes = map[string]bool{
-	"docs": true, "pool": true, "requests": true, "mailru": true, "cups": true, "telemost": true, "vkteams": true,
+	"docs": true, "pool": true, "requests": true, "mailru": true, "cups": true, "telemost": true, "vkteams": true, "jitsi": true,
 	"add": true, "pause": true, "resume": true, "expire": true, "revoke": true, "rename": true, "gateway": true,
 	"apply": true, "update": true, "restart": true, "heal": true, "backup": true, "restore": true,
 }

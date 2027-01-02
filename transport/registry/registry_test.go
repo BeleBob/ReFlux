@@ -15,6 +15,7 @@ import (
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/transport/avito"
 	"github.com/p1neappleXpress/OpenFlux/transport/cupsonline"
+	"github.com/p1neappleXpress/OpenFlux/transport/jitsi"
 	"github.com/p1neappleXpress/OpenFlux/transport/mailru"
 	"github.com/p1neappleXpress/OpenFlux/transport/oneme"
 	"github.com/p1neappleXpress/OpenFlux/transport/script"
@@ -177,6 +178,38 @@ func TestVKTeamsBuildsTheRoomCarrier(t *testing.T) {
 	}
 	if _, err := New("vkteams", "https://evil.example/join/AbCdEf123456", nil, opts()); err == nil {
 		t.Fatal("a room link on a foreign host was accepted")
+	}
+}
+
+// jitsi is listed for the apps and the CLI and builds the room carrier
+// (nothing touches the network until Start). Its frame and batch limits are
+// olcRTC's datachannel ones: 12 KiB frames and 12 KiB batches.
+func TestJitsiBuildsTheRoomCarrier(t *testing.T) {
+	found := false
+	for _, typ := range Types {
+		if typ == "jitsi" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("jitsi is missing from Types")
+	}
+	tr, err := New("jitsi", "https://meet.example.org/room-abcdef123456", nil, opts())
+	if err != nil {
+		t.Fatalf("New(jitsi): %v", err)
+	}
+	c, ok := tr.(*jitsi.Carrier)
+	if !ok {
+		t.Fatalf("New(jitsi) = %T, want *jitsi.Carrier", tr)
+	}
+	if got := c.MaxFrame(); got != 12*1024 {
+		t.Errorf("MaxFrame = %d, want 12 KiB (datachannel MaxPayloadSize)", got)
+	}
+	if got := c.PreferredBatchBytes(); got != 12*1024 {
+		t.Errorf("PreferredBatchBytes = %d, want 12 KiB", got)
+	}
+	if _, err := New("jitsi", "https://192.168.1.10/room-abcdef123456", nil, opts()); err == nil {
+		t.Fatal("a room link on an IP address was accepted")
 	}
 }
 

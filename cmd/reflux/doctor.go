@@ -98,6 +98,7 @@ func runChecks(s Store) []finding {
 	d.cups(s)
 	d.telemost(s)
 	d.vkteams(s)
+	d.jitsi(s)
 	d.cron()
 	d.disk(s)
 	d.backup(s)
