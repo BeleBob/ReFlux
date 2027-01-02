@@ -36,6 +36,10 @@ const (
 	contextFirstRotate = 4 * time.Second
 	contextRotateEvery = 2 * time.Second
 	contextUnlockAfter = 2 * time.Minute
+	// altHold: after a key rotation an exit keeps answering with the current
+	// secret while it has heard that secret this recently; a packet under the
+	// previous one does not move it.
+	altHold = 30 * time.Second
 )
 
 // EncryptedTransport wraps another Transport with end-to-end AES-256-GCM
@@ -97,6 +101,10 @@ type keyStore struct {
 	keys     []*contextKeys // [0] is the primary context
 	pending  []string       // candidates not derived yet
 	deriving bool
+	// prev holds the keys of the secret a rotation replaced. They are only
+	// ever opened with, and only in the primary context: one scrypt run, no
+	// multiplication across the context candidates (each run costs 32 MiB).
+	prev []*contextKeys
 }
 
 // keyRing is one EncryptedTransport's view of the store: which context it
@@ -198,15 +206,79 @@ func (st *keyStore) snapshot() ([]*contextKeys, bool) {
 	return append([]*contextKeys(nil), st.keys...), len(st.pending) > 0
 }
 
+// key maps a send/receive index onto the key list: the primary secret's
+// contexts first, then the previous secret's.
 func (st *keyStore) key(i int) *contextKeys {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	return st.keys[i]
+	if i < len(st.keys) {
+		return st.keys[i]
+	}
+	if j := i - len(st.keys); j >= 0 && j < len(st.prev) {
+		return st.prev[j]
+	}
+	return st.keys[0]
+}
+
+// allKeys is every key a packet may open with, in the order indexes use.
+func (st *keyStore) allKeys() []*contextKeys {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	out := make([]*contextKeys, 0, len(st.keys)+len(st.prev))
+	out = append(out, st.keys...)
+	out = append(out, st.prev...)
+	return out
+}
+
+// counts returns how many keys belong to the primary secret, to the previous
+// one, and whether more contexts are on the way.
+func (st *keyStore) counts() (primary, prev int, pending bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return len(st.keys), len(st.prev), len(st.pending) > 0
+}
+
+// SetAlternateSecrets sets the secret a rotation replaced (at most one): its
+// keys open what a peer still sends under the old secret. It never sends with
+// them on its own - see adopt.
+func (e *EncryptedTransport) SetAlternateSecrets(secrets []string) error {
+	if len(secrets) == 0 {
+		return nil
+	}
+	if len(secrets) > 1 {
+		return fmt.Errorf("crypto: at most one previous secret, got %d", len(secrets))
+	}
+	secret := secrets[0]
+	if secret == "" {
+		return nil
+	}
+	if utils.SecretChars(secret) < utils.MinSecretChars {
+		return fmt.Errorf("crypto: the previous secret must contain at least %d characters", utils.MinSecretChars)
+	}
+	st := e.ring.keyStore
+	st.mu.Lock()
+	context := st.keys[0].context
+	st.mu.Unlock()
+	k, err := st.deriveWith(secret, context)
+	if err != nil {
+		return fmt.Errorf("crypto: derive the previous secret: %w", err)
+	}
+	st.mu.Lock()
+	st.prev = []*contextKeys{k}
+	st.mu.Unlock()
+	utils.Debugf("[CRYPTO] side=%s a previous encryption secret is accepted under context %q", st.side, context)
+	return nil
 }
 
 func (st *keyStore) derive(context string) (*contextKeys, error) {
+	return st.deriveWith(st.secret, context)
+}
+
+// deriveWith derives one context's keys from an explicit secret: the primary
+// one, or the one a rotation replaced.
+func (st *keyStore) deriveWith(secret, context string) (*contextKeys, error) {
 	salt := sha256.Sum256([]byte("OpenFlux encrypted transport v1\x00" + context))
-	master, err := scrypt.Key([]byte(st.secret), salt[:], 32768, 8, 1, 32)
+	master, err := scrypt.Key([]byte(secret), salt[:], 32768, 8, 1, 32)
 	if err != nil {
 		return nil, fmt.Errorf("derive encryption key: %w", err)
 	}
@@ -240,9 +312,9 @@ func (st *keyStore) derive(context string) (*contextKeys, error) {
 	if utils.Sensitive() {
 		utils.Debugf("[KEYDUMP] ============================================================")
 		utils.Debugf("[KEYDUMP] side=%s", st.side)
-		utils.Debugf("[KEYDUMP] secretLen=%d", len(st.secret))
-		utils.Debugf("[KEYDUMP] secretSHA256=%s", utils.Sha256Hex([]byte(st.secret)))
-		utils.Debugf("[KEYDUMP] secretHex(first 32)=%s", hex.EncodeToString([]byte(st.secret)[:minInt(len(st.secret), 32)]))
+		utils.Debugf("[KEYDUMP] secretLen=%d", len(secret))
+		utils.Debugf("[KEYDUMP] secretSHA256=%s", utils.Sha256Hex([]byte(secret)))
+		utils.Debugf("[KEYDUMP] secretHex(first 32)=%s", hex.EncodeToString([]byte(secret)[:minInt(len(secret), 32)]))
 		utils.Debugf("[KEYDUMP] context=%q", context)
 		utils.Debugf("[KEYDUMP] contextSHA256=%s", utils.Sha256Hex([]byte(context)))
 		utils.Debugf("[KEYDUMP] salt=%s", hex.EncodeToString(salt[:]))
@@ -306,6 +378,13 @@ func (r *keyRing) sendKeys() *contextKeys {
 	defer r.mu.Unlock()
 	now := time.Now()
 	if !r.exit {
+		// An index into the previous secret means the peer is still on the old
+		// key; once it falls silent the primary (the new key) is tried again
+		// rather than cycled through the old one. The exit keeps answering
+		// with the secret the peer used, so it never resets here.
+		if r.send >= len(keys) && !r.locked {
+			r.send = 0
+		}
 		if r.locked && now.Sub(r.heard) > contextUnlockAfter {
 			r.locked = false
 			r.started, r.rotated = time.Time{}, time.Time{}
@@ -330,22 +409,26 @@ func (r *keyRing) sendKeys() *contextKeys {
 			}
 		}
 	}
-	return keys[r.send]
+	return r.key(r.send)
 }
 
 // open tries every derived context, the one in use first. It reports the
 // plaintext and the index of the context that opened the packet.
 func (r *keyRing) open(nonce, ciphertext, header []byte) ([]byte, int, error) {
-	keys, pending := r.snapshot()
+	_, pending := r.snapshot()
 	r.mu.Lock()
 	first := r.send
 	r.mu.Unlock()
 
-	plaintext, err := keys[first].recv.Open(nil, nonce, ciphertext, header)
+	all := r.allKeys()
+	if first >= len(all) {
+		first = 0
+	}
+	plaintext, err := all[first].recv.Open(nil, nonce, ciphertext, header)
 	if err == nil {
 		return plaintext, first, nil
 	}
-	for i, k := range keys {
+	for i, k := range all {
 		if i == first {
 			continue
 		}
@@ -374,23 +457,38 @@ func (r *keyRing) accepted(idx int) {
 func (r *keyRing) adopt(idx int, heard bool) {
 	ctx := r.key(idx).context
 	primary := r.key(0).context
+	primaryKeys, _, _ := r.counts()
+	old := idx >= primaryKeys // opened with the secret a rotation replaced
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if heard {
+		before := r.heard
 		r.heard = time.Now()
 		r.failures = 0
+		// DoS guard: an exit that still hears the current key must not be
+		// moved off it by one packet under the old one - anyone who knows the
+		// old secret could otherwise cut off a client that already rotated.
+		if old && r.exit && idx != r.send && !before.IsZero() && time.Since(before) < altHold {
+			if utils.Throttled("crypto.olds."+r.side, 30*time.Second) {
+				utils.Infof("[CRYPTO] side=%s a packet under the previous secret was accepted; the current secret is still heard, so answers stay on it", r.side)
+			}
+			return
+		}
 	}
 	if idx == r.send && (r.locked || r.exit) {
 		return
 	}
-	prev := r.key(r.send).context
+	was := r.key(r.send).context
 	r.send = idx
 	r.locked = true
 	if !heard {
 		return
 	}
+	if old {
+		utils.Infof("[CRYPTO] side=%s the peer still sends under the previous secret: answering with it", r.side)
+	}
 	switch {
-	case prev == ctx:
+	case was == ctx:
 		utils.Debugf("[CRYPTO] side=%s peer confirmed KDF context %q", r.side, ctx)
 	case idx == 0:
 		utils.Debugf("[CRYPTO] side=%s peer is back on the primary KDF context %q", r.side, ctx)
